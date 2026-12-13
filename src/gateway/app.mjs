@@ -674,6 +674,9 @@ export function createGateway({
       const continuationPlan = prefixCacheActive
         ? (preContinuationPlan ?? buildContinuationPlan(canonical))
         : null;
+      const providerSelectionHint = publicRequest
+        ? (provider.selectionHintFor?.(owner, canonical) ?? null)
+        : null;
       let prefixCacheHeader = null;
       let winningUsedDelta = false;
       let winningSavedWireBytes = 0;
@@ -841,7 +844,7 @@ export function createGateway({
             model: canonical.model,
             reservation: grant?.reservation ?? null,
             deadlineAt,
-            preferredAccountId: lease?.accountId ?? null,
+            preferredAccountId: providerSelectionHint?.preferredAccountId ?? lease?.accountId ?? null,
           }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
@@ -861,6 +864,7 @@ export function createGateway({
         res.setHeader("X-Request-ID", id);
         res.setHeader("X-Session-ID", output.sessionId);
         if (prefixCacheHeader) res.setHeader("X-Gemini-Prefix-Cache", prefixCacheHeader);
+        if (typeof result.providerMode === "string" && /^[a-z0-9-]{1,32}$/.test(result.providerMode)) res.setHeader("X-Gemini-Provider-Mode", result.providerMode);
         if (Number.isSafeInteger(result.resolvedModeCategory)) res.setHeader("X-Native-Mode", String(result.resolvedModeCategory));
         if (result.thinkingLevel !== null && result.thinkingLevel !== undefined) res.setHeader("X-Thinking-Level", String(result.thinkingLevel));
       }
@@ -1533,8 +1537,14 @@ export function createGateway({
             const cachedAccountId = preContinuationPlan?.canHit
               ? continuationCache.peekAccountId(owner, identity.sessionId || "", preContinuationPlan.prefixHash)
               : null;
-            const selectionHint = cachedAccountId && !baseHint?.preferredAccountId
-              ? { ...baseHint, preferredAccountId: cachedAccountId }
+            const providerHint = provider.selectionHintFor?.(owner, canonical) ?? null;
+            const preferredAccountId =
+              providerHint?.preferredAccountId ??
+              cachedAccountId ??
+              baseHint?.preferredAccountId ??
+              null;
+            const selectionHint = preferredAccountId
+              ? { ...(baseHint ?? {}), preferredAccountId }
               : baseHint;
             admissionGrant = await admission.acquire({
               model: canonical.model,

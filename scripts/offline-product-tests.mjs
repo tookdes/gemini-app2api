@@ -27,6 +27,7 @@ export const productTests = Object.freeze([
   'test/gateway-long-context-adversarial.test.mjs',
   'test/gateway-mcp-http.test.mjs',
   'test/gateway-native-diagnostic.test.mjs',
+  'test/gateway-native-task.test.mjs',
   'test/gateway-native-search-api.test.mjs',
   'test/gateway-native-search-diagnostic.test.mjs',
   'test/gateway-native-search-metadata.test.mjs',

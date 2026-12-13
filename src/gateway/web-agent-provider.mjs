@@ -441,8 +441,12 @@ export class AccountProviderRouter{
   modeFor(accountId,body={}){
     const configured=this.accounts.record(accountId).providerMode;
     if(configured==="robin"||configured==="web-agent")return configured;
+    if(Array.isArray(body?.tools)&&body.tools.length>0&&body.tool_choice!=="none")return "robin";
     if(body?.native_search||body?.native_youtube||Number(body?.[CANONICAL_IMAGE_COUNT]||0)>0||body?.[CANONICAL_BUILT]?.images?.length)return "robin";
     return "web-agent";
+  }
+  selectionHintFor(owner,body){
+    return this.robin.selectionHintFor?.(owner,body)??null;
   }
   async runTurn(accountId,body,onDelta,context){
     if(this.modeFor(accountId,body)==="robin")return this.robin.runTurn(accountId,body,onDelta,context);

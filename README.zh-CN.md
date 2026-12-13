@@ -1,7 +1,7 @@
 <div align="center">
 
 # Gemini App2API
-> **实验性 Web Agent 模式**：现有账号默认使用 `Auto`：文本 Chat/Responses 与调用端工具优先走 `gemini.google.com/agent`，图片、`native_search`、`native_youtube` 继续走 Robin。Web Agent **直接复用该账号已经保存的 Gemini Desktop OAuth refresh token**，通过 Google 的 `scopedCredentialExchange` 动态换取网页登录 Cookie，并只保存在内存中；不需要 agx、不需要浏览器 Cookie、不需要再次登录。Harness session 会映射到真实 Gemini Web `conversationId/requestId/responseId`，严格前缀续聊只发送新增轮次。
+> **Auto 双传输模式**：现有账号默认使用 `Auto`。纯文本 Chat/Responses 优先走 `gemini.google.com/agent`；声明 caller function 的 Agent 请求优先走 Robin Desktop **Native Tasks**（`RegisterDevice` + `GeminiNotifyService.ExecuteRemoteTools`），把 Google 原生 `ClientFunctionCall` 映射成 OpenAI `tool_calls/function_call`，caller 回传结果后继续同一条上游 Task 流；图片、`native_search`、`native_youtube` 继续走 Robin。Web Agent 仍直接复用已保存的 Gemini Desktop OAuth refresh token，通过 Google `scopedCredentialExchange` 动态换取仅驻内存的网页登录 Cookie，无需 agx、浏览器 Cookie或再次登录。Native Tasks 在原生工具握手尚未向 caller 交付调用前失败时，会安全回退到既有的校验型 prompt-tool 协议。
 
 
 **你的编码 Agent、你的 Gemini 订阅账户、零依赖原生 HTTP/2。**

@@ -34,12 +34,12 @@ async function publishedOriginSmoke() {
   fs.writeFileSync(envFile, "", { mode: 0o600 });
   let composeStarted = false, composePort = "", composeProbeHosts = "";
   // Always use the shipped Compose service; isolate only the test image/name/ports/restart policy.
-  const composeRun = (args, { port = "", origin = "", probeHosts = "", override = false } = {}) => execFileSync("docker", [
+  const composeRun = (args, { port = "", host = "", origin = "", probeHosts = "", override = false } = {}) => execFileSync("docker", [
     "compose", "--env-file", envFile, "--project-name", project,
     "-f", path.resolve(import.meta.dirname, "../compose.yaml"), ...(override ? ["-f", overrideFile] : []), ...args,
   ], { encoding: "utf8", timeout: 60000, stdio: ["ignore", "pipe", "pipe"], env: {
     ...process.env, GATEWAY_ADMIN_PASSWORD: password,
-    GATEWAY_PUBLISHED_PORT: String(port), GATEWAY_PUBLIC_ORIGIN: origin,
+    GATEWAY_PUBLISHED_PORT: String(port), GATEWAY_PUBLISHED_HOST: host, GATEWAY_PUBLIC_ORIGIN: origin,
     GATEWAY_ALLOWED_PROBE_HOSTS: probeHosts,
   } }).trim();
   const compose = options => JSON.parse(composeRun(["config", "--format", "json"], options)).services.gateway;
@@ -60,6 +60,11 @@ async function publishedOriginSmoke() {
     assert.equal(custom.ports.find(p => p.target === 18989).published, String(port));
     assert.equal(custom.ports.find(p => p.target === 18989).host_ip, "127.0.0.1");
     assert.equal(custom.ports.find(p => p.target === 18765).published, "18765");
+    for (const bind of ["100.64.0.10", "fd7a:115c:a1e0::10", "0.0.0.0"]) {
+      const ports = compose({ port, host: bind }).ports;
+      assert.equal(ports.find(p => p.target === 18989).host_ip, bind);
+      assert.equal(ports.find(p => p.target === 18765).host_ip, "127.0.0.1");
+    }
     assert.equal(compose({ port, origin: "https://gateway.example.test" }).environment.GATEWAY_PUBLIC_ORIGIN, "https://gateway.example.test");
     assert.equal(compose({ probeHosts: "gateway.default,gateway.default.svc.cluster.example:18989" }).environment.GATEWAY_ALLOWED_PROBE_HOSTS, "gateway.default,gateway.default.svc.cluster.example:18989");
     fs.writeFileSync(overrideFile, `services:\n  gateway:\n    image: ${JSON.stringify(image)}\n    container_name: ${JSON.stringify(container)}\n    networks:\n      default:\n        aliases:\n          - gemini-app2api\n    ports: !override\n      - "127.0.0.1:${port}:18989"\n      - "127.0.0.1::18765"\n`, { mode: 0o600 });

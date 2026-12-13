@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
+import { isIP } from "node:net";
 import { spawnSync } from "node:child_process";
 
 // Default desktop OAuth 2.0 loopback client configuration for out-of-the-box sign-in.
@@ -156,7 +157,7 @@ export function validateSettings(input, { partial = false } = {}) {
     if (k === "host") {
       if (
         typeof v !== "string" ||
-        !["127.0.0.1", "0.0.0.0", "::1", "::"].includes(v)
+        isIP(v) === 0
       )
         throw fault("INVALID_BIND_HOST");
     } else if (k === "continuation") {

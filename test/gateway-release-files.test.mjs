@@ -46,7 +46,7 @@ test('Docker image defaults to loopback without GATEWAY_ALLOW_REMOTE and Compose
   assert.throws(() => checkDockerRuntime({ dockerfile: dockerfile.replace('--chmod=a+rX', '--from=external') }), /Unsupported Docker COPY option:/);
   assert.match(dockerfile, /HEALTHCHECK[\s\S]*process\.env\.PORT\|\|18989/);
   const compose = fs.readFileSync(path.join(root, 'compose.yaml'), 'utf8');
-  assert.ok(compose.includes('127.0.0.1:${GATEWAY_PUBLISHED_PORT:-18989}:18989'));
+  assert.match(compose, /- target: 18989\n\s+published: "\$\{GATEWAY_PUBLISHED_PORT:-18989\}"\n\s+host_ip: "\$\{GATEWAY_PUBLISHED_HOST:-127\.0\.0\.1\}"/);
   assert.ok(compose.includes('${GATEWAY_PUBLIC_ORIGIN:-http://127.0.0.1:${GATEWAY_PUBLISHED_PORT:-18989}}'));
   assert.ok(compose.includes('GATEWAY_ALLOWED_PROBE_HOSTS: "${GATEWAY_ALLOWED_PROBE_HOSTS:-}"'));
   assert.ok(compose.includes('127.0.0.1:18765:18765'));

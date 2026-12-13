@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { StateStore } from "../src/gateway/state.mjs";
+import { StateStore, validateSettings } from "../src/gateway/state.mjs";
 import { createGateway } from "../src/gateway/app.mjs";
 function appFor(store, options = {}) {
   const accounts = { close() {}, list: () => [] };
@@ -182,9 +182,15 @@ test("configured runtime login rejects the old persisted password and retains AP
     401,
   );
 });
+test("configured bind addresses accept specific IPv4 and IPv6 interfaces", () => {
+  for (const host of ["100.64.0.10", "192.168.1.10", "fd7a:115c:a1e0::10", "127.0.0.1", "0.0.0.0", "::1", "::"])
+    assert.equal(validateSettings({ host }).host, host);
+  for (const host of ["", "https://example.test", "192.168.1.10:18989", "[::1]", "192.168.1.10/24", null])
+    assert.throws(() => validateSettings({ host }), (error) => error.code === "INVALID_BIND_HOST");
+});
 test("passwordless listener rejects public binds and origins before binding", async (t) => {
   const { store } = state(t);
-  for (const host of ["0.0.0.0", "::"]) {
+  for (const host of ["0.0.0.0", "::", "100.64.0.10", "fd7a:115c:a1e0::10"]) {
     const app = appFor(store);
     await assert.rejects(
       app.listen({ host, port: 0 }),

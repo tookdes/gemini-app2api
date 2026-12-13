@@ -3,6 +3,7 @@
  * (direct StateStore lock + Accounts, zero duplicated OAuth logic).
  */
 import readline from "node:readline";
+import { isIPv4 } from "node:net";
 import { Writable } from "node:stream";
 import { StateStore, fault } from "./state.mjs";
 import { Accounts } from "./accounts.mjs";
@@ -78,7 +79,18 @@ function resolvePersistedOrigin(env = process.env, storeOptions = {}) {
   return parseGatewayOrigin(`http://${connectHost}:${port}`);
 }
 
-export function parseGatewayOrigin(raw) {
+// Never infer trust from DNS or a --url alone. Only an operator-pinned Admin
+// origin may opt into plaintext over a private network or Tailnet.
+function isPrivateLiteral(host) {
+  if (isIPv4(host)) {
+    const [a, b] = host.split(".").map(Number);
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  return /^\[f[cd][0-9a-f]{2}:/i.test(host); // URL-canonicalized IPv6 ULA
+}
+
+export function parseGatewayOrigin(raw, { pinnedAdmin = false } = {}) {
   if (typeof raw !== "string" || !raw.trim()) {
     throw fault("INVALID_GATEWAY_URL");
   }
@@ -100,14 +112,15 @@ export function parseGatewayOrigin(raw) {
   }
   if (
     parsed.protocol === "http:" &&
-    !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+    !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) &&
+    !(pinnedAdmin && isPrivateLiteral(parsed.hostname))
   ) {
     throw fault("INVALID_GATEWAY_URL");
   }
   return parsed.origin;
 }
 
-export function parseLoginArgs(args = []) {
+export function parseLoginArgs(args = [], adminOrigin = "") {
   const options = {
     acceptTerms: false,
     url: undefined,
@@ -120,7 +133,8 @@ export function parseLoginArgs(args = []) {
     } else if (arg === "--url" || arg.startsWith("--url=")) {
       if (options.url !== undefined) throw fault("UNSUPPORTED_ARGUMENT");
       const value = arg === "--url" ? args[++i] : arg.slice("--url=".length);
-      options.url = parseGatewayOrigin(value);
+      options.url = parseGatewayOrigin(value, { pinnedAdmin: !!adminOrigin });
+      if (adminOrigin && options.url !== adminOrigin) throw fault("INVALID_GATEWAY_URL");
     } else {
       throw fault("UNSUPPORTED_ARGUMENT");
     }
@@ -790,16 +804,21 @@ export async function runCliLogin(
     accountsOptions,
   } = {},
 ) {
-  const options = parseLoginArgs(args);
+  const adminOrigin = env.GATEWAY_ADMIN_ORIGIN
+    ? parseGatewayOrigin(env.GATEWAY_ADMIN_ORIGIN, { pinnedAdmin: true })
+    : "";
+  const options = parseLoginArgs(args, adminOrigin);
+  // Login calls only /admin/api. A separately configured API URL must never
+  // receive the admin password or an OAuth callback intended for this origin.
   const explicitUrl =
-    options.url ||
+    adminOrigin || options.url ||
     (env.GEMINI_GATEWAY_URL || "").trim() ||
     (isRemotePublicOrigin(env.GATEWAY_PUBLIC_ORIGIN)
       ? env.GATEWAY_PUBLIC_ORIGIN.trim()
       : "");
 
   if (explicitUrl) {
-    const origin = parseGatewayOrigin(explicitUrl);
+    const origin = adminOrigin || parseGatewayOrigin(explicitUrl);
     return runLiveLogin({
       origin,
       acceptTerms: options.acceptTerms,

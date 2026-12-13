@@ -71,7 +71,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   t.after(f.close);
 
   let uploadedImages = 0;
-  f.app.provider.uploadImages = async (_token, imgs) => {
+  f.robin.uploadImages = async (_token, imgs) => {
     uploadedImages += imgs.length;
     return imgs.map((img, i) => ({ blobId: `gw_mcp_blob_${i}`, mimeType: img.mimeType }));
   };
@@ -160,7 +160,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
 
   // 5. gemini_search routes native_search through Gateway pool using gemini-hydrogen and formats verified Markdown sources
   let seenSearchOpts = null;
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     seenSearchOpts = opts;
     return {
       cancel() {},

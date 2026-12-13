@@ -804,6 +804,11 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
       res.write("chunk1-");
       return;
     }
+    if (req.url === "/oversize-headers") {
+      res.writeHead(200, { "x-gemini-large-header": "x".repeat(70 * 1024) });
+      res.end("oversize");
+      return;
+    }
     if (req.url === "/large-headers") {
       res.writeHead(200, {
         "content-type": "text/plain",
@@ -824,6 +829,7 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
 
   const targetPort = target.address().port;
   const tunnelClosedEvents = [];
+  const tunnelSockets = new Set();
   let connectTargets = [];
   const proxy = http.createServer();
   proxy.on("connect", (req, clientSocket, head) => {
@@ -836,17 +842,24 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
     }
     const closed = new Promise((resolve) => clientSocket.once("close", resolve));
     tunnelClosedEvents.push(closed);
+    tunnelSockets.add(clientSocket);
+    clientSocket.once("close", () => tunnelSockets.delete(clientSocket));
     const upstream = net.connect(targetPort, "127.0.0.1", () => {
       clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head?.length) upstream.write(head);
       upstream.pipe(clientSocket);
       clientSocket.pipe(upstream);
     });
+    // When the target closes first, unpipe() pauses the CONNECT reader.
+    // Resume it to observe the client's FIN; do not synthesize a close.
+    upstream.once("close", () => clientSocket.resume());
     upstream.on("error", () => clientSocket.destroy());
     clientSocket.on("error", () => upstream.destroy());
   });
   await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
   t.after(() => new Promise((r) => {
+    // closeAllConnections() excludes upgraded CONNECT sockets.
+    for (const socket of tunnelSockets) socket.destroy();
     proxy.closeAllConnections?.();
     proxy.close(r);
   }));
@@ -884,7 +897,21 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
     new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after large-header response")), 2000)),
   ]);
 
-  // 4. Mid-body abort rejects body read and destroys tunnel socket promptly.
+  // 4. Web Agent direct/NO_PROXY uses the same bounded parser, without
+  // changing generic fetch or sending direct traffic to our CONNECT server.
+  const direct = {
+    env: { ...env, NO_PROXY: "127.0.0.1" }, tlsOptions, boundedDirect: true,
+  };
+  const directURL = "https://127.0.0.1:" + targetPort;
+  const directLarge = await fetchWithProxy(directURL + "/large-headers", {}, direct);
+  assert.equal(directLarge.headers.get("x-gemini-large-header")?.length, 28 * 1024);
+  assert.equal(await directLarge.text(), "large-headers-ok");
+  await assert.rejects(fetchWithProxy(directURL + "/oversize-headers", {}, direct), {
+    code: "HPE_HEADER_OVERFLOW",
+  });
+  assert.equal(connectTargets.length, 3);
+
+  // 5. Mid-body abort rejects body read and destroys tunnel socket promptly.
 
   const ac = new AbortController();
   const slowResp = await fetchWithProxy("https://proxy-only.invalid/slow", { signal: ac.signal }, { env, tlsOptions });

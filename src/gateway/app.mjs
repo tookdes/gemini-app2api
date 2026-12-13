@@ -9,6 +9,7 @@ import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
 import { openDirectTurn } from "./native-transport.mjs";
 import { runNativeToolTurn } from "./native-search-diagnostic.mjs";
+import { NativeTaskBridge } from "./native-task-bridge.mjs";
 import { Accounts } from "./accounts.mjs";
 import { AccountProviderRouter, WebAgentProvider } from "./web-agent-provider.mjs";
 import { AccountPool, DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS } from "./pool.mjs";
@@ -329,6 +330,7 @@ export function createGateway({
   accounts,
   provider,
   openTurn = openDirectTurn,
+  nativeTaskBridge,
   uploadImages,
   downloadImages,
   allowFailover = true,
@@ -413,6 +415,10 @@ export function createGateway({
       downloadImages,
       ...(deleteConversation ? { deleteConversation } : {}),
       nativeToolRunner: runNativeToolTurn,
+      // Only the gateway owns Tasks. Embedders can supply a bridge or pass null for offline use.
+      nativeTaskBridge: nativeTaskBridge === undefined
+        ? new NativeTaskBridge(accounts, { openTurn })
+        : nativeTaskBridge,
       timeoutMs: store.settings().timeoutMs,
       continuation: store.settings().continuation,
       maxSessions: store.settings().maxSessions,
@@ -457,7 +463,7 @@ export function createGateway({
       }
     },
     getMaxConcurrent: () => store.settings().maxConcurrent,
-    hasEligibleAccount: (model) => pool.hasEligibleAccount(model),
+    hasEligibleAccount: (model, autoRoute) => pool.hasEligibleAccount(model, autoRoute),
     tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint),
   });
   const quotaRefreshJobs = new QuotaRefreshJobs(accounts, {
@@ -495,6 +501,12 @@ export function createGateway({
       routingPolicy: pool.routingPolicy(),
     };
   };
+  // mode/toolProtocol remain legacy compatibility fields. This describes
+  // configured capabilities, not the transport used by a specific request.
+  const routingCapabilities = {
+    transports: ["robin", "web-agent"],
+    callerToolProtocols: process.env.GATEWAY_NATIVE_CALLER_TOOLS === "0" ? ["prompt"] : ["native-task", "prompt"],
+  };
   const overview = () => {
     const times = requests.map((r) => r.durationMs).sort((a, b) => a - b),
       quantile = (p) =>
@@ -506,6 +518,7 @@ export function createGateway({
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
       mode: "native-direct",
       toolProtocol: "prompt",
+      routingCapabilities,
       generalFailoverDisabled: !allowFailover,
       quotaFailoverEnabled: pool.allowQuotaFailover,
       emptyResponseFailoverEnabled: pool.allowEmptyResponseFailover,
@@ -649,6 +662,12 @@ export function createGateway({
       providerAttempts = 0;
     let outputIncomplete = false;
     const providerFailures = [];
+    // Only bounded protocol labels, never tool arguments, call IDs or user text.
+    let attemptTrace = {};
+    let prefixCacheHeader = null;
+    const recordTransport = (mode) => {
+      if (mode === "robin" || mode === "robin-task" || mode === "web-agent") attemptTrace.providerMode = mode;
+    };
     let diagnostic = null;
     let lease = null;
     let leaseSettled = false;
@@ -676,10 +695,10 @@ export function createGateway({
       const continuationPlan = prefixCacheActive
         ? (preContinuationPlan ?? buildContinuationPlan(canonical))
         : null;
+      const autoRoute = provider.autoRouteFor?.(canonical);
       const providerSelectionHint = publicRequest
-        ? (provider.selectionHintFor?.(owner, canonical) ?? null)
+        ? (provider.selectionHintFor?.(owner, canonical, identity.sessionId) ?? null)
         : null;
-      let prefixCacheHeader = null;
       let winningUsedDelta = false;
       let winningSavedWireBytes = 0;
       let winningSeedGuard = null;
@@ -691,7 +710,7 @@ export function createGateway({
         } else if (continuationPlan.canHit) {
           const availableAccountIds = grant?.reservation?.accountId
             ? new Set([grant.reservation.accountId])
-            : new Set(pool.available(canonical.model).map((a) => a.id));
+            : new Set(pool.available(canonical.model, autoRoute).map((a) => a.id));
           lease = continuationCache.acquireLease({
             owner,
             partition: cachePartition,
@@ -708,6 +727,8 @@ export function createGateway({
         if (providerAttempts > 0) delivery.discard();
         accountId = acc;
         providerAttempts++;
+        const trace = attemptTrace = {};
+        try { recordTransport(provider.modeFor?.(acc, canonical)); } catch { /* Diagnostics never gate routing. */ }
         let attemptDiagnostic = null;
         try { attemptDiagnostic = diagnostic?.attempt(); } catch {}
         const canUseDelta = Boolean(
@@ -741,6 +762,13 @@ export function createGateway({
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
         const baseTurnOptions = {
           ...context,
+          onTaskPhase(phase) {
+            if (!["start", "resume", "writing", "queued", "handoff", "finish", "fallback"].includes(phase)) return;
+            trace.taskPhase = phase;
+            trace.providerMode = phase === "fallback" ? "robin" : "robin-task";
+            if (phase === "resume") trace.taskResumeAttempted = true;
+            if (phase === "writing" || phase === "queued") trace.taskResultQueued = phase === "queued";
+          },
           timeoutMs: settings.timeoutMs,
           preNormalized: true,
           incrementalOutput: true,
@@ -827,7 +855,8 @@ export function createGateway({
           error.responseStarted = disposition.replayBlocked;
           if (disposition.shortOutput) error.shortOutput = true;
           const evidence = safeNativeEvidence(error.nativeEvidence);
-          const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
+          recordTransport(error.providerMode);
+          const failure = { ...trace, accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
           providerFailures.push(failure);
           if (evidence && error.providerMode !== "web-agent") try {
@@ -846,10 +875,12 @@ export function createGateway({
             model: canonical.model,
             reservation: grant?.reservation ?? null,
             deadlineAt,
+            autoRoute,
             preferredAccountId: providerSelectionHint?.preferredAccountId ?? lease?.accountId ?? null,
           }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
+      recordTransport(result.providerMode);
       nativeEvidence = safeNativeEvidence(result.nativeEvidence);
       try {
         if (result.providerMode !== "web-agent") accounts.recordProviderSuccess(accountId, canonical.model, result);
@@ -1001,6 +1032,8 @@ export function createGateway({
         ...(previousRequestId ? { previousRequestId } : {}),
         toolCalls,
         continued,
+        ...attemptTrace,
+        ...(prefixCacheHeader ? { prefixCacheStatus: prefixCacheHeader } : {}),
         sessionSource: identity.source,
         providerAttempts,
         providerFailures,
@@ -1126,6 +1159,7 @@ export function createGateway({
           version: PACKAGE_VERSION,
           mode: "native-direct",
           toolProtocol: "prompt",
+          routingCapabilities,
           liveValidation: !allowFailover && !pool.allowQuotaFailover && !pool.allowEmptyResponseFailover && !pool.allowAutomaticRecovery,
           generalFailoverDisabled: !allowFailover,
           quotaFailoverEnabled: pool.allowQuotaFailover,
@@ -1413,6 +1447,7 @@ export function createGateway({
             version: o.version,
             mode: o.mode,
             toolProtocol: o.toolProtocol,
+            routingCapabilities,
             ready: o.ready,
             uptimeSeconds: o.uptimeSeconds,
             metrics: o.metrics,
@@ -1547,15 +1582,15 @@ export function createGateway({
             const cachedAccountId = preContinuationPlan?.canHit
               ? continuationCache.peekAccountId(owner, identity.sessionId || "", preContinuationPlan.prefixHash)
               : null;
-            const providerHint = provider.selectionHintFor?.(owner, canonical) ?? null;
+            const providerHint = provider.selectionHintFor?.(owner, canonical, identity.sessionId) ?? null;
             const preferredAccountId =
               providerHint?.preferredAccountId ??
               cachedAccountId ??
               baseHint?.preferredAccountId ??
               null;
-            const selectionHint = preferredAccountId
-              ? { ...(baseHint ?? {}), preferredAccountId }
-              : baseHint;
+            const selectionHint = {
+              ...baseHint, preferredAccountId, autoRoute: provider.autoRouteFor?.(canonical),
+            };
             admissionGrant = await admission.acquire({
               model: canonical.model,
               selectionHint,
@@ -1652,9 +1687,13 @@ export function createGateway({
           });
           let admissionGrant = null;
           try {
-            if (admission.enabled()) {
+            const canonical = admission.enabled()
+              ? protocol.normalizeChatRequest(payloadWithBytes, { maxImages: effectiveMaxImages(store.settings()) })
+              : null;
+            if (canonical) {
               admissionGrant = await admission.acquire({
-                model: chatPayload.model ?? "gemini-neon",
+                model: canonical.model,
+                selectionHint: { autoRoute: provider.autoRouteFor?.(canonical) },
                 rawBytes: payloadBytes,
                 req,
                 res,
@@ -1662,7 +1701,7 @@ export function createGateway({
                 maxWaitMs: store.settings().timeoutMs,
               });
             }
-            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant });
+            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant, canonical });
             admissionGrant = null;
           } finally {
             admissionGrant?.release();

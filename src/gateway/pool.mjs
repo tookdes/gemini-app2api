@@ -259,19 +259,19 @@ export class AccountPool {
     for (const entry of this.#pacing.values()) clearTimeout(entry.timer);
     this.#pacing.clear();
   }
-  #isStructurallyEligible(account, model) {
-    return this.routingAllowed(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model);
+  #isStructurallyEligible(account, model, autoRoute) {
+    return this.routingAllowed(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model, autoRoute);
   }
-  hasEligibleAccount(model = "gemini-neon") {
+  hasEligibleAccount(model = "gemini-neon", autoRoute) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return false;
-    return this.accounts.list().some(a => this.#isStructurallyEligible(a, model));
+    return this.accounts.list().some(a => this.#isStructurallyEligible(a, model, autoRoute));
   }
-  available(model = "gemini-neon") {
+  available(model = "gemini-neon", autoRoute) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return [];
     const now = this.now();
-    return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
+    return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, autoRoute) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
   }
   #selectAccount(choices, { preferredAccountId = null, avoidAccountId = null } = {}) {
     if (!choices.length) return null;
@@ -294,7 +294,7 @@ export class AccountPool {
   }
   reserveSlot(model = "gemini-neon", selectionHint = null) {
     model = canonicalModel(model);
-    const choices = this.available(model);
+    const choices = this.available(model, selectionHint?.autoRoute);
     const hint = typeof selectionHint === "string"
       ? { preferredAccountId: selectionHint, avoidAccountId: null }
       : (selectionHint ?? {});
@@ -393,7 +393,7 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null }, execute) {
+  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, autoRoute }, execute) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) {
       reservation?.release();
@@ -474,7 +474,7 @@ export class AccountPool {
 
         if (attempt === 0 && reservation) {
           const candidate = this.accounts.list().find(a => a.id === reservation.accountId);
-          if (candidate && this.#isStructurallyEligible(candidate, model) && reservation.adopt()) {
+          if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute) && reservation.adopt()) {
             account = candidate;
             stat = this.stats(account.id);
             preReserved = true;
@@ -485,7 +485,7 @@ export class AccountPool {
         }
 
         if (!account && heldSlot) {
-          const alternatives = this.available(model).filter(a => !tried.has(a.id));
+          const alternatives = this.available(model, autoRoute).filter(a => !tried.has(a.id));
           if (alternatives.length > 0) {
             // Atomically claim the alternative account's slot BEFORE releasing heldSlot
             // (releasing triggers admission.pump() synchronously, which could otherwise
@@ -501,7 +501,7 @@ export class AccountPool {
             this.#releaseAccount(slot.accountId, slot.stat);
           } else {
             const candidate = this.accounts.list().find(a => a.id === heldSlot.accountId);
-            if (candidate && this.#isStructurallyEligible(candidate, model)) {
+            if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute)) {
               account = candidate;
               stat = heldSlot.stat;
               preReserved = true;
@@ -516,9 +516,9 @@ export class AccountPool {
         }
 
         if (!account) {
-          let choices = this.available(model).filter(a => !tried.has(a.id));
+          let choices = this.available(model, autoRoute).filter(a => !tried.has(a.id));
           if (!choices.length && sameAccountRetryId) {
-            choices = this.available(model).filter(a => a.id === sameAccountRetryId);
+            choices = this.available(model, autoRoute).filter(a => a.id === sameAccountRetryId);
             sameAccountRetryId = null;
           }
           account = this.#selectAccount(choices, {
@@ -569,7 +569,7 @@ export class AccountPool {
             model,
             lastFailure: (!benignPostIdle && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
           };
-          const hasAlternative = this.available(model).some(a => !tried.has(a.id));
+          const hasAlternative = this.available(model, autoRoute).some(a => !tried.has(a.id));
           const decision = planRetry(
             {
               error,

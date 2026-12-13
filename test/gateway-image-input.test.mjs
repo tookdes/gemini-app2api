@@ -233,8 +233,8 @@ test('Chat/Responses JSON/SSE and caller replay run complete resumable upload ->
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const connect = () => http2.connect(`http://127.0.0.1:${server.address().port}`);
-  f.app.provider.uploadImages = (token, images, context) => uploadNativeImages(token, images, context, { connect });
-  f.app.provider.openTurn = (token, options) => openDirectTurn(token, options, { connect });
+  f.robin.uploadImages = (token, images, context) => uploadNativeImages(token, images, context, { connect });
+  f.robin.openTurn = (token, options) => openDirectTurn(token, options, { connect });
   for (const responses of [false, true]) for (const stream of [false, true]) {
     const body = responses ? { input: [{ role: 'user', content: [{ type: 'input_text', text: 'inspect synthetic image' }, { type: 'input_image', image_url: url(PNG) }] }] } : { messages: [user([{ type: 'text', text: 'inspect synthetic image' }, image()])] };
     const res = await f.api(responses ? '/v1/responses' : '/v1/chat/completions', { method: 'POST', body: { model: 'gemini-argon', stream, ...body } });
@@ -270,13 +270,13 @@ test('per-account blob cache isolates accounts and transparently re-uploads if a
   const f = await fixture({ accountCount: 2, allowFailover: false }); t.after(() => f.close());
   const uploadedByToken = [];
   let seq = 0, rejectFirstCached = false;
-  f.app.provider.uploadImages = async (token, imgs) => imgs.map(img => {
+  f.robin.uploadImages = async (token, imgs) => imgs.map(img => {
     const id = `blob_${++seq}`;
     uploadedByToken.push({ token, id });
     return { blobId: id, mimeType: img.mimeType };
   });
   const seenTurns = [];
-  f.app.provider.openTurn = (token, options) => {
+  f.robin.openTurn = (token, options) => {
     seenTurns.push({ token, blobs: options.images.map(i => i.blobId) });
     if (rejectFirstCached) {
       rejectFirstCached = false;
@@ -320,10 +320,10 @@ test('bad images fail before auth; upload failure/missing IDs never starts gener
   f.app.accounts.getValidAccessToken = (...args) => { tokens++; return original(...args); };
   const bad = await f.api('/v1/chat/completions', { method: 'POST', body: { messages: [user([image('http://127.0.0.1/private')])] } });
   assert.equal(bad.status, 400); assert.equal(tokens, 0);
-  f.app.provider.uploadImages = async () => { uploads++; throw protocolError('NATIVE_IMAGE_UPLOAD_FAILED', 502); };
+  f.robin.uploadImages = async () => { uploads++; throw protocolError('NATIVE_IMAGE_UPLOAD_FAILED', 502); };
   const failed = await f.api('/v1/chat/completions', { method: 'POST', body: { stream: true, messages: [user()] } });
   assert.equal(failed.status, 502); assert.equal((await failed.json()).error.code, 'NATIVE_IMAGE_UPLOAD_FAILED');
-  f.app.provider.uploadImages = async () => { uploads++; return []; };
+  f.robin.uploadImages = async () => { uploads++; return []; };
   const missing = await f.api('/v1/responses', { method: 'POST', body: { stream: true, input: [{ role: 'user', content: [{ type: 'input_image', image_url: url(PNG) }] }] } });
   assert.equal(missing.status, 502); assert.equal((await missing.json()).error.code, 'INVALID_NATIVE_IMAGE_UPLOAD');
   assert.equal(uploads, 2); assert.equal(f.seen.length, 0);
@@ -528,7 +528,7 @@ test('Responses function_call_output accepts array output with input_text/input_
   const f = await fixture({ accountCount: 1, allowFailover: false, turns: [{ text: 'OK', mode: 3 }] });
   t.after(() => f.close());
   let uploadedCount = 0;
-  f.app.provider.uploadImages = async (_token, imgs) => {
+  f.robin.uploadImages = async (_token, imgs) => {
     uploadedCount += imgs.length;
     return imgs.map((img, i) => ({ blobId: `tool_img_${i}`, mimeType: img.mimeType }));
   };
@@ -562,7 +562,7 @@ test('Responses function_call_output accepts array output with input_text/input_
   const fRetry = await fixture({ accountCount: 2, allowAutomaticRecovery: true, turns: [{ text: 'RECOVERED', mode: 3 }] });
   t.after(() => fRetry.close());
   const uploadCalls = [];
-  fRetry.app.provider.uploadImages = async (_token, imgs, opts) => {
+  fRetry.robin.uploadImages = async (_token, imgs, opts) => {
     uploadCalls.push({ count: imgs.length, concurrency: opts?.concurrency });
     if (uploadCalls.length === 1) {
       // Simulate image 0 succeeding before image 1 triggers NATIVE_IMAGE_UPLOAD_RESET.
@@ -680,7 +680,7 @@ test('maxRequestImages enforces configurable gateway image gate (default 24) wit
   const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(() => f.close());
   assert.equal(f.store.settings().maxRequestImages, 24);
   let uploadCalls = 0;
-  f.app.provider.uploadImages = async (_token, imgs) => {
+  f.robin.uploadImages = async (_token, imgs) => {
     uploadCalls++;
     return imgs.map((img, i) => ({ blobId: `blob_${i}`, mimeType: img.mimeType }));
   };
@@ -1035,7 +1035,7 @@ test('Gateway HTTP /v1/chat/completions handles mixed remote image + inline audi
     downloadImages: async (items) => items.map(item => (item.url ? { kind: 'image', data: pngBytes, mimeType: 'image/png', width: 2, height: 2 } : item)),
   });
   t.after(f.close);
-  f.app.provider.uploadImages = async (_token, items) => {
+  f.robin.uploadImages = async (_token, items) => {
     uploadedBatches.push(items.map(i => ({ mimeType: i.mimeType, bytes: i.data.length })));
     return items.map((item, idx) => ({ mimeType: item.mimeType, blobId: `blob_${uploadedBatches.length}_${idx}` }));
   };

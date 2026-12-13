@@ -169,7 +169,7 @@ export class AdmissionQueue {
     if (canAttachFollower?.()) {
       return Promise.resolve({ attachedFollower: true, reservation: null, queueWaitMs: 0, release: () => {} });
     }
-    if (!this.hasEligibleAccount(model)) {
+    if (!this.hasEligibleAccount(model, selectionHint?.autoRoute)) {
       return Promise.reject(fault("NO_AVAILABLE_ACCOUNTS", 503));
     }
     // Drain any already-dispatchable waiters first so newcomers cannot jump ahead
@@ -276,7 +276,7 @@ export class AdmissionQueue {
         waiter.settleReject(fault("REQUEST_CANCELLED", 499), true, false);
         continue;
       }
-      if (!this.hasEligibleAccount(waiter.model)) {
+      if (!this.hasEligibleAccount(waiter.model, waiter.selectionHint?.autoRoute)) {
         waiter.settleReject(fault("NO_AVAILABLE_ACCOUNTS", 503), false, false);
         continue;
       }

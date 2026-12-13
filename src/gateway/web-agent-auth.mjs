@@ -9,12 +9,17 @@ const EXCHANGE_UA = 'GeminiDesktop/1.150.3.1601';
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
 const MAX_REDIRECTS = 12;
 const REFRESH_MARGIN_MS = 5 * 60_000;
+const EXCHANGE_MAX_BYTES = 1024 * 1024;
+
+// This client is only used after validating the Google destination; ordinary
+// gateway fetches keep their native dispatcher and process-wide header limits.
+const webAgentFetch = (url, init) => fetchWithProxy(url, init, { boundedDirect: true });
 
 function fail(code, status = 502) {
   throw protocolError(code, status);
 }
 
-function transportFailure(error, phase = 'open') {
+function transportFailure(error, phase = 'open', status = null, receivedBytes = 0) {
   if (error?.code && /^(?:NATIVE|WEB_AGENT|ACCOUNT)_[A-Z0-9_]+$/.test(String(error.code))) throw error;
   const causeCode = error?.code ?? error?.cause?.code ?? '';
   const message = typeof error?.message === 'string' ? error.message : '';
@@ -23,12 +28,38 @@ function transportFailure(error, phase = 'open') {
   wrapped.providerMode = 'web-agent';
   wrapped.nativeEvidence = {
     phase,
-    upstreamHttpStatus: null,
+    upstreamHttpStatus: status,
+    receivedBytes,
     wireEnded: false,
     modelCompleted: false,
-    upstreamMessage: detail || 'Web Agent outbound request failed',
+    upstreamMessage: phase === 'read'
+      ? 'Web Agent upstream response interrupted'
+      : detail || 'Web Agent outbound request failed',
   };
   throw wrapped;
+}
+
+// Bound actual incoming bytes, not the size of a fully buffered response.
+// Exiting the async iterator early cancels the stream, including a CONNECT body.
+export async function readWebAgentText(response, limit = 8 * 1024 * 1024, signal) {
+  if (!response.body) return '';
+  const decoder = new TextDecoder();
+  let receivedBytes = 0;
+  let text = '';
+  try {
+    for await (const chunk of response.body) {
+      signal?.throwIfAborted();
+      receivedBytes += chunk.byteLength;
+      if (receivedBytes > limit) fail('RESPONSE_TOO_LARGE');
+      text += decoder.decode(chunk, { stream: true });
+    }
+    signal?.throwIfAborted();
+    return text + decoder.decode();
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error?.code === 'RESPONSE_TOO_LARGE') throw error;
+    transportFailure(error, 'read', response.status, receivedBytes);
+  }
 }
 
 function stripXssi(raw) {
@@ -187,7 +218,7 @@ export class WebCookieJar {
 
 export class WebAgentCredentialManager {
   constructor({
-    fetchImpl = fetchWithProxy,
+    fetchImpl = webAgentFetch,
     now = () => Date.now(),
     exchangeUserAgent = EXCHANGE_UA,
     webUserAgent = WEB_UA,
@@ -207,6 +238,7 @@ export class WebAgentCredentialManager {
 
   close() {
     this.cache.clear();
+    for (const entry of this.pending.values()) entry.controller.abort();
     this.pending.clear();
   }
 
@@ -218,24 +250,48 @@ export class WebAgentCredentialManager {
   }
 
   async get(account, signal, { force = false } = {}) {
+    signal?.throwIfAborted();
     const key = this.#tokenKey(account);
-    const cached = this.cache.get(account.id);
+    const id = account.id;
+    const cached = this.cache.get(id);
     if (!force && cached?.tokenKey === key && cached.expiresAt > this.now() + REFRESH_MARGIN_MS) {
       return cached;
     }
-    if (!force) {
-      const inFlight = this.pending.get(account.id);
-      if (inFlight?.tokenKey === key) return inFlight.promise;
+    let entry = this.pending.get(id);
+    if (force || !entry || entry.tokenKey !== key || entry.controller.signal.aborted) {
+      this.cache.delete(id);
+      entry = { tokenKey: key, controller: new AbortController(), waiters: 0 };
+      this.pending.set(id, entry);
+      entry.promise = this.#exchange(account, key, entry.controller.signal)
+        .then(credential => {
+          // A late exchange must not repopulate an invalidated account or
+          // replace a fresh credential after a token change.
+          if (this.pending.get(id) === entry) this.cache.set(id, credential);
+          return credential;
+        })
+        .finally(() => {
+          entry.done = true;
+          if (this.pending.get(id) === entry) this.pending.delete(id);
+        });
     }
 
-    const promise = this.#exchange(account, key, signal);
-    this.pending.set(account.id, { tokenKey: key, promise });
+    // A request timeout/disconnect only detaches that request, not its peers.
+    entry.waiters++;
+    let onAbort;
     try {
-      const credential = await promise;
-      this.cache.set(account.id, credential);
-      return credential;
+      if (!signal) return await entry.promise;
+      const cancelled = new Promise((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      });
+      return await Promise.race([entry.promise, cancelled]);
     } finally {
-      if (this.pending.get(account.id)?.promise === promise) this.pending.delete(account.id);
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      if (--entry.waiters === 0 && !entry.done) {
+        if (this.pending.get(id) === entry) this.pending.delete(id);
+        entry.controller.abort();
+      }
     }
   }
 
@@ -258,14 +314,15 @@ export class WebAgentCredentialManager {
       fail('WEB_AGENT_COOKIE_EXCHANGE_FAILED', 503);
     }
 
-    const raw = await response.text();
     if (!response.ok) {
+      await response.body?.cancel();
       if (response.status === 400 || response.status === 401 || response.status === 403) {
         fail('NATIVE_PERMISSION_OR_AUTH', 401);
       }
       fail('WEB_AGENT_COOKIE_EXCHANGE_FAILED', 503);
     }
 
+    const raw = await readWebAgentText(response, EXCHANGE_MAX_BYTES, signal);
     let parsed;
     try {
       parsed = JSON.parse(stripXssi(raw));
@@ -340,7 +397,8 @@ export class WebAgentCredentialManager {
     if (cookie) headers.set('Cookie', cookie);
     let response;
     try {
-      response = await this.fetch(url, { ...init, headers });
+      // Only navigateWithCredential follows redirects and validates each hop.
+      response = await this.fetch(url, { ...init, headers, redirect: 'manual' });
     } catch (error) {
       if (init.signal?.aborted) throw error;
       transportFailure(error, 'open');

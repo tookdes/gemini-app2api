@@ -46,7 +46,7 @@ test("queueing ON: single account with maxConcurrent=8 smoothly queues 5 concurr
   const gates = [];
   let readyWhileBusy = null;
 
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const idx = started++;
     const gate = gateControl();
     gates.push(gate);
@@ -160,7 +160,7 @@ test("queueing ON: cross-model non-HoL wakeup lets idle hydrogen account bypass 
   f.store.save();
 
   const carbonGates = [];
-  f.app.provider.openTurn = (_token, options) => {
+  f.robin.openTurn = (_token, options) => {
     if (options.modeCategory === 8) {
       const gate = gateControl();
       carbonGates.push(gate);
@@ -226,7 +226,7 @@ test("queueing ON: enforces maxPending, maxQueuedRawBytes, timeout, client disco
 
   const gates = [];
   let providerStarts = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     providerStarts++;
     const gate = gateControl();
     gates.push(gate);
@@ -313,7 +313,7 @@ test("queueing ON: gateway.close() immediately rejects queued waiters with 503 S
   });
 
   const gates = [];
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const gate = gateControl();
     gates.push(gate);
     return {
@@ -351,7 +351,7 @@ test("queueing ON: disabling last eligible account wakes queued waiter immediate
   t.after(f.close);
 
   const gates = [];
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const gate = gateControl();
     gates.push(gate);
     return {
@@ -399,7 +399,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
 
   // 1) Reason 8 twice -> succeeds on 3rd attempt cleanly.
   let attempts = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const n = ++attempts;
     return {
       events: {
@@ -424,7 +424,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
 
   // 2) Persistent reason 8 exhausts cleanly after 3 attempts and preserves real 429 (never 503, no Retry-After).
   attempts = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     attempts++;
     return {
       events: {
@@ -445,7 +445,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
   // 3) Exhausted reasons 2, 3, 6 NEVER trigger same-account backoff (1 attempt only).
   for (const reason of [2, 3, 6]) {
     attempts = 0;
-    f.app.provider.openTurn = () => {
+    f.robin.openTurn = () => {
       attempts++;
       return {
         events: {
@@ -469,7 +469,7 @@ test("reason-8 downgrade backoff ON: recovers on single account, paces queued re
   let downgradeTriggeredAt = 0;
   let hydrogenRanDuringPacing = false;
   let neonTurnCount = 0;
-  f.app.provider.openTurn = (_token, options) => {
+  f.robin.openTurn = (_token, options) => {
     if (options.modeCategory === 1) {
       hydrogenRanDuringPacing = true;
       return {
@@ -546,7 +546,7 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
   t.after(fMulti.close);
 
   let calls = 0;
-  fMulti.app.provider.openTurn = () => {
+  fMulti.robin.openTurn = () => {
     calls++;
     return {
       events: {
@@ -578,7 +578,7 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
   t.after(fShort.close);
   fShort.store.updateSettings({ timeoutMs: 2000 });
   let shortAttempts = 0;
-  fShort.app.provider.openTurn = () => {
+  fShort.robin.openTurn = () => {
     shortAttempts++;
     return {
       events: {
@@ -604,7 +604,7 @@ test("reason-8 downgrade backoff: multi-account fails over in 0ms, deadline guar
   });
   t.after(fLive.close);
   let liveAttempts = 0;
-  fLive.app.provider.openTurn = () => {
+  fLive.robin.openTurn = () => {
     liveAttempts++;
     return {
       events: {
@@ -630,7 +630,7 @@ test("queueing ON: MCP ask_gemini queues cleanly and RequestResumption followers
   t.after(f.close);
 
   const gates = [];
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const gate = gateControl();
     gates.push(gate);
     return {
@@ -733,7 +733,7 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
   t.after(f1.close);
 
   const gates1 = [];
-  f1.app.provider.openTurn = () => {
+  f1.robin.openTurn = () => {
     const gate = gateControl();
     gates1.push(gate);
     return {
@@ -791,7 +791,7 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
 
   const usedAccounts = [];
   let failFirst = true;
-  f2.app.provider.openTurn = (token) => {
+  f2.robin.openTurn = (token) => {
     const acc = f2.store.data.accounts.find((a) => token.includes(a.id) || true);
     return {
       events: {
@@ -826,7 +826,7 @@ test("P1 regressions: identical queued resumable waiter attaches immediately whe
     queueMaxPending: 4,
   });
   const gates3 = [];
-  f3.app.provider.openTurn = () => {
+  f3.robin.openTurn = () => {
     const gate = gateControl();
     gates3.push(gate);
     return {
@@ -930,7 +930,7 @@ test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff
 
   // Prove downgradeBackoffRetries=1 took effect live (1st attempt reason-8 -> retries same account -> 200).
   let backoffCalls = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     backoffCalls++;
     return {
       events: {
@@ -952,7 +952,7 @@ test("Admin API PATCH /admin/api/settings toggles queueing and downgrade backoff
 
   // Prove queueing took effect live, and disabling queueWaitMs=0 mid-queue cleanly rejects waiting requests with 429 GATEWAY_BUSY.
   const gates = [];
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const gate = gateControl();
     gates.push(gate);
     return {

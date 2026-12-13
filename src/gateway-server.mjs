@@ -173,12 +173,14 @@ try {
   process.on("SIGTERM", onSignal);
   process.on("SIGHUP", onSignal);
   if (process.platform === "win32") process.on("SIGBREAK", onSignal);
+  const startup = app.overview();
   console.log(
     JSON.stringify({
       event: "gateway.started",
       mode: "native-direct",
       origin,
-      ready: app.overview().ready,
+      ready: startup.ready,
+      routingCapabilities: startup.routingCapabilities,
       toolProtocol: "prompt",
       nativeYoutubeEnabled: store.settings().nativeYoutubeEnabled,
     }),

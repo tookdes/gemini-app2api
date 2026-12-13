@@ -236,7 +236,7 @@ test('150K-token synthetic Pi history over real HTTP/2: all 6 INVALID_TOOL_JSON 
   const f = await fixture({ accountCount: 4, allowFailover: false, allowAutomaticRecovery: true });
   t.after(f.close);
   const seenPrompts = [];
-  f.app.provider.openTurn = (token, opts) => {
+  f.robin.openTurn = (token, opts) => {
     seenPrompts.push({
       systemLen: opts.systemInstruction?.length ?? 0,
       userText: opts.messages.map(msg => msg.content).join('\n'),
@@ -326,7 +326,7 @@ test('high-fanout 8 parallel tool calls + 16KB escaped code payload fragmented i
 
   const f = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
   t.after(f.close);
-  f.app.provider.openTurn = (token, opts) => openDirectTurn(token, opts, { connect });
+  f.robin.openTurn = (token, opts) => openDirectTurn(token, opts, { connect });
 
   const startedAt = Date.now();
   const res = await f.api('/v1/chat/completions', {
@@ -370,7 +370,7 @@ test('multi-call partial failure matrix across Gateway SSE, Pi stream, and OpenC
 
   // A1: Committed Call #1 on Frame 1 + broken Call #2 on Frame 2 -> preserves Call #1 cleanly, zero retry.
   let gwSalvageAttempts = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     gwSalvageAttempts++;
     return {
       events: (async function* () {
@@ -393,7 +393,7 @@ test('multi-call partial failure matrix across Gateway SSE, Pi stream, and OpenC
 
   // A2: Uncommitted same-frame Call #1 + broken Call #2 -> retries cleanly and delivers BOTH Call #1 and Call #2.
   let gwRetryAttempts = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     gwRetryAttempts++;
     const text = gwRetryAttempts === 1 ? call1 + call2Bad : call1 + call2Good;
     return {
@@ -485,7 +485,7 @@ test('long-context keepalive pre-commit recovery, 4-call hallucination early-sto
   const fKeepalive = await fixture({ accountCount: 3, allowFailover: false, allowAutomaticRecovery: true, keepaliveHeadersDelayMs: 40 });
   t.after(fKeepalive.close);
   let kaAttempts = 0;
-  fKeepalive.app.provider.openTurn = () => {
+  fKeepalive.robin.openTurn = () => {
     kaAttempts++;
     return {
       events: (async function* () {
@@ -521,7 +521,7 @@ test('long-context keepalive pre-commit recovery, 4-call hallucination early-sto
     toolFence('read', { path: 'd.js' }),
   ].join('');
   let cancelledEarly = false;
-  fHalluc.app.provider.openTurn = () => ({
+  fHalluc.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'frame', bytes: makeNativeFrame(fourCalls + '[Caller tool result] {"tool_call_id":"fake","content":"LEAKED"}', { complete: false }) };
       await new Promise(() => {}); // would hang forever if early-stop did not fire
@@ -558,7 +558,7 @@ test('long-context keepalive pre-commit recovery, 4-call hallucination early-sto
     }
     return 'synthetic-valid-token';
   };
-  fCascade.app.provider.uploadImages = async (_token, batch) => {
+  fCascade.robin.uploadImages = async (_token, batch) => {
     if (step === 0) {
       uploadResetCount++;
       if (uploadResetCount >= 3) step++; // exhaust 3 inner upload attempts -> fail over to next account
@@ -570,7 +570,7 @@ test('long-context keepalive pre-commit recovery, 4-call hallucination early-sto
       bytes: img.data.length,
     }));
   };
-  fCascade.app.provider.openTurn = (_tok, opts) => {
+  fCascade.robin.openTurn = (_tok, opts) => {
     const cur = step++;
     observedLengths.push(opts.messages.map(msg => msg.content).join('').length);
     return {
@@ -602,18 +602,18 @@ test('long-context keepalive pre-commit recovery, 4-call hallucination early-sto
 test('verified post_tool and post_output idle stalls keep sticky session pinned and preserve per-account image blob cache', async t => {
   const f = await fixture({ accountCount: 3, allowFailover: false, allowAutomaticRecovery: true });
   t.after(f.close);
-  f.app.provider.postToolIdleMs = 50;
-  f.app.provider.postOutputIdleMs = 50;
-  f.app.provider.postOutputToolIdleMs = 50;
+  f.robin.postToolIdleMs = 50;
+  f.robin.postOutputIdleMs = 50;
+  f.robin.postOutputToolIdleMs = 50;
   const PNG_1X1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
   const goodCall = toolFence('read', { path: 'src/app.mjs' });
   let uploadCalls = 0;
   let turnIndex = 0;
-  f.app.provider.uploadImages = async (_tok, batch) => {
+  f.robin.uploadImages = async (_tok, batch) => {
     uploadCalls++;
     return batch.map((img, i) => ({ blobId: `cached-blob-${uploadCalls}-${i}`, mimeType: img.mimeType, bytes: img.data.length }));
   };
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const idx = turnIndex++;
     return {
       events: (async function* () {
@@ -678,9 +678,9 @@ test('verified post_tool and post_output idle stalls keep sticky session pinned 
 test('Issue #6: Responses SSE short verified postOutputIdleStall completes with response.error: null and next turn in same conversation succeeds', async t => {
   const f = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
   t.after(f.close);
-  f.app.provider.postOutputIdleMs = 50;
+  f.robin.postOutputIdleMs = 50;
   let turn = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const idx = turn++;
     return {
       events: (async function* () {
@@ -741,10 +741,10 @@ test('Issue #6: Responses SSE short verified postOutputIdleStall completes with 
 test('Issue #9: tool_choice=auto pre-fence preamble survives >postOutputIdleMs pause and delivers large tool_call on both Responses SSE and JSON, while true stalls stay bounded', async t => {
   const f = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
   t.after(f.close);
-  f.app.provider.postCompleteGraceMs = 40;
-  f.app.provider.postToolIdleMs = 50;
-  f.app.provider.postOutputIdleMs = 60;
-  f.app.provider.postOutputToolIdleMs = 450;
+  f.robin.postCompleteGraceMs = 40;
+  f.robin.postToolIdleMs = 50;
+  f.robin.postOutputIdleMs = 60;
+  f.robin.postOutputToolIdleMs = 450;
 
   const responsesTools = PI_SHAPED_TOOLS.map(t => ({ type: 'function', ...t.function }));
   const largePayload = 'export const line = "synthetic-content";\n'.repeat(120);
@@ -753,7 +753,7 @@ test('Issue #9: tool_choice=auto pre-fence preamble survives >postOutputIdleMs p
   // 1. Both SSE and JSON: preamble -> 120ms silence (> 60ms postOutputIdleMs, < 260ms postOutputToolIdleMs) -> large tool_call succeeds on attempt 1.
   for (const stream of [true, false]) {
     let attempts = 0;
-    f.app.provider.openTurn = () => {
+    f.robin.openTurn = () => {
       attempts++;
       return {
         events: (async function* () {
@@ -795,7 +795,7 @@ test('Issue #9: tool_choice=auto pre-fence preamble survives >postOutputIdleMs p
   // 2. True stall with tool_choice=auto (never emits a tool_call) still finishes promptly around postOutputToolIdleMs
   //    with response.completed + error: null (Issue #6 preserved, never waits for 600s timeoutMs).
   let stalledAttempts = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     stalledAttempts++;
     return {
       events: (async function* () {
@@ -836,18 +836,18 @@ test('Issue #9: tool_choice=auto pre-fence preamble survives >postOutputIdleMs p
 test('Issue #9: thought growth + one-shot rebase extend awaitingOptionalTool safely while duplicates, oscillation, post_complete, and thought-only cap stay strictly bounded', async t => {
   const f = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
   t.after(f.close);
-  f.app.provider.postCompleteGraceMs = 40;
-  f.app.provider.postToolIdleMs = 50;
-  f.app.provider.postOutputIdleMs = 50;
-  f.app.provider.postOutputToolIdleMs = 110;
-  f.app.provider.maxPostOutputThoughtHoldMs = 360;
+  f.robin.postCompleteGraceMs = 40;
+  f.robin.postToolIdleMs = 50;
+  f.robin.postOutputIdleMs = 50;
+  f.robin.postOutputToolIdleMs = 110;
+  f.robin.maxPostOutputThoughtHoldMs = 360;
 
   const responsesTools = PI_SHAPED_TOOLS.map(t => ({ type: 'function', ...t.function }));
   const finalToolText = `Preparing patch.\n${toolFence('read', { path: 'src/index.mjs' })}`;
 
   // 1. Same-frame preamble + pre-text thought growth (500B) MUST keep allowThoughtRebase armed so a subsequent
   //    smaller post-preamble thought block (100B -> 180B -> 260B) still extends awaitingOptionalTool until tool_call arrives.
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame('', { complete: false, thoughtText: 'T'.repeat(300) }) };
@@ -874,7 +874,7 @@ test('Issue #9: thought growth + one-shot rebase extend awaitingOptionalTool saf
   assert.equal(wGrow.includes('"incomplete":true'), false);
 
   // 2. Duplicate or oscillating/shrinking thoughts MUST NOT extend postOutputToolIdleMs forever.
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame('Checking state.', { complete: false, thoughtText: 'x'.repeat(200) }) };
@@ -896,7 +896,7 @@ test('Issue #9: thought growth + one-shot rebase extend awaitingOptionalTool saf
   assert.ok(elapsedOsc < 320, `oscillating/duplicate thoughts must not extend timer forever, took ${elapsedOsc}ms`);
 
   // 3. Unbounded strictly-growing thoughts with zero visible text progress MUST hit maxPostOutputThoughtHoldMs cap.
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame('Still thinking.', { complete: false, thoughtText: 't'.repeat(50) }) };
@@ -918,7 +918,7 @@ test('Issue #9: thought growth + one-shot rebase extend awaitingOptionalTool saf
   assert.ok(elapsedCap >= 300 && elapsedCap < 900, `unbounded thoughts must stop at maxPostOutputThoughtHoldMs (~360ms), took ${elapsedCap}ms`);
 
   // 4. Growing thoughts AFTER modelComplete=true MUST NOT extend postCompleteGraceMs (40ms).
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame('Finished answer.', { complete: true, thoughtText: 't'.repeat(50) }) };
@@ -944,14 +944,14 @@ test('Issue #9: thought growth + one-shot rebase extend awaitingOptionalTool saf
 test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdleMs:null disable, !incremental stream:false/postToolIdleStall order & sink error)', async t => {
   const f = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: false });
   t.after(f.close);
-  f.app.provider.postCompleteGraceMs = 40;
-  f.app.provider.postToolIdleMs = 50;
-  f.app.provider.postOutputIdleMs = 60;
-  f.app.provider.postOutputToolIdleMs = 500;
+  f.robin.postCompleteGraceMs = 40;
+  f.robin.postToolIdleMs = 50;
+  f.robin.postOutputIdleMs = 60;
+  f.robin.postOutputToolIdleMs = 500;
 
   // 1. Closing ``` without trailing newline must classify as post_tool (~50ms), NOT post_output_tool (~500ms).
   const noTrailingLfTool = 'Running read.\n```tool_call\n{"name":"read","arguments":{"path":"src/no-lf.mjs"}}\n```';
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame(noTrailingLfTool, { complete: false }) };
@@ -972,7 +972,7 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
   assert.ok(elapsedNoLf < 350, `closing fence without trailing LF should use postToolIdleMs (50ms), took ${elapsedNoLf}ms`);
 
   // 2. Non-incremental response_format (json_object) stall flushes validated JSON on BOTH stream:true and stream:false.
-  f.app.provider.openTurn = (_token, opts) => ({
+  f.robin.openTurn = (_token, opts) => ({
     events: (async function* () {
       if (opts?.emitHeaders) yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame('{"ok":true,"count":3}', { complete: false }) };
@@ -1014,7 +1014,7 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
   //    and resolves on postToolIdleMs (~50ms), NOT postOutputToolIdleMs (500ms).
   const responsesTools = PI_SHAPED_TOOLS.map(t => ({ type: 'function', ...t.function }));
   const callThenText = `${toolFence('read', { path: 'src/order.mjs' })}Trailing explanation after call.`;
-  f.app.provider.openTurn = (_token, opts) => ({
+  f.robin.openTurn = (_token, opts) => ({
     events: (async function* () {
       if (opts?.emitHeaders) yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame(callThenText, { complete: false }) };
@@ -1043,7 +1043,7 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
   assert.deepEqual(compOrder.response.output.map(o => o.type), ['function_call', 'message'], 'non-incremental stall must preserve exact call -> text item order');
 
   // 4. Non-incremental stall sink failure MUST propagate the sink error instead of marking benign stall or partialResult.
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'frame', bytes: makeNativeFrame('{"ok":true}', { complete: false }) };
       await new Promise(() => {});
@@ -1062,7 +1062,7 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
 
   // 4b. Incremental closing fence without trailing LF whose sink rejects the flushed call MUST propagate
   //     the sink error and NEVER claim postToolIdleStall=true.
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame('```tool_call\n{"name":"read","arguments":{"path":"src/reject.mjs"}}\n```', { complete: false }) };
@@ -1082,7 +1082,7 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
 
   // 5. Intermediate pre-text frame with modelComplete=true and empty text followed by >postCompleteGraceMs pause
   //    MUST NOT trigger a premature 2s cancel, and subsequent text frames must refresh modelCompleteAt (not inherit t1).
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'frame', bytes: makeNativeFrame('', { complete: true }) };
       await new Promise(r => setTimeout(r, 120));
@@ -1100,9 +1100,9 @@ test('Issue #9: review-hardening invariants (empty completed hang, postOutputIdl
   assert.equal(preTextCompleteRes.content, 'Delayed answer after pre-text complete frame. Final tail.');
 
   // 6. Setting postOutputIdleMs: null without postOutputToolIdleMs disables auto-tool post_output idle too.
-  f.app.provider.postOutputIdleMs = null;
-  f.app.provider.postOutputToolIdleMs = undefined;
-  f.app.provider.openTurn = () => ({
+  f.robin.postOutputIdleMs = null;
+  f.robin.postOutputToolIdleMs = undefined;
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'headers', status: 200 };
       yield { type: 'frame', bytes: makeNativeFrame('Waiting with postOutputIdleMs disabled.', { complete: false }) };

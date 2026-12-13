@@ -9,7 +9,7 @@ import tls from 'node:tls';
 import { Duplex, Readable } from 'node:stream';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
-const MAX_PROXY_RESPONSE_HEADER_BYTES = 64 * 1024;
+const MAX_RESPONSE_HEADER_BYTES = 64 * 1024;
 
 function proxyError(code) {
   const error = new Error(code);
@@ -253,9 +253,13 @@ function normalizeHeaders(headers) {
   return out;
 }
 
-export async function fetchWithProxy(url, init = {}, { env = process.env, fetchImpl = fetch, tlsOptions = {} } = {}) {
+export async function fetchWithProxy(url, init = {}, {
+  env = process.env, fetchImpl = fetch, tlsOptions = {}, boundedDirect = false,
+} = {}) {
   const proxyUrl = fetchImpl === fetch ? resolveOutboundProxy(url, env) : null;
-  if (!proxyUrl) return fetchImpl(url, init);
+  // Web Agent opt-in: keep its header ceiling and redirect handling identical
+  // for direct/NO_PROXY and CONNECT. Do not replace generic fetch semantics.
+  if (!proxyUrl && (!boundedDirect || fetchImpl !== fetch)) return fetchImpl(url, init);
   const target = url instanceof URL ? url : new URL(url);
   if (target.protocol !== 'https:') return fetchImpl(url, init);
   const targetHost = stripBrackets(target.hostname);
@@ -274,8 +278,8 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
       if (transportClosed) return;
       transportClosed = true;
       init.signal?.removeEventListener('abort', onAbort);
-      try { socket.destroy(); } catch {}
-      try { tunnel.destroy(); } catch {}
+      try { socket?.destroy(); } catch {}
+      try { tunnel?.destroy(); } catch {}
     };
     const done = (err, value) => {
       if (settled) return;
@@ -287,19 +291,18 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
         resolve(value);
       }
     };
-    const tunnel = createConnectTunnel(proxyUrl, targetHost, targetPort, {
+    const tunnel = proxyUrl ? createConnectTunnel(proxyUrl, targetHost, targetPort, {
       signal: init.signal,
       rejectUnauthorized: tlsOptions.proxyRejectUnauthorized ?? true,
       ...(tlsOptions.proxyCa ? { ca: tlsOptions.proxyCa } : {}),
-    });
-    const socket = tls.connect({
+    }) : null;
+    const socket = tunnel ? tls.connect({
       socket: tunnel,
       servername: net.isIP(targetHost) ? undefined : targetHost,
       ALPNProtocols: ['http/1.1'],
       rejectUnauthorized: tlsOptions.rejectUnauthorized ?? true,
       ...(tlsOptions.ca ? { ca: tlsOptions.ca } : {}),
-    });
-    // Omit `agent` so Node uses `createConnection` directly instead of constructing a per-request Agent that ignores it.
+    }) : null;
     const req = https.request({
       host: targetHost,
       port: targetPort,
@@ -309,8 +312,13 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
       // Gemini web responses can legitimately exceed Node's default 16 KiB
       // response-header parser limit because of Set-Cookie and security headers.
       // Keep this request-scoped and bounded instead of raising the whole process.
-      maxHeaderSize: MAX_PROXY_RESPONSE_HEADER_BYTES,
-      createConnection: () => socket,
+      maxHeaderSize: MAX_RESPONSE_HEADER_BYTES,
+      // A proxied request must omit agent so Node honors createConnection.
+      ...(socket ? { createConnection: () => socket } : {
+        agent: false,
+        rejectUnauthorized: tlsOptions.rejectUnauthorized ?? true,
+        ...(tlsOptions.ca ? { ca: tlsOptions.ca } : {}),
+      }),
     }, (res) => {
       responseStream = res;
       const status = res.statusCode || 502;

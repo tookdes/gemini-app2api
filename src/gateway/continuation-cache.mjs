@@ -22,7 +22,7 @@ function canonicalJsonValue(value) {
 
 const GATEWAY_STRICT_TOOL_CALL_ID_RE = /^call([0-9a-f]{24})$/;
 
-function normalizeToolCallIdForPrefixKey(id) {
+export function normalizeToolCallIdForPrefixKey(id) {
   if (typeof id !== "string") return "";
   // Canonicalize OpenClaw `toolCallIdMode: "strict"` (`call<24hex>`) back to
   // the gateway's exact emitted `call_<24hex>` form; keep all other caller IDs verbatim.

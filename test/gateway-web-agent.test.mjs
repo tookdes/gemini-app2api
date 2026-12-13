@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AccountProviderRouter, buildWebAgentExtensionHeader, decodeGraphQLStreamItems, detectWebAgentGraphqlSignature, detectWebAgentLocale, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, summarizeWebAgentItems, webAgentErrorCode, webAgentSummaryFailureCode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+import { AccountProviderRouter, buildWebAgentExtensionHeader, decodeGraphQLStreamItems, detectWebAgentGraphqlSignature, detectWebAgentLocale, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, summarizeWebAgentItems, webAgentErrorCode, webAgentSummaryFailureCode, WebAgentProvider, WebAgentTransport } from '../src/gateway/web-agent-provider.mjs';
 import { WebAgentCredentialManager, WebCookieJar, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
+import { EventEmitter } from 'node:events';
+import { createResponseDelivery } from '../src/gateway/response-delivery.mjs';
+import { AccountPool } from '../src/gateway/pool.mjs';
+import { normalizeChatRequest } from '../src/openai-contract.mjs';
 
 class FakeAccounts {
   constructor(records) { this.records = new Map(records.map((a) => [a.id, a])); }
@@ -89,7 +93,7 @@ test('Web Agent accepts usable text even when GraphQL includes non-fatal errors'
     phase: 'FAILED',
     text: 'usable fenced tool call',
     errors: [{ code: 'PARTIAL_FAILURE' }],
-  }), null);
+  }), 'NATIVE_TURN_FAILED');
   assert.equal(webAgentSummaryFailureCode({
     phase: 'FAILED',
     text: '',
@@ -107,6 +111,7 @@ test('flash-lite accepts Hydrogen fallback while Neon and Carbon remain strict',
   assert.equal(isAcceptableResolvedMode(6, 1), true);
   assert.equal(isAcceptableResolvedMode(3, 3), true);
   assert.equal(isAcceptableResolvedMode(8, 8), true);
+  assert.equal(isAcceptableResolvedMode(3, null), false);
   assert.equal(isAcceptableResolvedMode(3, 1), false);
   assert.equal(isAcceptableResolvedMode(8, 1), false);
   assert.equal(isAcceptableResolvedMode(3, 6), false);
@@ -205,6 +210,187 @@ test('Web Agent summary keeps longer progressive text but accepts a shorter term
     make('RUNNING', 'long progressive draft'),
     make('COMPLETED', 'final'),
   ]).text, 'final');
+});
+
+// Exercise the real transport and parser with synthetic responses, never live Google.
+const progress = (phase, markdownResponse, extra = {}) => ({
+  data: { generate: { phase, turn: {
+    currentTurnIdentifiers: { conversationId:'cid', requestId:'rid', responseId:'pid' },
+    response: { modelResponses: [{ resolvedModeCategory:'MODE_CATEGORY_PRO', modelAttributionName:'4 Neon', markdownResponse, ...extra }] },
+  } } },
+});
+function simulatedWeb(...replies) {
+  const posts = [], credential = {};
+  const transport = new WebAgentTransport({ credentialManager: {
+    get: async () => credential,
+    invalidate() {},
+    navigateWithCredential: async () => ({
+      url: new URL('https://gemini.google.com/agent'),
+      response: new Response('window.WIZ_global_data = {};'),
+    }),
+    async fetchWithCredential(_, url, options) {
+      if (options.method !== 'POST') return new Response('mock-xsrf');
+      posts.push(JSON.parse(options.body).variables.input.request);
+      const reply = replies.shift();
+      assert.notEqual(reply, undefined, 'unexpected retry');
+      return reply instanceof Response ? reply : new Response(typeof reply === 'string' ? reply : JSON.stringify(reply));
+    },
+  } });
+  const provider = new WebAgentProvider(fakeAccounts(), { transport });
+  const run = (extra = {}, onDelta = () => {}) => provider.runTurn(webAccount.id,
+    base([{ role: 'user', content: 'ping' }], extra), onDelta, { owner: 'worker' });
+  return { run, posts, provider };
+}
+
+test('incomplete Web streams cannot publish progress text, release calls, or seed the cursor', async () => {
+  const draft = progress('RUNNING', '```tool_call\n{"name":"lookup","arguments":{}}\n```');
+  for (const [raw,code] of [
+    [[draft], 'INCOMPLETE_NATIVE_RESPONSE'],
+    ['[' + JSON.stringify(draft) + ',{"data":', 'INCOMPLETE_NATIVE_RESPONSE'],
+    ['[' + JSON.stringify(progress('COMPLETED','text')), 'INCOMPLETE_NATIVE_RESPONSE'],
+    [[draft,{data:{generate:{phase:'FAILED',error:{code:'PARTIAL_FAILURE'}}}}], 'NATIVE_TURN_FAILED'],
+    [[draft,{data:{generate:{phase:'STOPPED'}}}], 'INCOMPLETE_NATIVE_RESPONSE'],
+    [[draft,{data:{generate:{phase:'REQUIRES_CLIENT_ACTION'}}}], 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED'],
+  ]) {
+    const { run,provider } = simulatedWeb(raw);
+    const emitted = [];
+    const tools = [{ type:'function', function:{ name:'lookup', parameters:{type:'object',properties:{}} } }];
+    await assert.rejects(run({ tools }, e => emitted.push(e)), error =>
+      error.code === code && error.nativeEvidence?.modelCompleted === false);
+    assert.equal(provider.sessions.size,0);
+    assert.deepEqual(emitted,[]);
+  }
+  const warning = { ...progress('COMPLETED','ok'), errors:[{code:'WARN'}] };
+  assert.equal((await simulatedWeb([warning]).run()).content,'ok');
+});
+
+test('Web Agent validates resolved mode, distinguishes missing labels from conflicts, and retains the Flash Lite fallback', async () => {
+  const turn = extra => simulatedWeb([progress('COMPLETED','ok',extra)]).run;
+  assert.equal((await turn({})()).nativeEvidence.attributionVerified,true);
+  assert.equal((await turn({ modelAttributionName:undefined })()).nativeEvidence.attributionVerified,false);
+  for (const extra of [
+    { modelAttributionName:'4 Hydrogen' },
+    { resolvedModeCategory:'MODE_CATEGORY_ULTRA' },
+    { resolvedModeCategory:'MODE_CATEGORY_UNKNOWN' },
+    { resolvedModeCategory:undefined, modelAttributionName:undefined },
+  ]) await assert.rejects(turn(extra)(), {code:'MODEL_DOWNGRADE_REJECTED'});
+  const fallback = await turn({resolvedModeCategory:'MODE_CATEGORY_FAST',modelAttributionName:'4 Hydrogen'})({model:'gemini-flash-lite'});
+  assert.equal(fallback.resolvedModeCategory,1);
+});
+
+test('response ID conflicts do not seed a cursor; multiple unselected drafts are not guessed', async () => {
+  const frame = progress('COMPLETED','answer',{responseId:'selected'});
+  frame.data.generate.turn.response.selectedResponseId = 'selected';
+  const {run,provider} = simulatedWeb([frame]);
+  const result = await run();
+  assert.equal(result.content,'answer');
+  assert.equal(result.nativeEvidence.ambiguousResponseId,true);
+  assert.equal(provider.sessions.size,0);
+  delete frame.data.generate.turn.response.selectedResponseId;
+  frame.data.generate.turn.response.modelResponses.push({responseId:'other',markdownResponse:'other answer'});
+  await assert.rejects(simulatedWeb([frame]).run(), {code:'EMPTY_NATIVE_RESPONSE'});
+});
+
+test('validated JSON is identical in Chat and Responses SSE, including whitespace and sole markdown fences', async () => {
+  for (const route of ['chat','responses']) for (const text of ['{"v":1}',' {"v":1}\n','```json\n{"v":1}\n```']) {
+    const {run} = simulatedWeb([progress('COMPLETED',text)]);
+    const wire = [];
+    const res = Object.assign(new EventEmitter(), {
+      setHeader(){}, writeHead(){}, getHeader(){}, removeHeader(){}, flushHeaders(){}, end(){},
+      write(chunk){ wire.push(chunk); return true; },
+    });
+    const delivery = createResponseDelivery(res,{stream:true,route,model:'gemini-neon',deferEmptyStart:true,promptChars:4});
+    try {
+      const result = await run({stream:true,response_format:{type:'json_object'}}, event => delivery.accept(event));
+      assert.equal(result.content,'{"v":1}');
+      await delivery.complete(result);
+      const packets = wire.join('').split('\n').filter(x=>x.startsWith('data: {')).map(x=>JSON.parse(x.slice(6)));
+      const actual = packets.map(x=>route==='chat' ? x.choices[0]?.delta.content :
+        x.type==='response.output_text.delta' ? x.delta : '').join('');
+      assert.equal(actual,result.content);
+    } finally { delivery.close(); }
+  }
+});
+
+test('Web retries share one turn ID, classify the next response afresh, and never follow redirects', async () => {
+  const authError = [{errors:[{code:'UNAUTHENTICATED'}]}];
+  for(const [responses,code] of [
+    [[authError,authError],'NATIVE_PERMISSION_OR_AUTH'],
+    [[new Response('XSRF token',{status:400}),new Response('XSRF token',{status:400})],'WEB_AGENT_XSRF_FAILED'],
+    [[new Response('',{status:401}),new Response('',{status:429})],'NATIVE_QUOTA_EXHAUSTED'],
+    [[new Response('',{status:403}),new Response('bad request',{status:400})],'WEB_AGENT_REQUEST_REJECTED'],
+    [[new Response('',{status:307})],'WEB_AGENT_UNEXPECTED_REDIRECT'],
+    [[new Response('',{status:503})],'NATIVE_UPSTREAM_UNAVAILABLE'],
+  ]){
+    const {run,posts} = simulatedWeb(...responses);
+    await assert.rejects(run(),{code});
+    assert.equal(posts.length,responses.length);
+    assert.equal(new Set(posts.map(v=>v.clientTurnId)).size,1);
+  }
+});
+
+test('Auto routes apply verified Robin plan eligibility at admission, reservation and failover', async () => {
+  const accounts = new FakeAccounts([
+    {id:'free',providerMode:'auto',enabled:true,status:'ready',subscription:{
+      source:'official',provider:'google-robin',rpc:'GetUserStatus',status:'ok',nativeTier:1,updatedAt:'2026-11-20T12:00:00.000Z'}},
+    {id:'pro',providerMode:'robin',enabled:true,status:'ready'},
+    {id:'web',providerMode:'web-agent',enabled:true,status:'ready'},
+  ]);
+  accounts.list = () => [...accounts.records.values()];
+  const pool = new AccountPool(accounts);
+  const router = new AccountProviderRouter(accounts,{robinProvider:{},webAgentProvider:{}});
+  const model = 'gemini-neon';
+  const route = router.autoRouteFor({tools:[{type:'function'}]});
+  assert.equal(route,'robin');
+  const plain = pool.reserveSlot(model,{preferredAccountId:'free',autoRoute:router.autoRouteFor({})});
+  assert.equal(plain.accountId,'free');
+  const chosen = await pool.run({model,autoRoute:route,owner:'worker',reservation:plain},async id=>({id}));
+  assert.equal(chosen.accountId,'pro');
+  const media = router.autoRouteFor({native_search:true});
+  assert.deepEqual(pool.available(model,media).map(a=>a.id),['pro']);
+  const slot = pool.reserveSlot(model,{preferredAccountId:'free',autoRoute:media});
+  assert.equal(slot.accountId,'pro');
+  const attempts = [];
+  await assert.rejects(pool.run({model,owner:'worker',reservation:slot,autoRoute:media},async id=>{
+    attempts.push(id);throw Object.assign(new Error('offline'),{code:'NATIVE_CONNECTION_FAILED',status:503});
+  }),{code:'NATIVE_CONNECTION_FAILED'});
+  assert.deepEqual(attempts,['pro']);
+  accounts.records.get('pro').enabled=false;
+  assert.equal(pool.hasEligibleAccount(model,media),false);
+  assert.equal(pool.reserveSlot(model,{autoRoute:media}),null);
+  assert.equal(pool.hasEligibleAccount(model,route),true); // forced Web supports prompt tools
+  pool.close();
+});
+
+test('Web prefix affinity survives a second pooled account without routing different owners or histories to the cursor', async () => {
+  const accounts = new FakeAccounts(['a','b'].map(id=>({id,providerMode:'auto',enabled:true,status:'ready'})));
+  accounts.list = () => [...accounts.records.values()];
+  const pool = new AccountPool(accounts);
+  const transport = new FakeTransport(['pong','next'].map(text=>({text,conversationId:'c',requestId:'r',responseId:'p'})));
+  const web = new WebAgentProvider(accounts,{transport});
+  const router = new AccountProviderRouter(accounts,{robinProvider:{},webAgentProvider:web});
+  const ask = [{role:'user',content:'ping'}];
+  const again = [...ask,{role:'assistant',content:'pong'},{role:'user',content:'next'}];
+  for (const messages of [ask,again]) {
+    const body = normalizeChatRequest(base(messages));
+    assert.equal(router.selectionHintFor('other',body),null);
+    const hint = router.selectionHintFor('worker',body);
+    const reservation = pool.reserveSlot(body.model,hint);
+    const result = await pool.run({owner:'worker',model:body.model,reservation},(id,ctx)=>
+      router.runTurn(id,body,()=>{},{...ctx,preNormalized:true}));
+    assert.equal(result.accountId,'a');
+    assert.equal(result.result.continued,messages===again);
+  }
+  pool.close();
+});
+
+test('account invalidation cannot be undone by a late Web turn', async () => {
+  const transport = new FakeTransport([{text:'pong',conversationId:'c',requestId:'r',responseId:'p'}]);
+  const provider = new WebAgentProvider(fakeAccounts(),{transport});
+  const old = provider.runTurn(webAccount.id,base([{role:'user',content:'ping'}]),()=>{},{owner:'worker',sessionId:'s'});
+  provider.invalidateAccount(webAccount.id);
+  await old;
+  assert.equal(provider.sessions.size,0);
 });
 
 test('WebAgentProvider continues by strict history prefix without a client session header', async () => {
@@ -635,4 +821,148 @@ test('WebAgentCredentialManager re-exchanges when the saved refresh token change
   const second = await manager.get(account);
   assert.equal(exchanges, 2);
   assert.notEqual(second.tokenKey, first.tokenKey);
+});
+
+function deferredWebExchange() {
+  const pending = [];
+  const manager = new WebAgentCredentialManager({
+    fetchImpl: async (url, init) => {
+      if (init.method === 'POST') {
+        assert.equal(init.redirect, 'error');
+        const { promise, resolve, reject } = Promise.withResolvers();
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+        pending.push({
+          signal: init.signal,
+          finish: () => resolve(Response.json({ cookie_url: 'https://accounts.google.com/redeem' })),
+        });
+        return promise;
+      }
+      assert.equal(String(url), 'https://accounts.google.com/redeem');
+      assert.equal(init.redirect, 'manual');
+      return new Response(null, { headers: { 'Set-Cookie': 'SAPISID=mock; Path=/; Domain=.google.com; Secure' } });
+    },
+  });
+  return { manager, pending, account: { id: 'test-account', refreshToken: 'synthetic' } };
+}
+
+test('Web Agent concurrent exchange: first and later callers can cancel independently', async () => {
+  for (const cancelled of [0, 1]) {
+    const { manager, account, pending } = deferredWebExchange();
+    const controllers = [new AbortController(), new AbortController()];
+    const requests = controllers.map(c => manager.get(account, c.signal));
+    assert.equal(pending.length, 1);
+    controllers[cancelled].abort(new Error('this request only'));
+    await assert.rejects(requests[cancelled], /this request only/);
+    assert.equal(pending[0].signal.aborted, false);
+    pending[0].finish();
+    const credential = await requests[1 - cancelled];
+    assert.equal(await manager.get(account), credential);
+    assert.equal(manager.pending.size, 0);
+  }
+});
+
+test('Web Agent aborts the exchange only when the last waiter leaves', async () => {
+  const { manager, account, pending } = deferredWebExchange();
+  const a = new AbortController(), b = new AbortController();
+  const first = manager.get(account, a.signal), second = manager.get(account, b.signal);
+  a.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  assert.equal(pending[0].signal.aborted, false);
+  b.abort();
+  await assert.rejects(second, { name: 'AbortError' });
+  assert.equal(pending[0].signal.aborted, true);
+  assert.equal(manager.pending.size, 0);
+  await assert.rejects(manager.get(account, a.signal), { name: 'AbortError' });
+  assert.equal(pending.length, 1);
+});
+
+test('Web Agent invalidation and token rotation reject stale cache writes', async () => {
+  const { manager, account, pending } = deferredWebExchange();
+  const first = manager.get(account);
+  manager.invalidate(account.id);
+  pending[0].finish();
+  await first;
+  assert.equal(manager.cache.size, 0);
+  const old = manager.get(account);
+  const rotated = { ...account, refreshToken: 'new-mock-token' };
+  const fresh = manager.get(rotated);
+  pending[2].finish();
+  const current = await fresh;
+  pending[1].finish();
+  await old;
+  assert.equal(await manager.get(rotated), current);
+  assert.equal(pending.length, 3);
+});
+
+test('Web Agent invalidation during XSRF fetch cannot recreate a slot; RPCs never auto-follow redirects', async () => {
+  const { WebAgentTransport } = await import('../src/gateway/web-agent-provider.mjs');
+  const { manager, account, pending } = deferredWebExchange();
+  const xsrf = Promise.withResolvers(), waiting = Promise.withResolvers();
+  const fetchExchange = manager.fetch;
+  const redirects = [];
+  manager.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/agent') return new Response('window.WIZ_global_data={};');
+    if (path.endsWith('/xsrfToken')) {
+      redirects.push(init.redirect);
+      waiting.resolve();
+      return xsrf.promise;
+    }
+    if (path.endsWith('/executeSubscription')) {
+      redirects.push(init.redirect);
+      return new Response(null, { status: 429 });
+    }
+    return fetchExchange(url, init);
+  };
+  const transport = new WebAgentTransport({ credentialManager: manager });
+  const turn = transport.runTurn({ account, model: 'gemini-neon', prompt: 'test' });
+  pending[0].finish();
+  await waiting.promise;
+  transport.invalidateAccount(account.id);
+  xsrf.resolve(new Response('mock-xsrf'));
+  await assert.rejects(turn, { code: 'NATIVE_QUOTA_EXHAUSTED' });
+  assert.deepEqual(redirects, ['manual', 'manual']);
+  assert.equal(transport.slots.size, 0);
+  assert.equal(manager.cache.size, 0);
+});
+
+test('Web Agent caps actual bytes as they arrive and decodes UTF-8 across chunks', async () => {
+  const { readWebAgentText } = await import('../src/gateway/web-agent-auth.mjs');
+  const bytes = Buffer.from('文');
+  const split = new ReadableStream({ start(c) {
+    c.enqueue(bytes.subarray(0, 1)); c.enqueue(bytes.subarray(1)); c.close();
+  } });
+  assert.equal(await readWebAgentText(new Response(split), 3), '文');
+  let chunks = 0, cancelled = false;
+  const oversized = new ReadableStream({
+    pull(c) { if (++chunks > 10) c.close(); else c.enqueue(new Uint8Array(1024)); },
+    cancel() { cancelled = true; },
+  });
+  await assert.rejects(readWebAgentText(new Response(oversized), 2048), { code: 'RESPONSE_TOO_LARGE' });
+  assert.equal(cancelled, true);
+  assert.ok(chunks < 10);
+  const manager = new WebAgentCredentialManager({ fetchImpl: async () => new Response(new Uint8Array(1024 * 1024 + 1)) });
+  await assert.rejects(manager.get({ id: 'test', refreshToken: 'mock' }), { code: 'RESPONSE_TOO_LARGE' });
+});
+
+test('Web Agent records a post-header transport failure without leaking raw error data', async () => {
+  const { readWebAgentText } = await import('../src/gateway/web-agent-auth.mjs');
+  let first = true;
+  const stream = new ReadableStream({
+    pull(c) {
+      if (first) c.enqueue(Buffer.from('abc'));
+      else c.error(new TypeError('sample-private-detail'));
+      first = false;
+    },
+  });
+  await assert.rejects(readWebAgentText(new Response(stream)), e => {
+    assert.equal(e.code, 'NATIVE_CONNECTION_FAILED');
+    assert.equal(e.status, 503);
+    assert.equal(e.nativeEvidence.phase, 'read');
+    assert.equal(e.nativeEvidence.upstreamHttpStatus, 200);
+    assert.equal(e.nativeEvidence.receivedBytes, 3);
+    assert.equal(e.nativeEvidence.wireEnded, false);
+    assert.doesNotMatch(JSON.stringify(e.nativeEvidence), /sample-private-detail/);
+    return true;
+  });
 });

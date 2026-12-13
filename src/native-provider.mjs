@@ -20,7 +20,6 @@ import { TOOL_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recove
 import { validateStructuredOutputText } from './gateway/structured-output.mjs';
 import { softErrorReason } from './gateway/soft-error.mjs';
 import { observeNative } from './gateway/native-diagnostic.mjs';
-import { NativeTaskBridge } from './gateway/native-task-bridge.mjs';
 export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, writeChatResponse, writeResponsesResponse };
 
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS, MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from './gateway/native-response-limits.mjs';
@@ -188,15 +187,14 @@ const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
 export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, nativeTaskBridge = undefined, nativeCallerTools = process.env.GATEWAY_NATIVE_CALLER_TOOLS !== '0', blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, nativeTaskBridge = null, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
     if (typeof downloadImages !== 'function') throw new TypeError('downloadImages required');
     if (deleteConversation !== undefined && typeof deleteConversation !== 'function') throw new TypeError('deleteConversation must be a function');
     if (nativeToolRunner !== undefined && typeof nativeToolRunner !== 'function') throw new TypeError('nativeToolRunner must be a function');
-    if (nativeTaskBridge !== undefined && (!nativeTaskBridge || typeof nativeTaskBridge.runTurn !== 'function' || typeof nativeTaskBridge.canHandle !== 'function')) throw new TypeError('nativeTaskBridge must implement canHandle/runTurn');
-    if (typeof nativeCallerTools !== 'boolean') throw new TypeError('nativeCallerTools must be boolean');
+    if (nativeTaskBridge !== null && (!nativeTaskBridge || typeof nativeTaskBridge.runTurn !== 'function' || typeof nativeTaskBridge.canHandle !== 'function')) throw new TypeError('nativeTaskBridge must implement canHandle/runTurn');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new TypeError('invalid timeout');
     const resolvedPostCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
     const resolvedPostToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
@@ -221,7 +219,7 @@ export class NativeDirectProvider {
     this.downloadImages = downloadImages;
     this.deleteConversation = deleteConversation ?? null;
     this.nativeToolRunner = nativeToolRunner ?? null;
-    this.nativeTaskBridge = nativeTaskBridge ?? new NativeTaskBridge(authManager, { openTurn, enabled: nativeCallerTools });
+    this.nativeTaskBridge = nativeTaskBridge;
     this.sessions = { clear: () => this.nativeTaskBridge?.clear?.() };
     this.blobCache = blobCache ?? null;
     if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');

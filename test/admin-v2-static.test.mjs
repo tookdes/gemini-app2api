@@ -39,7 +39,7 @@ function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected netwo
     window: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} }, fetch: fetchImpl,
   };
   const context = vm.createContext(sandbox);
-  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
+  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, continuationLabel, setAccountProviderMode, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
   return { ...sandbox.subject, nodesById, createdTexts, location: sandbox.location };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -1025,4 +1025,51 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   // Four telemetry cards never leave a 3+1 orphan: 2 columns by default, 4 columns on very wide windows.
   assert.match(css, /\.telemetry-grid \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
   assert.match(css, /@media \(min-width: 1700px\) \{\s*\.telemetry-grid \{ grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); \}/);
+});
+
+test('request exports distinguish Task resumption, failed handoffs and prefix hits without accepting arbitrary metadata', () => {
+  const { requestMetadata, continuationLabel, S } = fixture();
+  S.lang = 'en';
+  const row = { providerMode: 'robin-task', taskPhase: 'handoff', taskResumeAttempted: true, continued: true };
+  assert.deepEqual(plain(requestMetadata({ ...row, callId: 'private', body: 'secret' })), row);
+  assert.deepEqual(plain(requestMetadata({ providerMode: 'https://private', taskPhase: 'secret', taskResumeAttempted: 'true', prefixCacheStatus: 'token' })), {});
+  const failedWrite = { ...row, taskPhase: 'writing', taskResultQueued: false, continued: false };
+  assert.deepEqual(plain(requestMetadata(failedWrite)), failedWrite);
+  for (const nativeEvidence of [
+    { phase: 'read', wireEnded: false, modelCompleted: false },
+    { phase: 'end', upstreamHttpStatus: 200, grpcStatus: 13, wireEnded: true, modelCompleted: true },
+  ]) {
+    const queued = { ...failedWrite, taskPhase: 'queued', taskResultQueued: true, nativeEvidence };
+    const safe = requestMetadata({ ...queued, nativeEvidence: { ...nativeEvidence, upstreamMessage: 'sensitive', callId: 'private', arguments: { secret: 1 } } });
+    assert.deepEqual(plain(safe), queued);
+    assert.deepEqual(plain(requestMetadata(safe)), queued);
+  }
+  assert.deepEqual(plain(requestMetadata({ ...row, taskResultQueued: 'true', nativeEvidence: {
+    phase: 'secret', upstreamHttpStatus: 799, grpcStatus: 17, wireEnded: 'true', modelCompleted: 1,
+  } })), row);
+  assert.equal(continuationLabel(row), 'Task resumed');
+  assert.equal(continuationLabel({ continued: true, prefixCacheStatus: 'hit' }), 'Prefix hit');
+  assert.equal(continuationLabel({ continued: true, providerMode: 'web-agent' }), 'Continued');
+});
+
+test('provider selection restores saved mode on rejected or busy edits', async () => {
+  let count = 0;
+  const f = fixture(false, async () => {
+    count++;
+    return Response.json({ error: { code: 'REQUEST_FAILED' } }, { status: 503 });
+  });
+  f.S.authenticated = true;
+  f.S.csrf = 'synthetic';
+  const a = { id: 'one', providerMode: 'robin' };
+  const control = { value: 'auto' };
+  const saved = f.setAccountProviderMode(a, 'auto', control);
+  assert.equal(control.disabled, true);
+  const other = { value: 'web-agent' };
+  await f.setAccountProviderMode(a, 'web-agent', other);
+  assert.equal(other.value, 'robin');
+  await saved;
+  assert.equal(count, 1);
+  assert.equal(control.value, 'robin');
+  assert.equal(control.disabled, false);
+  assert.equal(f.S.actionBusy, false);
 });

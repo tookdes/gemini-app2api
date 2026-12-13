@@ -346,7 +346,7 @@ function renderLogin() {
     el('aside', { class: 'login-story' }, brand(), el('div', {}, el('div', { class: 'eyebrow' }, L('YOUR GATEWAY. YOUR CONTROL.', '你的閘道，由你掌控。')),
       el('h1', {}, L('A clear view of', '清晰掌握'), el('br'), el('em', {}, L('every connection.', '每個連線。'))),
       el('p', { class: 'intro' }, L('One workspace for your native-direct gateway. Manage the account pool, follow requests, and connect your tools with confidence.', '在同一工作區管理原生直連閘道。管理帳戶池、追蹤請求，並安心連接你的工具。')),
-      el('div', { class: 'login-principles' }, el('div', {}, el('span', {}, L('Transport', '傳輸')), mono('native-direct')), el('div', {}, el('span', {}, L('Tool protocol', '工具協議')), el('span', {}, L('Prompt-based · caller-executed', '提示詞協議 · 由呼叫端執行'))), el('div', {}, el('span', {}, L('Access', '存取')), el('span', {}, L('Session-protected administration', '登入階段保護管理介面'))))),
+      el('div', { class: 'login-principles' }, el('div', {}, el('span', {}, L('Transport', '傳輸')), mono('Web Agent / Robin')), el('div', {}, el('span', {}, L('Tool protocol', '工具協議')), el('span', {}, L('Native Tasks or prompt · caller-executed', '原生任務或提示詞 · 由呼叫端執行'))), el('div', {}, el('span', {}, L('Access', '存取')), el('span', {}, L('Session-protected administration', '登入階段保護管理介面'))))),
       el('footer', { class: 'login-foot' }, el('span', {}, 'Gemini App2API'), el('span', {}, L('Self-hosted. Independently operated.', '自行託管，獨立營運。')))),
     el('main', { class: 'login-area', id: 'main', tabindex: '-1' }, el('div', { class: 'toolbar login-tools' }, preferenceControls()), el('div', { class: 'login-form' },
       el('p', { class: 'eyebrow' }, L('PRIVATE WORKSPACE', '私人工作區')), el('h2', {}, L('Welcome back.', '歡迎回來。')),
@@ -1453,8 +1453,8 @@ function renderAccountDrawer() {
       el('div', { id: `drawer-raw-paths-${a.id}` }, accountRawRowIdentities(a))),
     el('section', { class: 'drawer-section', 'data-provider-settings': a.id },
       el('h3', { class: 'drawer-section-title' }, L('Provider Transport', '供應商傳輸', 'Provider 传输')),
-      el('p', { class: 'help' }, L('Auto uses Web Agent for text and caller tools, while media and native search/YouTube stay on Robin. Web Agent derives its web session directly from this account\'s saved Gemini Desktop refresh token; no second sign-in or agx cookie is needed.', 'Auto 會把文字與呼叫端工具送到 Web Agent，媒體與原生搜尋／YouTube 仍走 Robin。Web Agent 直接由此帳戶已儲存的 Gemini Desktop refresh token 派生網頁登入態，不需要第二次登入或 agx Cookie。', 'Auto 会把文本与调用端工具送到 Web Agent，媒体与原生搜索 / YouTube 仍走 Robin。Web Agent 直接由此账号已保存的 Gemini Desktop refresh token 派生网页登录态，不需要第二次登录或 agx Cookie。')),
-      el('label', {}, L('Mode', '模式'), select(`account-provider-${a.id}`, [['auto', L('Auto (Web Agent first)', 'Auto（優先 Web Agent）', 'Auto（优先 Web Agent）')], ['web-agent', 'Web Agent'], ['robin', 'Robin']], a.providerMode || 'auto', value => setAccountProviderMode(a, value)))),
+      el('p', { class: 'help' }, L('Auto uses Web Agent for plain text. Active caller tools, media and native search/YouTube use Robin. Eligible tools prefer Native Tasks when enabled. Web Agent derives its web session directly from this account\'s saved Gemini Desktop refresh token; no second sign-in or agx cookie is needed.', 'Auto 的純文字走 Web Agent；啟用的呼叫端工具、媒體、原生搜尋及 YouTube 走 Robin。符合條件的工具會優先使用已啟用的 Native Tasks。Web Agent 直接由此帳戶已儲存的 Gemini Desktop refresh token 派生網頁登入態，不需要第二次登入或 agx Cookie。', 'Auto 的纯文本走 Web Agent；启用的调用端工具、媒体、原生搜索和 YouTube 走 Robin。符合条件的工具会优先使用已启用的 Native Tasks。Web Agent 直接由此账号已保存的 Gemini Desktop refresh token 派生网页登录态，不需要第二次登录或 agx Cookie。')),
+      el('label', {}, L('Mode', '模式'), providerModeControl(a))),
     accountQuotaView(a),
     accountSubscriptionView(a),
     el('section', { class: 'account-models', id: `account-models-${a.id}`, tabindex: '-1' }, el('h3', {}, L('Model Access & Verification', '模型存取與驗證')), accountModelStates(a)),
@@ -1566,14 +1566,35 @@ function requestMetadata(r) {
       else result[key] = /https?:|@|Bearer\s|sk-|gsk_/i.test(value) ? '[redacted]' : value.slice(0, 160);
     }
   }
+  if (['web-agent', 'robin', 'robin-task'].includes(r.providerMode)) result.providerMode = r.providerMode;
+  if (['start', 'resume', 'writing', 'queued', 'handoff', 'finish', 'fallback'].includes(r.taskPhase)) result.taskPhase = r.taskPhase;
+  if (typeof r.taskResumeAttempted === 'boolean') result.taskResumeAttempted = r.taskResumeAttempted;
+  if (typeof r.taskResultQueued === 'boolean') result.taskResultQueued = r.taskResultQueued;
+  // Don't copy nativeEvidence wholesale: it may contain an upstream message.
+  const e = r.nativeEvidence;
+  if (result.providerMode === 'robin-task' && e) {
+    const evidence = {};
+    if (['read', 'end', 'validate', 'output'].includes(e.phase)) evidence.phase = e.phase;
+    if (Number.isInteger(e.upstreamHttpStatus) && e.upstreamHttpStatus >= 100 && e.upstreamHttpStatus <= 599) evidence.upstreamHttpStatus = e.upstreamHttpStatus;
+    if (Number.isInteger(e.grpcStatus) && e.grpcStatus >= 0 && e.grpcStatus <= 16) evidence.grpcStatus = e.grpcStatus;
+    if (typeof e.wireEnded === 'boolean') evidence.wireEnded = e.wireEnded;
+    if (typeof e.modelCompleted === 'boolean') evidence.modelCompleted = e.modelCompleted;
+    if (Object.keys(evidence).length) result.nativeEvidence = evidence;
+  }
+  if (['hit', 'miss', 'fallback', 'seed', 'bypass'].includes(r.prefixCacheStatus)) result.prefixCacheStatus = r.prefixCacheStatus;
   return result;
+}
+function continuationLabel(r) {
+  if (r.providerMode === 'robin-task' && r.continued) return L('Task resumed', '任務已續接', '任务已续接');
+  if (r.prefixCacheStatus === 'hit' && r.continued) return L('Prefix hit', '前綴命中', '前缀命中');
+  return L('Continued', '已續接', '已续接');
 }
 function filteredRequests() {
   const f = S.filters;
   return (S.overview?.requests || []).map(requestMetadata).filter(r => (!f.query || `${r.id} ${r.path} ${r.model} ${r.accountId} ${r.errorCode || ''}`.toLowerCase().includes(f.query.toLowerCase())) && (!f.status || (f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400)) && (!f.model || r.model === f.model) && (!f.account || r.accountId === f.account));
 }
 function requestsTable(requests) {
-  return table([L('Request / time', '請求／時間'), t('model'), t('account'), t('status'), t('latency'), L('Details', '詳細資料')], requests.map(raw => { const r = requestMetadata(raw); return [el('div', {}, mono(r.id), el('span', { class: 'subline' }, date(r.at, true))), el('div', {}, mono(r.model), el('span', { class: 'subline mono' }, r.path)), accountName(r.accountId), el('div', {}, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge(L('Prefix hit', '前綴命中', '前缀命中'), 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)), mono(duration(r.durationMs)), btn(L('Inspect', '檢視'), () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id })]; }), L('Request metadata', '請求中繼資料'));
+  return table([L('Request / time', '請求／時間'), t('model'), t('account'), t('status'), t('latency'), L('Details', '詳細資料')], requests.map(raw => { const r = requestMetadata(raw); return [el('div', {}, mono(r.id), el('span', { class: 'subline' }, date(r.at, true))), el('div', {}, mono(r.model), el('span', { class: 'subline mono' }, r.path)), accountName(r.accountId), el('div', {}, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge(continuationLabel(r), 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)), mono(duration(r.durationMs)), btn(L('Inspect', '檢視'), () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id })]; }), L('Request metadata', '請求中繼資料'));
 }
 function requestsPage() {
   const f = S.filters, o = S.overview;
@@ -1616,7 +1637,13 @@ function inspectRequest(raw) {
   const failed = Number(r.status) >= 400, succeeded = Number(r.status) >= 200 && Number(r.status) < 300;
   openDialog(L('Request details', '請求詳細資料'), L('Recorded outcome first. Original evidence and safe metadata are available below; unknown causes are not inferred.', '先顯示已記錄結果，下方提供原始證據及安全中繼資料；不會推斷未知原因。'), el('div', { class: 'form-stack' },
     el('div', { class: 'request-outcome' }, badge(r.status ?? t('unknown'), failed ? 'rose' : succeeded ? 'teal' : ''), mono(r.errorCode || (succeeded ? L('Recorded success', '已記錄成功') : L('No error code supplied', '未提供錯誤碼')))),
-    definition([[L('Endpoint', '端點'), mono(r.path)], [t('model'), mono(r.model)], [t('account'), accountName(r.accountId)], [t('time'), date(r.at)], [t('latency'), duration(r.durationMs)]]),
+    definition([[L('Endpoint', '端點'), mono(r.path)], [t('model'), mono(r.model)], [t('account'), accountName(r.accountId)], [t('time'), date(r.at)], [t('latency'), duration(r.durationMs)],
+      ...(r.providerMode ? [[L('Provider', '傳輸模式'), mono(r.providerMode)]] : []),
+      ...(r.taskPhase ? [[L('Task phase', '任務階段'), mono(r.taskPhase)]] : []),
+      ...(r.taskResultQueued !== undefined ? [[L('Tool result', '工具結果'), r.taskResultQueued
+        ? L('Queued locally (not an acknowledgement)', '已加入本機佇列（不代表上游已收到）', '已在本地排队（不代表上游已收到）')
+        : L('Not queued', '未加入佇列', '未排入本地队列')]] : []),
+      ...(r.prefixCacheStatus ? [[L('Prefix cache', '前綴重用', '前缀缓存'), mono(r.prefixCacheStatus)]] : [])]),
     failed && requestRecovery(r),
     fold('request-metadata-details', L('Safe request metadata', '安全請求中繼資料'), el('pre', { tabindex: '0' }, JSON.stringify(r, null, 2))),
     original.nativeEvidence && fold('request-provider-details', L('Native verification & output diagnostics', '原生驗證與輸出診斷'), upstreamErrorView(original.nativeEvidence, r.status)),
@@ -1880,21 +1907,30 @@ function labelDialog(title, description, value, submitText, action) {
   input.addEventListener('input', () => input.setCustomValidity('')); input.focus();
 }
 async function mutationDone(message = t('saved')) { closeDialog(); toast(DEMO ? `${t('demo')} · ${message}` : message); await refresh(); }
-async function patchAccountProvider(a, patch) {
-  if (S.actionBusy) return;
+function providerModeControl(a) {
+  const node = select(`account-provider-${a.id}`, [['auto', L('Auto', '自動')], ['web-agent', 'Web Agent'], ['robin', 'Robin']],
+    a.providerMode || 'auto', value => setAccountProviderMode(a, value, node));
+  return node;
+}
+async function setAccountProviderMode(a, providerMode, control) {
+  const saved = a.providerMode || 'auto';
+  if (S.actionBusy || !['auto', 'robin', 'web-agent'].includes(providerMode) || providerMode === saved) {
+    control.value = saved;
+    return;
+  }
   S.actionBusy = true;
+  control.disabled = true;
   try {
-    await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'PATCH', data: patch });
+    await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'PATCH', data: { providerMode } });
+    a.providerMode = providerMode;
     await refresh();
   } catch (error) {
+    control.value = a.providerMode || 'auto';
     toast(safeError(error));
   } finally {
+    control.disabled = false;
     S.actionBusy = false;
   }
-}
-function setAccountProviderMode(a, providerMode) {
-  if (!['auto', 'robin', 'web-agent'].includes(providerMode) || providerMode === (a.providerMode || 'auto')) return;
-  return patchAccountProvider(a, { providerMode });
 }
 function toggleAccount(a) {
   if (S.actionBusy) return;

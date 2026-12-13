@@ -9,7 +9,9 @@ const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpd
 try {
   assert.equal(selectTests(['--list']), null);
   const files = selectTests(['--run']);
-  assert.equal(files.length, 83); assert.equal(new Set(files).size, 83);
+  assert.equal(files.length, 85); assert.equal(new Set(files).size, files.length);
+  assert.ok(files.includes('test/gateway-native-task.test.mjs'));
+  assert.ok(files.includes('test/gateway-web-agent.test.mjs'));
   assert.deepEqual(selectTests(['--run', `--file=${files[0]}`]), [files[0]]);
   for (const args of [[], ['--unknown'], ['--run', '--file=../private.mjs'], ['--list', '--run']]) assert.throws(() => selectTests(args));
   const env = childEnvironment(path.join(directory, 'child'));
@@ -38,6 +40,13 @@ try {
     ...options, env: { ...env, NODE_OPTIONS: `--import=${guard}` },
   });
   assert.equal(result.exitCode, 0); assert.equal(result.passed, false); assert.equal(result.failure, 'OFFLINE_NETWORK_DENIED');
+  // Even a broken guard cannot dial anything here: the test connection factory always throws.
+  result = await execute(process.execPath, ['-e', `
+    const { connect } = await import('node:http2');
+    try { connect('https://example.invalid', { createConnection() { throw Error('unexpected dial'); } }); }
+    catch (error) { if (error.code !== 'OFFLINE_NETWORK_DENIED') throw error; }
+  `], { ...options, env: { ...env, NODE_OPTIONS: `--import=${guard}` } });
+  assert.equal(result.failure, 'OFFLINE_NETWORK_DENIED');
   console.log(JSON.stringify({ passed: true, files: files.length, stagedSourceFiles: staged.sources.length,
     sdkVersion: staged.sdk.version, environmentScrubbed: true, privatePathsExcluded: true,
     exitPropagation: true, timeout: true, outputLimit: true, networkGuard: true, productTestsExecuted: false }));

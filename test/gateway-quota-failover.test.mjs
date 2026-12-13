@@ -15,7 +15,7 @@ const downgrade = (reason, text = "Do not release downgraded content") => m(1003
 ])));
 function failQuota(f, reasons) {
   let index = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const reason = reasons[index++];
     return {
       events: { async *[Symbol.asyncIterator]() {
@@ -38,7 +38,7 @@ test("explicit quota downgrade reasons produce safe public 429 quota errors", as
   for (const [reason, code, name] of expected) {
     const f = await fixture({ accountCount: 1, allowFailover: false, allowQuotaFailover: true }); t.after(f.close);
     let reads = 0, cancelled = 0;
-    f.app.provider.openTurn = () => ({
+    f.robin.openTurn = () => ({
       events: { async *[Symbol.asyncIterator]() { reads++; yield { type: "frame", bytes: downgrade(reason) }; reads++; throw Error("Must stop"); } },
       cancel() { cancelled++; },
     });
@@ -81,7 +81,7 @@ test("quota-only failover tries every eligible account once, not just four", asy
 test("quota-only never general-failovers but unchanged PI quota retries are not locally blocked", async t => {
   const f = await fixture({ accountCount: 4, allowFailover: false, allowQuotaFailover: true }); t.after(f.close);
   let calls = 0;
-  f.app.provider.openTurn = () => { calls++; throw Object.assign(Error("Synthetic transient"), { code: "NATIVE_CONNECTION_FAILED", status: 502 }); };
+  f.robin.openTurn = () => { calls++; throw Object.assign(Error("Synthetic transient"), { code: "NATIVE_CONNECTION_FAILED", status: 502 }); };
   const transient = await send(f);
   assert.equal(transient.status, 422);
   const failure = (await transient.json()).error;
@@ -119,7 +119,7 @@ test("successful quota failover preserves model/full history and pins the succes
   const f = await fixture({ accountCount: 4, allowFailover: false, allowQuotaFailover: true }); t.after(f.close);
   const headers = { "X-Session-ID": "quota_sticky" };
   const seen = [];
-  f.app.provider.openTurn = (_token, options) => {
+  f.robin.openTurn = (_token, options) => {
     seen.push(options);
     const first = seen.length === 1;
     return { events: (async function* () {
@@ -189,7 +189,7 @@ for (const route of ['chat/completions', 'responses']) for (const stream of [fal
     assert.equal(error.replay_suppressed, undefined);
     assert.equal(attempted(), 6);
     assert.equal(new Set(f.app.overview().requests[0].providerFailures.map(x => x.accountId)).size, 6);
-    f.app.provider.openTurn = () => ({ events: (async function* () {
+    f.robin.openTurn = () => ({ events: (async function* () {
       yield { type: 'frame', bytes: textFrame('Recovered with identical input') };
       yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
     })(), cancel() {} });

@@ -642,3 +642,37 @@ test("CLI sanitizes untrusted error.code, bounds response size, logs out aborted
   ttyCtrlC.write("abc\u0003");
   await assert.rejects(ctrlCPromise, (e) => e.code === "OAUTH_CANCELLED");
 });
+
+test("live login pins independently configured Admin origin and never forwards secrets to an API host", async () => {
+  for (const origin of ["https://admin.example.test", "http://100.64.0.10:18989", "http://192.168.1.20", "http://[fd7a:115c:a1e0::1234]:18989"]) {
+    const seen = [];
+    const io = makeIo();
+    const env = {
+      GATEWAY_ADMIN_ORIGIN: origin + "/",
+      GATEWAY_PUBLIC_ORIGIN: "https://public.example.test",
+      GEMINI_GATEWAY_URL: "https://api.example.test",
+      GATEWAY_ADMIN_PASSWORD: PASSWORD,
+    };
+    const fetchImpl = async (url, init) => {
+      seen.push([url, init.headers.Origin, init.redirect, !!init.body]);
+      return Response.json({error: {code: init.body ? "INVALID_PASSWORD" : "ADMIN_LOGIN_REQUIRED"}}, { status: 401 });
+    };
+    for (const args of [[], ["--url", origin]]) {
+      seen.length = 0;
+      await assert.rejects(runCliLogin(args, { env, fetchImpl, ...io }), e => e.code === "INVALID_PASSWORD");
+      assert.deepEqual(seen, [
+        [origin + "/admin/api/session", origin, "error", false],
+        [origin + "/admin/api/login", origin, "error", true],
+      ]);
+    }
+    seen.length = 0;
+    await assert.rejects(runCliLogin(["--url", "https://other.example.test"], { env, fetchImpl, ...io }), e => e.code === "INVALID_GATEWAY_URL");
+    assert.equal(seen.length, 0);
+  }
+  for (const url of ["http://example.test", "http://100.128.0.1", "http://8.8.8.8", "http://user@10.2.0.1", "http://10.2.0.1/admin/"]) {
+    await assert.rejects(runCliLogin([], {
+      env: { GATEWAY_ADMIN_ORIGIN: url }, fetchImpl: async () => assert.fail("unexpected request"),
+    }), e => e.code === "INVALID_GATEWAY_URL");
+  }
+  assert.throws(() => parseLoginArgs(["--url", "http://100.64.0.10:18989"]), e => e.code === "INVALID_GATEWAY_URL");
+});

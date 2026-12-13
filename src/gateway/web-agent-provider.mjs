@@ -7,11 +7,12 @@ import {
   compileToolPolicy, createToolCallSplitter, isCompiledToolPolicy,
   protocolError, validateToolCompletion,
 } from "../tool-protocol.mjs";
+import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { buildContinuationPlan } from "./continuation-cache.mjs";
 import { validateStructuredOutputText } from "./structured-output.mjs";
 import { softErrorReason } from "./soft-error.mjs";
 import { safeNativeEvidence } from "./native-evidence.mjs";
-import { WebAgentCredentialManager } from "./web-agent-auth.mjs";
+import { WebAgentCredentialManager, readWebAgentText as readText } from "./web-agent-auth.mjs";
 
 /*
  * Gemini Web Agent transport. The request shape and x-goog extension header are
@@ -33,9 +34,20 @@ const MODE_NUM = {
   MODE_CATEGORY_ULTRA:8,
 };
 export function isAcceptableResolvedMode(requestedMode, observedMode) {
-  if (observedMode === null || observedMode === undefined) return true;
+  if (!Number.isSafeInteger(observedMode)) return false;
   if (requestedMode === 6 && observedMode === 1) return true;
   return observedMode === requestedMode;
+}
+// The Web API sometimes omits its display label. Never manufacture an
+// attribution from the requested model; do reject an explicit contrary family.
+function webModeEvidence(summary, requested) {
+  const observed = MODE_NUM[summary.resolvedModeCategory] ?? null;
+  const families = [...new Set((summary.modelAttributionName || "").toLowerCase()
+    .match(/\b(?:neon|hydrogen|carbon|flash[- ]?lite)\b/g)?.map(v => v.replace(/[- ]/g, "")) ?? [])];
+  const expected = { 1: "hydrogen", 3: "neon", 8: "carbon", 6: "flashlite" }[observed];
+  const valid = isAcceptableResolvedMode(requested, observed)
+    && families.every(family => family === expected);
+  return { observed, valid, attributionVerified: valid && families.length === 1 };
 }
 const THINK = {
   0:["THINKING_LEVEL_UNSPECIFIED",0],
@@ -96,11 +108,13 @@ function webAgentErrorMessage(errors){
 }
 export function webAgentSummaryFailureCode(summary){
   const hasText=typeof summary?.text==="string"&&summary.text.trim().length>0;
-  if(hasText)return null;
-  if(Array.isArray(summary?.errors)&&summary.errors.length)return "NATIVE_TURN_FAILED";
-  if(!TERMINAL.has(summary?.phase))return "INCOMPLETE_NATIVE_RESPONSE";
-  if(summary.phase!=="COMPLETED"&&summary.phase!=="STOPPED")return "NATIVE_ASYNC_RESPONSE_UNSUPPORTED";
-  return "EMPTY_NATIVE_RESPONSE";
+  if (summary?.malformed) return "INCOMPLETE_NATIVE_RESPONSE";
+  // A previous progress frame is not an answer, even if it contains a
+  // syntactically valid tool call. Warnings on a completed answer are benign.
+  if (summary?.phase === "COMPLETED" && hasText) return null;
+  if (summary?.phase === "FAILED" || summary?.errors?.length) return "NATIVE_TURN_FAILED";
+  if (!TERMINAL.has(summary?.phase) || summary.phase === "STOPPED") return "INCOMPLETE_NATIVE_RESPONSE";
+  return summary.phase === "COMPLETED" ? "EMPTY_NATIVE_RESPONSE" : "NATIVE_ASYNC_RESPONSE_UNSUPPORTED";
 }
 function varint(n){ const a=[]; do{ let b=n&127; n=Math.floor(n/128); if(n)b|=128; a.push(b); }while(n); return Buffer.from(a); }
 function vi(f,n){ return Buffer.concat([varint(f<<3),varint(n)]); }
@@ -132,7 +146,7 @@ function appendWebAgentError(out,value){
   else if(typeof value==="string"&&value.trim())out.push({message:value.trim()});
 }
 export class GraphQLArrayStreamParser{
-  constructor(){this.started=false;this.done=false;this.prefix="";this.item="";this.depth=0;this.inString=false;this.escaped=false;}
+  constructor(){this.array=false;this.malformed=false;this.started=false;this.done=false;this.prefix="";this.item="";this.depth=0;this.inString=false;this.escaped=false;}
   push(chunk){
     if(!chunk||this.done)return[];
     let data=String(chunk);
@@ -141,12 +155,13 @@ export class GraphQLArrayStreamParser{
       const stripped=xssi(this.prefix);
       const ia=stripped.indexOf("["),io=stripped.indexOf("{");
       if(ia<0&&io<0)return[];
-      data=ia>=0&&(io<0||ia<io)?stripped.slice(ia+1):stripped.slice(io);
+      this.array=ia>=0&&(io<0||ia<io);
+      data=this.array?stripped.slice(ia+1):stripped.slice(io);
       this.prefix="";this.started=true;
     }
     const emitted=[];
     for(const ch of data){
-      if(this.done)break;
+      if(this.done){if(ch.trim())this.malformed=true;continue;}
       if(this.depth>0){
         this.item+=ch;
         if(this.inString){
@@ -161,20 +176,22 @@ export class GraphQLArrayStreamParser{
           this.depth--;
           if(this.depth===0){
             const raw=this.item;this.item="";
-            try{const parsed=JSON.parse(raw);if(isObject(parsed))emitted.push(parsed);}catch{}
+            try{const parsed=JSON.parse(raw);if(isObject(parsed))emitted.push(parsed);}catch{this.malformed=true;}
           }
         }
         continue;
       }
       if(" \t\r\n,".includes(ch))continue;
-      if(ch==="]"){this.done=true;break;}
+      if(ch==="]"&&this.array){this.done=true;continue;}
       if(ch==="{"){this.item=ch;this.depth=1;this.inString=false;this.escaped=false;}
+      else this.malformed=true;
     }
     return emitted;
   }
 }
-export function decodeGraphQLStreamItems(raw){
+export function decodeGraphQLStreamItems(raw, status = {}){
   const parser=new GraphQLArrayStreamParser(),items=parser.push(String(raw||""));
+  status.malformed = parser.malformed || parser.depth > 0 || (parser.array && !parser.done);
   if(items.length)return items;
   const text=xssi(raw).trim();
   if(!text)return[];
@@ -185,13 +202,20 @@ export function decodeGraphQLStreamItems(raw){
   }catch{}
   return[];
 }
-function modelResponse(r){
-  const a=r?.modelResponses;if(!Array.isArray(a)||!a.length)return null;
-  if(typeof r?.selectedResponseId==="string"&&r.selectedResponseId){
-    const selected=a.find(x=>isObject(x)&&x.responseId===r.selectedResponseId);
-    if(selected)return selected;
+function modelResponse(r, snapshot, currentId) {
+  const models = Array.isArray(r.modelResponses) ? r.modelResponses.filter(isObject) : [];
+  const selected = typeof r.selectedResponseId === "string" ? r.selectedResponseId : "";
+  // An explicit selection identifies the displayed answer. A disagreement
+  // with the current turn cursor must not silently seed the next request.
+  if (currentId && selected && currentId !== selected) snapshot.ambiguousResponseId = true;
+  const target = selected || currentId || r.responseId;
+  const match = target && models.find(item => item.responseId === target);
+  if (match) return match;
+  if (models.length > 1 || (selected && models[0]?.responseId && selected !== models[0].responseId)) {
+    snapshot.ambiguousResponseId = true;
+    return null;
   }
-  return a.find(isObject)||null;
+  return models[0] ?? null;
 }
 function extractAstText(node,parts,topLevel=false){
   const skip=new Set(["__typename","id","sourceItemId","conversationId","requestId","responseId","clientTurnId","draftId","resumeToken","language","mimeType","url","uri","href"]);
@@ -237,13 +261,13 @@ export function extractWebAgentSnapshot(item){
   }
   if(!s.conversationId&&typeof t.conversationId==="string"&&t.conversationId)s.conversationId=t.conversationId;
   if(!s.requestId&&typeof t.requestId==="string"&&t.requestId)s.requestId=t.requestId;
-  if(!s.responseId&&typeof t.responseId==="string"&&t.responseId)s.responseId=t.responseId;
   const r=isObject(t.response)?t.response:t;
   if(typeof r.selectedResponseId==="string"&&r.selectedResponseId)s.responseId=r.selectedResponseId;
   else if(!s.responseId&&typeof r.responseId==="string"&&r.responseId)s.responseId=r.responseId;
+  else if(!s.responseId&&typeof t.responseId==="string"&&t.responseId)s.responseId=t.responseId;
   if(typeof r.modelAttributionName==="string"&&r.modelAttributionName.trim())s.modelAttributionName=r.modelAttributionName.trim();
   if(typeof r.resolvedModeCategory==="string"&&r.resolvedModeCategory.trim())s.resolvedModeCategory=r.resolvedModeCategory.trim();
-  const m=modelResponse(r);
+  const m=modelResponse(r,s,ids.responseId);
   if(m){
     if(!s.responseId&&typeof m.responseId==="string"&&m.responseId)s.responseId=m.responseId;
     if(typeof m.modelAttributionName==="string"&&m.modelAttributionName.trim())s.modelAttributionName=m.modelAttributionName.trim();
@@ -266,9 +290,15 @@ export function summarizeWebAgentItems(items){
   for(const item of Array.isArray(items)?items:[]){
     const q=extractWebAgentSnapshot(item);
     out.errors.push(...q.errors);
+    if(q.ambiguousResponseId)out.ambiguousResponseId=true;
+    if(q.responseId && out.responseId && q.responseId!==out.responseId){
+      // A changed selection cannot inherit a prior draft or its identity.
+      out.text="";out.resolvedModeCategory="";out.modelAttributionName="";
+    }
     for(const key of ["phase","conversationId","requestId","responseId","resolvedModeCategory","modelAttributionName"])if(q[key])out[key]=q[key];
     if(q.text&&(q.text.length>=out.text.length||TERMINAL.has(q.phase)))out.text=q.text;
   }
+  if(out.ambiguousResponseId)out.responseId="";
   return out;
 }
 function parseWiz(html){
@@ -294,15 +324,27 @@ function isXsrf400Body(raw){
   }
   return false;
 }
-async function readText(r,limit=8*1024*1024){ const v=await r.text(); if(Buffer.byteLength(v)>limit)fail("RESPONSE_TOO_LARGE"); return v; }
 function normalizeRpc(raw){
   const s=String(raw||"").trim().replace(/\/+$/,"");
   const i=s.indexOf("/_/BardChatUi");
   return i>=0?s.slice(0,i)+"/_/BardChatUi":RPC;
 }
 export class WebAgentTransport{
-  constructor({credentialManager=new WebAgentCredentialManager(),temporaryChat=process.env.GATEWAY_WEB_AGENT_TEMPORARY!=="0"}={}){this.credentials=credentialManager;this.slots=new Map();this.temporaryChat=temporaryChat;}
+  constructor({credentialManager=new WebAgentCredentialManager(),temporaryChat=process.env.GATEWAY_WEB_AGENT_TEMPORARY!=="0"}={}){this.credentials=credentialManager;this.slots=new Map();this.slotLoads=new Map();this.temporaryChat=temporaryChat;}
   async #bootstrap(account,signal,{forceCredential=false}={}){
+    // Invalidation can race either the credential exchange or the XSRF fetch.
+    // Let accepted work finish, but only the current load may populate the slot.
+    const load = {};
+    this.slotLoads.set(account.id, load);
+    try {
+      const cfg = await this.#loadBootstrap(account, signal, forceCredential);
+      if (this.slotLoads.get(account.id) === load) this.slots.set(account.id, cfg);
+      return cfg;
+    } finally {
+      if (this.slotLoads.get(account.id) === load) this.slotLoads.delete(account.id);
+    }
+  }
+  async #loadBootstrap(account,signal,forceCredential){
     const credential=await this.credentials.get(account,signal,{force:forceCredential});
     const cached=this.slots.get(account.id);
     if(cached&&!forceCredential&&cached.credential===credential)return cached;
@@ -310,20 +352,33 @@ export class WebAgentTransport{
     const page=navigation.response;
     const finalHost=navigation.url.hostname.toLowerCase();
     if(finalHost!=="gemini.google.com"){await page.body?.cancel();fail("NATIVE_PERMISSION_OR_AUTH",401);}
-    if(!page.ok){await page.body?.cancel();fail(page.status===401||page.status===403?"NATIVE_PERMISSION_OR_AUTH":"NATIVE_UPSTREAM_UNAVAILABLE",page.status===401||page.status===403?401:503);}
-    const html=await readText(page),w=parseWiz(html);if(!w)fail("WEB_AGENT_BOOTSTRAP_INVALID");
+    if (!page.ok) {
+      await page.body?.cancel();
+      if (page.status === 429) fail("NATIVE_QUOTA_EXHAUSTED", 429);
+      if (page.status === 401 || page.status === 403) fail("NATIVE_PERMISSION_OR_AUTH", 401);
+      fail("NATIVE_UPSTREAM_UNAVAILABLE", 503);
+    }
+    const html=await readText(page,undefined,signal),w=parseWiz(html);if(!w)fail("WEB_AGENT_BOOTSTRAP_INVALID");
     const subject=String(w.S06Grb||"").trim(),email=String(w.oPEP7c||"").trim().toLowerCase();
     if(account.googleSubject&&subject&&subject!==String(account.googleSubject))fail("WEB_AGENT_ACCOUNT_MISMATCH",409);
     const rpc=normalizeRpc(w.eptZe||w.Im6cmf||RPC),bl=String(w.cfb2h||BL),authuser=String(w.QrtxK||"0");
     const locale=detectWebAgentLocale(html,w);
     const gqlSignature=detectWebAgentGraphqlSignature(html)||SIG;
     const xr=await this.credentials.fetchWithCredential(credential,ORIGIN+rpc+"/graphql/xsrfToken",{headers:{Accept:"text/plain"},signal});
-    const xsrf=(await readText(xr,2048)).trim();if(!xr.ok||!xsrf||xsrf.startsWith("<"))fail(xr.status===401||xr.status===403?"NATIVE_PERMISSION_OR_AUTH":"WEB_AGENT_XSRF_FAILED",xr.status===401||xr.status===403?401:502);
-    const cfg={credential,rpc,bl,authuser,email,subject,xsrf,gqlSignature,locale,routingVariantId:""};
-    this.slots.set(account.id,cfg);return cfg;
+    if (!xr.ok) {
+      await xr.body?.cancel();
+      const auth = xr.status === 401 || xr.status === 403;
+      if (xr.status === 429) fail("NATIVE_QUOTA_EXHAUSTED", 429);
+      if (xr.status >= 500) fail("NATIVE_UPSTREAM_UNAVAILABLE", 503);
+      fail(auth ? "NATIVE_PERMISSION_OR_AUTH" : "WEB_AGENT_XSRF_FAILED", auth ? 401 : 502);
+    }
+    const xsrf=(await readText(xr,2048,signal)).trim();
+    if(!xsrf||xsrf.startsWith("<"))fail("WEB_AGENT_XSRF_FAILED");
+    return {credential,rpc,bl,authuser,email,subject,xsrf,gqlSignature,locale,routingVariantId:""};
   }
-  invalidateAccount(accountId){this.slots.delete(accountId);this.credentials.invalidate(accountId);}
-  close(){this.slots.clear();this.credentials.close?.();}
+  invalidateSlot(accountId){this.slots.delete(accountId);this.slotLoads.delete(accountId);}
+  invalidateAccount(accountId){this.invalidateSlot(accountId);this.credentials.invalidate(accountId);}
+  close(){this.slots.clear();this.slotLoads.clear();this.credentials.close?.();}
   async runTurn({account,prompt,model,thinkingLevel,identifiers={},signal}){
     let cfg;
     try{cfg=await this.#bootstrap(account,signal);}
@@ -334,64 +389,111 @@ export class WebAgentTransport{
     }
     const canon=canonicalModel(model);if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
     const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid="";
-    const execute=async()=>{
-      const turn=crypto.randomUUID();
-      const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,...(this.temporaryChat?{isTemporaryChat:true}:{}),userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
-      if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
-      const body=()=>JSON.stringify({querySignature:cfg.gqlSignature||SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
-      const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,locale:cfg.locale,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",temporaryChat:this.temporaryChat})},body:body(),signal});
-      let r=await send();
-      if(r.status===400){
-        const rejected=await readText(r,1024*1024);
-        if(isXsrf400Body(rejected)){
-          this.slots.delete(account.id);
-          cfg=await this.#bootstrap(account,signal);
-          r=await send();
-        }else{
-          const summary=summarizeWebAgentItems(decodeGraphQLStreamItems(rejected));
-          const error=protocolError("WEB_AGENT_REQUEST_REJECTED",502);
-          error.nativeEvidence={phase:"validate",upstreamHttpStatus:400,wireEnded:true,modelCompleted:false,frameCount:0,receivedBytes:Buffer.byteLength(rejected),upstreamMessage:webAgentErrorMessage(summary.errors)};
-          throw error;
-        }
-      }
-      if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);cfg=await this.#bootstrap(account,signal,{forceCredential:true});r=await send();}
-      if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);fail("NATIVE_PERMISSION_OR_AUTH",401);}
-      if(r.status===429){await r.body?.cancel();fail("NATIVE_QUOTA_EXHAUSTED",429);}
-      if(!r.ok){await r.body?.cancel();fail("NATIVE_UPSTREAM_UNAVAILABLE",503);}
-      const raw=await readText(r,32*1024*1024),items=decodeGraphQLStreamItems(raw),frames=items.length;
-      return {r,raw,frames,out:summarizeWebAgentItems(items)};
-    };
-    let result=await execute();
-    if(!result.out.text.trim()&&hasWebAgentAuthExpiry(result.out.errors)){
+    // Keep the turn ID stable. Recheck *each* response from the start; a
+    // rejected refresh must not lose its status or start another retry cycle.
+    const turn=crypto.randomUUID();
+    const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,...(this.temporaryChat?{isTemporaryChat:true}:{}),userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
+    if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
+    const body=()=>JSON.stringify({querySignature:cfg.gqlSignature||SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
+    const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,locale:cfg.locale,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",temporaryChat:this.temporaryChat})},body:body(),signal});
+    let refreshedAuth = false, refreshedXsrf = false, result;
+    const refreshAuth = async () => {
       this.invalidateAccount(account.id);
-      cfg=await this.#bootstrap(account,signal,{forceCredential:true});
-      result=await execute();
+      if (refreshedAuth) fail("NATIVE_PERMISSION_OR_AUTH", 401);
+      refreshedAuth = true;
+      cfg = await this.#bootstrap(account, signal, { forceCredential: true });
+    };
+    for (;;) {
+      const r = await send();
+      if (r.status === 400) {
+        const rejected = await readText(r, 1024 * 1024, signal);
+        if (isXsrf400Body(rejected)) {
+          this.invalidateSlot(account.id);
+          if (refreshedXsrf) fail("WEB_AGENT_XSRF_FAILED");
+          refreshedXsrf = true;
+          cfg = await this.#bootstrap(account, signal);
+          continue;
+        }
+        const summary = summarizeWebAgentItems(decodeGraphQLStreamItems(rejected));
+        const error = protocolError("WEB_AGENT_REQUEST_REJECTED", 502);
+        error.nativeEvidence = { phase:"validate", upstreamHttpStatus:400, wireEnded:true,
+          modelCompleted:false, frameCount:0, receivedBytes:Buffer.byteLength(rejected),
+          upstreamMessage:webAgentErrorMessage(summary.errors) };
+        throw error;
+      }
+      if (!r.ok) {
+        await r.body?.cancel();
+        if (r.status === 401 || r.status === 403) {
+          await refreshAuth();
+          continue;
+        }
+        if (r.status === 429) fail("NATIVE_QUOTA_EXHAUSTED", 429);
+        if (r.status >= 300 && r.status < 400) fail("WEB_AGENT_UNEXPECTED_REDIRECT");
+        if (r.status >= 400 && r.status < 500) fail("WEB_AGENT_REQUEST_REJECTED");
+        fail("NATIVE_UPSTREAM_UNAVAILABLE", 503);
+      }
+      const raw = await readText(r, 32 * 1024 * 1024, signal);
+      const status = {}, items = decodeGraphQLStreamItems(raw, status);
+      const out = summarizeWebAgentItems(items);
+      if (status.malformed) out.malformed = true;
+      if (!out.text.trim() && hasWebAgentAuthExpiry(out.errors)) {
+        await refreshAuth();
+        continue;
+      }
+      result = { r, raw, frames:items.length, out };
+      break;
     }
     const {r,raw,frames,out}=result;
-    const failureCode=webAgentSummaryFailureCode(out);
+    const {observed, valid, attributionVerified} = webModeEvidence(out, mm[1]);
+    const failureCode = webAgentSummaryFailureCode(out) || (!valid ? "MODEL_DOWNGRADE_REJECTED" : null);
     if(failureCode){
       const error=protocolError(failureCode,failureCode==="NATIVE_ASYNC_RESPONSE_UNSUPPORTED"?422:502);
       error.nativeEvidence={
         phase:"validate",
         upstreamHttpStatus:r.status,
         wireEnded:true,
-        modelCompleted:TERMINAL.has(out.phase),
+        modelCompleted:out.phase === "COMPLETED" && !out.malformed,
+        observedMode:observed, attributionVerified, ambiguousResponseId:out.ambiguousResponseId,
         frameCount:frames,
         receivedBytes:Buffer.byteLength(raw),
         upstreamMessage:webAgentErrorMessage(out.errors),
       };
       throw error;
     }
-    const observed=MODE_NUM[out.resolvedModeCategory]??null;if(!isAcceptableResolvedMode(mm[1],observed))fail("MODEL_DOWNGRADE_REJECTED");
-    return {...out,frames,observedMode:observed,thinkingLevel:th[1],receivedBytes:Buffer.byteLength(raw),upstreamHttpStatus:r.status,authuser:cfg.authuser};
+    return {...out,frames,attributionVerified,observedMode:observed,thinkingLevel:th[1],receivedBytes:Buffer.byteLength(raw),upstreamHttpStatus:r.status,authuser:cfg.authuser};
   }
 }
 function continuationBody(body){return body.store===false?{...body,store:null}:body;}
 export class WebAgentProvider{
-  constructor(accounts,{transport=new WebAgentTransport(),sessionTtlMs=3600000,maxSessions=256}={}){this.accounts=accounts;this.t=transport;this.ttl=sessionTtlMs;this.max=maxSessions;this.sessions=new Map();this.inFlightKeys=new Set();}
-  close(){this.sessions.clear();this.inFlightKeys.clear();this.t.close?.();}
-  invalidateAccount(id){this.t.invalidateAccount?.(id);for(const k of this.sessions.keys())if(k.startsWith(id+"\0"))this.sessions.delete(k);}
+  constructor(accounts,{transport=new WebAgentTransport(),sessionTtlMs=3600000,maxSessions=256}={}){
+    this.accounts=accounts;this.t=transport;this.ttl=sessionTtlMs;this.max=maxSessions;
+    this.sessions=new Map();this.inFlightKeys=new Map();this.active=new Set();
+  }
+  clearSessions(id){
+    for(const k of this.sessions.keys())if(!id||k.startsWith(id+"\0"))this.sessions.delete(k);
+    // Credentials or settings may change while awaiting the upstream response.
+    // Do not let late results recreate invalidated cursors or unlock newer calls.
+    for(const token of this.active)if(!id||token.id===id){
+      token.stale=true;
+      if(this.inFlightKeys.get(token.key)===token)this.inFlightKeys.delete(token.key);
+    }
+  }
+  close(){this.clearSessions();this.t.close?.();}
+  invalidateAccount(id){this.clearSessions(id);this.t.invalidateAccount?.(id);}
   prune(){const n=Date.now();for(const [k,v] of this.sessions)if(n-v.at>this.ttl)this.sessions.delete(k);while(this.sessions.size>this.max)this.sessions.delete(this.sessions.keys().next().value);}
+  selectionHintFor(owner,body,sessionId){
+    if(!owner || !this.sessions.size)return null;
+    const plan=buildContinuationPlan(continuationBody(body),{compiledPolicy:body[CANONICAL_BUILT]?.policy});
+    if(!plan.canHit)return null;
+    this.prune();
+    const suffix=sessionId?"\0"+owner+"\0"+sessionId:"\0@prefix\0"+owner+"\0"+plan.prefixHash;
+    for(const [key,prior] of this.sessions){
+      if(prior.model===body.model && prior.hash===plan.prefixHash && key===prior.accountId+suffix){
+        return {preferredAccountId:prior.accountId};
+      }
+    }
+    return null;
+  }
   async runTurn(accountId,raw,onDelta=()=>{},ctx={}){
     const account=this.accounts?.record?.(accountId);if(!account)fail("ACCOUNT_NOT_FOUND",404);
     const body=ctx.preNormalized===true?raw:normalizeChatRequest(raw);if(body.native_search||body.native_youtube)fail("NATIVE_TOOL_UNSUPPORTED",501);
@@ -408,45 +510,65 @@ export class WebAgentProvider{
     const cont=Boolean(prior&&!ctx.recoveryCode&&plan.canHit&&prior.hash===plan.prefixHash&&prior.model===body.model);
     const lockKey=cont?key:sessionKey;
     if(lockKey&&this.inFlightKeys.has(lockKey))fail("SESSION_BUSY",409);
-    if(lockKey)this.inFlightKeys.add(lockKey);
+    const token={id:accountId,key:lockKey,stale:false};
+    this.active.add(token);
+    if(lockKey)this.inFlightKeys.set(lockKey,token);
     try{
       const prompt=cont?plan.deltaPrompt:built.messages?.[0]?.content,ids=cont?{conversationId:prior.cid,parentRequestId:prior.rid,parentResponseId:prior.pid}:{};
       const up=await this.t.runTurn({account,prompt,model:body.model,thinkingLevel:body.thinking_level,identifiers:ids,signal:ctx.signal});
       const split=createToolCallSplitter({policy}),parts=[...split.push(up.text),...split.flush()],calls=parts.filter(x=>x.type==="call").map(x=>x.call);let content=parts.filter(x=>x.type==="content").map(x=>x.text).join("");
       if(body.parallel_tool_calls===false&&calls.length>1)fail("PARALLEL_TOOL_CALLS_DISABLED");validateToolCompletion(calls,policy);if(body.response_format&&!calls.length)content=validateStructuredOutputText(content,body.response_format);if(!body.response_format&&softErrorReason(content,body,calls.length))fail("NATIVE_SOFT_ERROR_RESPONSE");
-      const identity={id:"chatcmpl-"+crypto.randomBytes(16).toString("hex"),created:Math.floor(Date.now()/1000),model:body.model,requestedThinkingLevel:body.thinking_level,ignoredTokenParameters:[]};
-      for(const p of parts){if(p.type==="call")await onDelta({call:p.call,response:identity});else if(p.text)await onDelta({content:p.text,response:identity});}
+      const identity={
+        id:"chatcmpl-"+crypto.randomBytes(16).toString("hex"),created:Math.floor(Date.now()/1000),
+        model:body.model,requestedThinkingLevel:body.thinking_level,
+        [RESPONSE_TOOL_IDENTITIES]:body[RESPONSE_TOOL_IDENTITIES],
+        requestedReasoningEffort:body.reasoning_effort ?? body.reasoning?.effort,
+        ignoredTokenParameters:["max_tokens","max_completion_tokens"].filter(key=>body[key]!==undefined),
+      };
+      if(body.response_format&&!calls.length){
+        // Streaming and buffered delivery must see the exact same validated JSON.
+        await onDelta({content,response:identity});
+      }else{
+        for(const p of parts){if(p.type==="call")await onDelta({call:p.call,response:identity});else if(p.text)await onDelta({content:p.text,response:identity});}
+      }
       const hash=up.conversationId&&up.requestId&&up.responseId&&plan.eligible
         ? plan.computeNextPrefixHash({role:"assistant",content,tool_calls:calls})
         : null;
-      if(prefixKey&&cont)this.sessions.delete(prefixKey);
-      if(hash){
-        const nextKey=sessionKey||(ctx.owner?accountId+"\0@prefix\0"+ctx.owner+"\0"+hash:"");
-        if(nextKey)this.sessions.set(nextKey,{model:body.model,cid:up.conversationId,rid:up.requestId,pid:up.responseId,hash,at:Date.now()});
-      }else if(sessionKey&&!cont){
-        this.sessions.delete(sessionKey);
+      if(!token.stale && !ctx.signal?.aborted){
+        if(key)this.sessions.delete(key);
+        if(hash){
+          const nextKey=sessionKey||(ctx.owner?accountId+"\0@prefix\0"+ctx.owner+"\0"+hash:"");
+          if(nextKey)this.sessions.set(nextKey,{accountId,model:body.model,cid:up.conversationId,rid:up.requestId,pid:up.responseId,hash,at:Date.now()});
+          this.prune();
+        }
       }
       const result={...identity,providerMode:"web-agent",webAgentAuthuser:up.authuser,content,calls,frames:up.frames,thinkingLevel:up.thinkingLevel,resolvedModeCategory:up.observedMode,continued:cont,revisionCount:0};
-      result.nativeEvidence=safeNativeEvidence({phase:"validate",upstreamHttpStatus:up.upstreamHttpStatus,wireEnded:true,modelCompleted:true,frameCount:up.frames,receivedBytes:up.receivedBytes,observedMode:up.observedMode,observedThinking:up.thinkingLevel,nativeTextBytes:Buffer.byteLength(up.text),nativeShareableTextBytes:Buffer.byteLength(up.text),nativeThoughtsPresent:false,nativeThoughtBytes:0,nativeStructuredOutputPresent:Boolean(body.response_format),nativeRefusalPresent:false,upstreamMessage:webAgentErrorMessage(up.errors)});
+      result.nativeEvidence=safeNativeEvidence({phase:"validate",upstreamHttpStatus:up.upstreamHttpStatus,wireEnded:true,modelCompleted:true,frameCount:up.frames,receivedBytes:up.receivedBytes,observedMode:up.observedMode,attributionVerified:up.attributionVerified,ambiguousResponseId:up.ambiguousResponseId,observedThinking:up.thinkingLevel,nativeTextBytes:Buffer.byteLength(up.text),nativeShareableTextBytes:Buffer.byteLength(up.text),nativeThoughtsPresent:false,nativeThoughtBytes:0,nativeStructuredOutputPresent:Boolean(body.response_format),nativeRefusalPresent:false,upstreamMessage:webAgentErrorMessage(up.errors)});
       return result;
-    }finally{if(lockKey)this.inFlightKeys.delete(lockKey);}
+    }finally{
+      this.active.delete(token);
+      if(this.inFlightKeys.get(lockKey)===token)this.inFlightKeys.delete(lockKey);
+    }
   }
 }
 export class AccountProviderRouter{
   constructor(accounts,{robinProvider,webAgentProvider=new WebAgentProvider(accounts)}={}){
     if(!accounts||!robinProvider)throw new TypeError("accounts and robinProvider required");
     this.accounts=accounts;this.robin=robinProvider;this.web=webAgentProvider;
-    this.sessions={clear:()=>{this.robin.sessions?.clear?.();this.web.sessions?.clear?.();}};
+    this.sessions={clear:()=>{this.robin.sessions?.clear?.();if(this.web.clearSessions)this.web.clearSessions();else this.web.sessions?.clear?.();}};
+  }
+  autoRouteFor(body={}){
+    if(body.native_search || body.native_youtube || body[CANONICAL_IMAGE_COUNT]>0 || body[CANONICAL_BUILT]?.images?.length)return "robin-only";
+    if(body.tools?.length && body.tool_choice!=="none")return "robin";
+    return "web-agent";
   }
   modeFor(accountId,body={}){
     const configured=this.accounts.record(accountId).providerMode;
     if(configured==="robin"||configured==="web-agent")return configured;
-    if(Array.isArray(body?.tools)&&body.tools.length>0&&body.tool_choice!=="none")return "robin";
-    if(body?.native_search||body?.native_youtube||Number(body?.[CANONICAL_IMAGE_COUNT]||0)>0||body?.[CANONICAL_BUILT]?.images?.length)return "robin";
-    return "web-agent";
+    return this.autoRouteFor(body)==="web-agent"?"web-agent":"robin";
   }
-  selectionHintFor(owner,body){
-    return this.robin.selectionHintFor?.(owner,body)??null;
+  selectionHintFor(owner,body,sessionId){
+    return this.robin.selectionHintFor?.(owner,body)??this.web.selectionHintFor?.(owner,body,sessionId)??null;
   }
   async runTurn(accountId,body,onDelta,context){
     if(this.modeFor(accountId,body)==="robin")return this.robin.runTurn(accountId,body,onDelta,context);

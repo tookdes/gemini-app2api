@@ -64,6 +64,7 @@ export async function fixture({
   turns = [],
   accountCount = 2,
   accountProviderMode = "robin",
+  nativeTaskBridge = null,
   allowFailover = true,
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
@@ -130,6 +131,8 @@ export async function fixture({
   const app = createGateway({
     store,
     accounts,
+    // A fake openTurn alone cannot intercept RegisterDevice / ExecuteRemoteTools.
+    nativeTaskBridge,
     allowFailover,
     allowEmptyResponseFailover,
     allowAutomaticRecovery,
@@ -234,6 +237,8 @@ export async function fixture({
   };
   return {
     app,
+    // Use this for native hooks; app.provider is the account router.
+    robin: app.provider.robin,
     store,
     base,
     key,

@@ -4,7 +4,12 @@ import { TextDecoder } from "node:util";
 
 import { connectHttp2 } from "./outbound-proxy.mjs";
 import { safeNativeEvidence } from "./native-evidence.mjs";
-import { buildContinuationPlan } from "./continuation-cache.mjs";
+import {
+  buildContinuationPlan,
+  DEFAULT_MAX_CONTINUATION_ENTRIES,
+  DEFAULT_MAX_CONTINUATION_PER_OWNER,
+  normalizeToolCallIdForPrefixKey,
+} from "./continuation-cache.mjs";
 import { validateStructuredOutputText } from "./structured-output.mjs";
 import { softErrorReason } from "./soft-error.mjs";
 import {
@@ -609,11 +614,18 @@ function taskError(code, status = 502, fallbackSafe = false) {
   return error;
 }
 
+function taskPhase(context, phase) {
+  // Diagnostics must never interfere with delivery or receive tool contents.
+  try { context.onTaskPhase?.(phase); } catch {}
+}
+
 class NativeTaskSession {
-  constructor(bridge, { accountId, owner, token, deviceId, desktopInfo, body, policy, context }) {
+  constructor(bridge, { accountId, owner, token, deviceId, desktopInfo, body, policy }) {
     this.bridge = bridge; this.accountId = accountId; this.owner = owner; this.token = token;
     this.deviceId = deviceId; this.desktopInfo = desktopInfo; this.body = body; this.policy = policy;
-    this.context = context; this.turn = null; this.processNext = null; this.remote = null; this.remoteReady = null; this.remoteNext = null;
+    this.turn = null; this.processNext = null; this.remote = null; this.remoteReady = null; this.remoteNext = null;
+    this.wireEnded = false; this.terminalWait = null; this.terminalTimer = null;
+    this.deliveredChars = 0;
     this.rawText = ""; this.responseId = null; this.conversationId = ""; this.frames = 0; this.receivedBytes = 0;
     this.completed = false; this.observedMode = null; this.observedThinking = null; this.observedAttribution = null; this.downgraded = false; this.pendingBatch = null;
     this.publicCalls = null; this.handedOff = false; this.closed = false; this.resumed = false; this.lastUsedAt = Date.now();
@@ -628,6 +640,7 @@ class NativeTaskSession {
       undefined,
       { toolInstructionOverride: taskInstruction(this.policy, this.body.parallel_tool_calls !== false) },
     );
+    this.expiresAt = Date.now() + TASK_UPSTREAM_TIMEOUT_MS;
     this.turn = this.bridge.openTurn(this.token, {
       messages: built.messages,
       images: [],
@@ -670,7 +683,8 @@ class NativeTaskSession {
       nativeEvidence: safeNativeEvidence({
         phase: calls.length ? "output" : "validate",
         upstreamHttpStatus: 200,
-        wireEnded: this.completed,
+        wireEnded: this.wireEnded,
+        grpcStatus: this.wireEnded ? 0 : null,
         modelCompleted: this.completed,
         frameCount: this.frames,
         receivedBytes: this.receivedBytes,
@@ -715,10 +729,35 @@ class NativeTaskSession {
     }
   }
 
+  handoff() {
+    this.validateMode();
+    this.handedOff = true;
+    // ProcessQuery carries cumulative snapshots for one response. Each caller
+    // round must publish only the portion not already returned with a tool.
+    const content = this.rawText.slice(this.deliveredChars);
+    this.deliveredChars = this.rawText.length;
+    return this.result(content, this.publicCalls);
+  }
+
+  finishWire(event) {
+    this.wireEnded = true;
+    this.endEvent = event;
+    const http = event.httpStatus;
+    const grpc = event.grpcStatus;
+    if (http === 429 || grpc === 8) throw taskError("NATIVE_RATE_LIMITED", 429);
+    if (http === 401 || grpc === 16) throw taskError("NATIVE_AUTH_REJECTED");
+    if (http === 403 || grpc === 7) throw taskError("NATIVE_PERMISSION_REJECTED");
+    if (http === 200 && grpc === 9) throw taskError("NATIVE_PRECONDITION_REQUIRED");
+    if (http === 503 || grpc === 14) throw taskError("NATIVE_UPSTREAM_UNAVAILABLE", 503);
+    if (http !== 200 || grpc !== 0) throw taskError("NATIVE_TURN_FAILED");
+    if (!this.completed) throw taskError("INCOMPLETE_NATIVE_RESPONSE");
+    return this.finalResult();
+  }
+
   finalResult() {
     this.validateMode();
     validateToolCompletion([], this.policy);
-    let content = this.rawText;
+    let content = this.rawText.slice(this.deliveredChars);
     if (this.body.response_format) content = validateStructuredOutputText(content, this.body.response_format);
     if (!this.body.response_format && softErrorReason(content, this.body, 0)) throw taskError("NATIVE_SOFT_ERROR_RESPONSE", 502, !this.handedOff);
     if (!content.trim()) throw taskError("EMPTY_NATIVE_RESPONSE", 502, !this.handedOff);
@@ -789,18 +828,24 @@ class NativeTaskSession {
     this.pendingBatch = items;
     this.publicCalls = publicCalls;
     if (!this.modeEvidenceReady()) return null;
-    this.validateMode();
-    this.handedOff = true;
-    return this.result(this.rawText, publicCalls);
+    return this.handoff();
   }
 
-  async resumeWithToolResults(body, plan) {
+  prepareToolResults(body, plan) {
     const delta = latestToolResultDelta(body, plan);
     if (!delta || !this.pendingBatch || !this.publicCalls) throw taskError("NATIVE_TASK_SESSION_MISS", 409, true);
-    const outputs = new Map(delta.delta.map((msg) => [msg.tool_call_id, typeof msg.content === "string" ? msg.content : ""]));
-    const expected = new Set(this.publicCalls.map((call) => call.id));
-    if (outputs.size !== expected.size || [...expected].some((id) => !outputs.has(id))) throw taskError("INVALID_TOOL_RESULT", 400, true);
-    const responses = this.pendingBatch.map((item) => {
+    // The prefix key accepts OpenClaw's strict IDs. Compare on the same basis
+    // and reject duplicate/alias collisions before taking the one-shot stream.
+    const outputs = new Map();
+    for (const msg of delta.delta) {
+      const id = normalizeToolCallIdForPrefixKey(msg.tool_call_id);
+      if (!id || outputs.has(id)) throw taskError("INVALID_TOOL_RESULT", 400);
+      outputs.set(id, typeof msg.content === "string" ? msg.content : "");
+    }
+    if (outputs.size !== this.publicCalls.length || this.publicCalls.some(({ id }) => !outputs.has(id))) {
+      throw taskError("INVALID_TOOL_RESULT", 400);
+    }
+    return this.pendingBatch.map((item) => {
       if (item.response !== null) return { name: item.call.name, id: item.call.id, response: item.response };
       const output = truncateNativeToolOutput(outputs.get(item.publicId));
       return {
@@ -811,6 +856,9 @@ class NativeTaskSession {
           : { output },
       };
     });
+  }
+
+  resumeWithToolResults(body, responses) {
     this.pendingBatch = null;
     this.publicCalls = null;
     this.body = body;
@@ -820,24 +868,48 @@ class NativeTaskSession {
   }
 
   async advance() {
+    try {
+      return await this.readTurn();
+    } catch (error) {
+      const status = this.turn?.getSafeStatus?.() ?? {};
+      error.nativeEvidence ??= safeNativeEvidence({
+        phase: this.completed || this.wireEnded ? "end" : "read",
+        upstreamHttpStatus: this.endEvent?.httpStatus ?? status.httpStatus,
+        grpcStatus: this.endEvent?.grpcStatus ?? status.grpcStatus,
+        upstreamMessage: status.grpcMessage,
+        wireEnded: this.wireEnded,
+        modelCompleted: this.completed,
+        frameCount: this.frames,
+        receivedBytes: this.receivedBytes,
+      });
+      throw error;
+    } finally {
+      clearTimeout(this.terminalTimer);
+    }
+  }
+
+  async readTurn() {
     for (;;) {
       if (this.closed) throw taskError("NATIVE_TASK_SESSION_CLOSED", 502, !this.handedOff);
       if (!this.processNext) this.processNext = this.processIter.next().then((r) => ({ source: "process", r }));
-      if (this.remote && !this.remoteNext) this.remoteNext = this.remote.next().then((r) => ({ source: "remote", r }));
       const waits = [this.processNext];
-      if (this.remoteNext) waits.push(this.remoteNext);
-      if (this.remoteReady) waits.push(this.remoteReady.then(() => ({ source: "remote_ready" })));
+      if (this.completed) {
+        // Model completion can precede error trailers. Drain ProcessQuery
+        // under a single bounded deadline, not a new timeout per frame.
+        waits.push(this.terminalWait);
+      } else {
+        if (this.remote && !this.remoteNext) this.remoteNext = this.remote.next().then((r) => ({ source: "remote", r }));
+        if (this.remoteNext) waits.push(this.remoteNext);
+        if (this.remoteReady) waits.push(this.remoteReady.then(() => ({ source: "remote_ready" })));
+      }
       let ev;
       try { ev = await Promise.race(waits); }
-      catch (error) { throw taskError(error?.code || "NATIVE_TASK_STREAM_FAILED", error?.status || 502, !this.handedOff); }
+      catch (error) { throw taskError(error?.code || "NATIVE_TASK_STREAM_FAILED", error?.status || 502); }
 
       if (ev.source === "remote_ready") continue;
       if (ev.source === "process") {
         this.processNext = null;
-        if (ev.r.done) {
-          if (this.completed) return this.finalResult();
-          throw taskError("INCOMPLETE_NATIVE_RESPONSE", 502, !this.handedOff);
-        }
+        if (ev.r.done) throw taskError("INCOMPLETE_NATIVE_RESPONSE", 502, !this.handedOff);
         const event = ev.r.value;
         if (event.type === "frame") {
           this.frames++;
@@ -847,7 +919,7 @@ class NativeTaskSession {
           if (info.conversationId) {
             if (this.conversationId && info.conversationId !== this.conversationId) throw taskError("NATIVE_TASK_CONVERSATION_CHANGED", 502, !this.handedOff);
             this.conversationId = info.conversationId;
-            if (!info.completed) this.ensureRemote();
+            if (!this.completed && !info.completed) this.ensureRemote();
           }
           if (info.resolvedModeCategory !== null && info.resolvedModeCategory !== undefined) this.observedMode = info.resolvedModeCategory;
           if (info.thinkingLevel !== null && info.thinkingLevel !== undefined) this.observedThinking = info.thinkingLevel;
@@ -861,19 +933,16 @@ class NativeTaskSession {
             if (this.rawText && !info.text.startsWith(this.rawText)) throw taskError("NON_MONOTONIC_NATIVE_RESPONSE", 502, !this.handedOff);
             this.rawText = info.text;
           }
-          if (this.publicCalls?.length && this.modeEvidenceReady()) {
-            this.validateMode();
-            this.handedOff = true;
-            return this.result(this.rawText, this.publicCalls);
-          }
-          if (info.completed) {
-            if (this.publicCalls?.length) throw taskError("NATIVE_TASK_COMPLETED_BEFORE_TOOL_RESULT", 502, true);
+          if (info.completed && !this.completed) {
+            if (this.publicCalls?.length) throw taskError("NATIVE_TASK_COMPLETED_BEFORE_TOOL_RESULT", 502, !this.handedOff);
             this.completed = true;
-            return this.finalResult();
+            this.terminalWait = new Promise((_, reject) => {
+              this.terminalTimer = setTimeout(() => reject(taskError("NATIVE_TURN_TIMEOUT", 504)), this.bridge.terminalGraceMs);
+            });
           }
+          if (this.publicCalls?.length && this.modeEvidenceReady()) return this.handoff();
         } else if (event.type === "end") {
-          if (!this.completed) throw taskError("INCOMPLETE_NATIVE_RESPONSE", 502, !this.handedOff);
-          return this.finalResult();
+          return this.finishWire(event);
         }
         continue;
       }
@@ -916,15 +985,24 @@ export class NativeTaskBridge {
     enabled = process.env.GATEWAY_NATIVE_CALLER_TOOLS !== "0",
     registerTtlMs = REGISTER_TTL_MS,
     pendingTtlMs = PENDING_TTL_MS,
+    maxPending = DEFAULT_MAX_CONTINUATION_ENTRIES,
+    maxPendingPerOwner = DEFAULT_MAX_CONTINUATION_PER_OWNER,
+    terminalGraceMs = 2_000,
   } = {}) {
     if (!accounts || typeof openTurn !== "function") throw new TypeError("accounts and openTurn required");
+    for (const limit of [pendingTtlMs, maxPending, maxPendingPerOwner, terminalGraceMs]) {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 0x7fffffff) throw new RangeError("invalid native task limit");
+    }
+    this.maxPending = maxPending; this.maxPendingPerOwner = maxPendingPerOwner;
+    this.terminalGraceMs = terminalGraceMs;
+    this.resuming = new Set();
     this.accounts = accounts; this.openTurn = openTurn; this.connect = connect;
     this.enabled = enabled; this.registerTtlMs = registerTtlMs; this.pendingTtlMs = pendingTtlMs;
     this.registered = new Map(); this.registering = new Map(); this.pending = new Map(); this.closed = false;
   }
 
   canHandle(body) {
-    if (!this.enabled || !body || body.native_search || body.native_youtube) return false;
+    if (this.closed || !this.enabled || !body || body.native_search || body.native_youtube || body.response_format) return false;
     if (!Array.isArray(body.tools) || body.tools.length === 0 || body.tools.length > MAX_TASK_TOOLS) return false;
     if (body.tool_choice === "none") return false;
     const built = body[CANONICAL_BUILT];
@@ -1000,13 +1078,18 @@ export class NativeTaskBridge {
     throw last ?? taskError("NATIVE_TASK_NO_ACTIVE_SESSION", 409);
   }
 
+  removePending(key, close = true) {
+    const entry = this.pending.get(key);
+    if (!entry) return;
+    this.pending.delete(key);
+    clearTimeout(entry.timer);
+    if (close) entry.session.close();
+  }
+
   prune() {
     const now = Date.now();
     for (const [key, entry] of this.pending) {
-      if (now - entry.at > this.pendingTtlMs) {
-        this.pending.delete(key);
-        entry.session.close();
-      }
+      if (now >= entry.expiresAt) this.removePending(key);
     }
   }
 
@@ -1024,24 +1107,44 @@ export class NativeTaskBridge {
   }
 
   async runTurn(accountId, body, onDelta = () => {}, context = {}) {
+    try {
+      const result = await this.runTask(accountId, body, context);
+      taskPhase(context, result.calls?.length ? "handoff" : "finish");
+      return result;
+    } catch (error) {
+      if (error?.nativeTaskFallbackSafe) taskPhase(context, "fallback");
+      throw error;
+    }
+  }
+
+  async runTask(accountId, body, context) {
     if (!this.canHandle(body) || typeof context.owner !== "string" || !context.owner) throw taskError("NATIVE_TASK_UNAVAILABLE", 501, true);
     this.prune();
     const policy = isCompiledToolPolicy(body[CANONICAL_BUILT]?.policy)
       ? body[CANONICAL_BUILT].policy
       : compileToolPolicy(body.tools, body.tool_choice);
     const plan = buildContinuationPlan(continuationBody(body), { compiledPolicy: policy });
+    // Do not start a task whose first handoff could never be resumed.
+    if (!plan.canSeed) throw taskError("NATIVE_TASK_UNAVAILABLE", 501, true);
+    if (context.signal?.aborted) throw taskError("NATIVE_TURN_ABORTED", 499);
     const pendingKey = plan.canHit ? this.key(context.owner, plan.prefixHash) : "";
+    if (this.resuming.has(pendingKey)) throw taskError("NATIVE_TASK_RESUME_IN_PROGRESS", 409);
     const entry = pendingKey ? this.pending.get(pendingKey) : null;
 
     if (entry) {
       if (entry.accountId !== accountId) throw taskError("NATIVE_TASK_ACCOUNT_MISMATCH", 409, true);
-      this.pending.delete(pendingKey);
+      taskPhase(context, "resume");
+      const responses = entry.session.prepareToolResults(body, plan);
+      this.removePending(pendingKey, false);
+      this.resuming.add(pendingKey);
       const abort = () => entry.session.close();
       context.signal?.addEventListener("abort", abort, { once: true });
       try {
         if (context.signal?.aborted) throw taskError("NATIVE_TURN_ABORTED", 499, false);
-        entry.session.context = context;
-        await entry.session.resumeWithToolResults(body, plan);
+        taskPhase(context, "writing");
+        entry.session.resumeWithToolResults(body, responses);
+        // sendResponses only queues a local HTTP/2 write; it is not an upstream acknowledgement.
+        taskPhase(context, "queued");
         const result = await entry.session.advance();
         if (result.calls?.length) this.storePending(context.owner, accountId, body, policy, plan, entry.session, result);
         else entry.session.close();
@@ -1050,17 +1153,21 @@ export class NativeTaskBridge {
         entry.session.close();
         throw error;
       } finally {
+        this.resuming.delete(pendingKey);
         context.signal?.removeEventListener("abort", abort);
       }
     }
 
     if (latestToolResultDelta(body, plan)) throw taskError("NATIVE_TASK_SESSION_MISS", 409, true);
 
+    taskPhase(context, "start");
     let token, device;
     try {
       token = await this.accounts.getValidAccessToken(accountId, { accountTest: context.accountTest === true });
+      if (context.signal?.aborted) throw taskError("NATIVE_TURN_ABORTED", 499);
       device = await this.ensureRegistered(accountId, token);
     } catch (error) {
+      if (context.signal?.aborted) throw taskError("NATIVE_TURN_ABORTED", 499);
       const wrapped = taskError(error?.code || "NATIVE_TASK_REGISTER_FAILED", error?.status || 502, true);
       wrapped.nativeEvidence = error?.nativeEvidence;
       throw wrapped;
@@ -1068,12 +1175,12 @@ export class NativeTaskBridge {
 
     const session = new NativeTaskSession(this, {
       accountId, owner: context.owner, token, deviceId: device.deviceId, desktopInfo: device.desktopInfo,
-      body, policy, context,
+      body, policy,
     });
     const abort = () => session.close();
     context.signal?.addEventListener("abort", abort, { once: true });
     try {
-      if (context.signal?.aborted) throw taskError("NATIVE_TURN_ABORTED", 499, true);
+      if (context.signal?.aborted) throw taskError("NATIVE_TURN_ABORTED", 499);
       await session.start();
       const result = await session.advance();
       if (result.calls?.length) this.storePending(context.owner, accountId, body, policy, plan, session, result);
@@ -1081,7 +1188,9 @@ export class NativeTaskBridge {
       return result;
     } catch (error) {
       session.close();
-      if (!session.handedOff) error.nativeTaskFallbackSafe = true;
+      if (!session.handedOff) {
+        error.nativeTaskFallbackSafe = !session.completed && !session.wireEnded && !context.signal?.aborted;
+      }
       throw error;
     } finally {
       context.signal?.removeEventListener("abort", abort);
@@ -1095,14 +1204,27 @@ export class NativeTaskBridge {
       throw taskError("NATIVE_TASK_CONTINUATION_UNAVAILABLE", 502, false);
     }
     const key = this.key(owner, hash);
-    const prior = this.pending.get(key);
-    if (prior && prior.session !== session) prior.session.close();
-    this.pending.set(key, { accountId, session, at: Date.now() });
+    const now = Date.now();
+    const expiresAt = Math.min(now + this.pendingTtlMs, session.expiresAt);
+    if (this.closed || now >= expiresAt) throw taskError("NATIVE_TASK_SESSION_CLOSED");
+    this.prune();
+    this.removePending(key);
+    // Evict the oldest idle handoff within this owner's budget first.
+    // Actively resuming sessions are no longer in the map.
+    const owned = [];
+    for (const [id, entry] of this.pending) if (entry.owner === owner) owned.push(id);
+    if (owned.length >= this.maxPendingPerOwner) this.removePending(owned[0]);
+    if (this.pending.size >= this.maxPending) this.removePending(this.pending.keys().next().value);
+    const entry = { owner, accountId, session, expiresAt };
+    entry.timer = setTimeout(() => {
+      if (this.pending.get(key) === entry) this.removePending(key);
+    }, expiresAt - now);
+    entry.timer.unref?.();
+    this.pending.set(key, entry);
   }
 
   clear() {
-    for (const entry of this.pending.values()) entry.session.close();
-    this.pending.clear();
+    for (const key of this.pending.keys()) this.removePending(key);
   }
 
   close() {

@@ -34,7 +34,7 @@ function* repeated(final = finalCall) {
 test('repeated snapshot traffic is counted once for output; JSON may revise but committed SSE text cannot become a different call', async t => {
   const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close);
   let opened = 0;
-  f.app.provider.openTurn = () => { opened++; return source(repeated()); };
+  f.robin.openTurn = () => { opened++; return source(repeated()); };
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
     const body = route === 'responses' ? { model: request.model, input: 'Synthetic traffic test.', tools: responseTools, stream } : { ...request, stream };
     const r = await f.api('/v1/' + route, { method: 'POST', body });

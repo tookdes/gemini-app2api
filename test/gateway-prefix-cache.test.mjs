@@ -66,7 +66,7 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
 
   // Default OFF: no X-Gemini-Prefix-Cache header, never passes continuation.
   const seen = [];
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     seen.push(opts);
     return {
       events: {
@@ -109,7 +109,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   const calls = [];
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     calls.push({
       temporaryChat: opts.temporaryChat,
       hasContinuation: Buffer.isBuffer(opts.continuation),
@@ -234,7 +234,7 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
 
   const seenWire = [];
   let turnNum = 0;
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     turnNum++;
     seenWire.push({ hasCont: Buffer.isBuffer(opts.continuation), text: opts.messages[0].content });
     const n = turnNum;
@@ -325,7 +325,7 @@ test("pre-output stale handle (Frame 3 convId swap) and pre-output rejection fal
 
   let step = 0;
   const openOpts = [];
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     step++;
     openOpts.push({ hasCont: Buffer.isBuffer(opts.continuation), len: opts.messages[0].content.length });
     const current = step;
@@ -395,7 +395,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   // 1) store: false -> bypass
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "frame", bytes: contFrame("c_bypass_1") };
@@ -415,7 +415,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   assert.equal(f.app.overview().prefixCache.entries, 0);
 
   // 2) convId mismatch between 1014 and 1003 -> fail-closed non-commit (P1-4)
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "frame", bytes: contFrame("c_1014_id") };
@@ -433,7 +433,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   assert.equal(f.app.overview().prefixCache.entries, 0);
 
   // 3) suppressed_after_valid_call -> fail-closed non-commit (P0-2)
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "frame", bytes: contFrame("c_supp_1") };
@@ -464,7 +464,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   //    (c) Concurrent fork hits once (leased) and misses immediately for second branch
   const gates = [];
   let seq = 0;
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     seq++;
     const mySeq = seq;
     const gate = mySeq >= 4 && mySeq <= 5 ? gateControl() : null;
@@ -598,7 +598,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   t.after(f1.close);
   f1.store.updateSettings({ prefixCacheEnabled: true });
   let step1 = 0;
-  f1.app.provider.openTurn = () => {
+  f1.robin.openTurn = () => {
     step1++;
     const n = step1;
     return {
@@ -637,7 +637,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   const f2 = await fixture({ accountCount: 1 });
   t.after(f2.close);
   f2.store.updateSettings({ prefixCacheEnabled: true });
-  f2.app.provider.openTurn = () => ({
+  f2.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "frame", bytes: contFrame("c_eof_supp") };
@@ -663,7 +663,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   f3.store.updateSettings({ prefixCacheEnabled: true });
   const gate3 = gateControl();
   const tempKey = f3.store.createKey("ephemeral-owner");
-  f3.app.provider.openTurn = () => ({
+  f3.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         await gate3.promise;
@@ -691,7 +691,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   t.after(f4.close);
   f4.store.updateSettings({ prefixCacheEnabled: true });
   let recCalls = 0;
-  f4.app.provider.openTurn = () => {
+  f4.robin.openTurn = () => {
     recCalls++;
     const n = recCalls;
     return {
@@ -723,7 +723,7 @@ test("review regressions: missing delta convId triggers pre-output fallback, EOF
   t.after(f5.close);
   f5.store.updateSettings({ prefixCacheEnabled: true });
   let step5 = 0;
-  f5.app.provider.openTurn = (_token, opts) => {
+  f5.robin.openTurn = (_token, opts) => {
     step5++;
     const n = step5;
     return {
@@ -784,7 +784,7 @@ test("prefix cache hits across tool-call replay when client strips underscores f
   ];
   let turn = 0;
   const seenTurns = [];
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     turn++;
     const n = turn;
     seenTurns.push({

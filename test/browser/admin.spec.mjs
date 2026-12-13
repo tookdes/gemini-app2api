@@ -547,7 +547,7 @@ test("Google error original and HTTP/gRPC statuses are shown as text in accounts
   const message="com.google.assistant.boq.bard.application.utils.BardStatusException: Before proceeding, please accept our terms of service.";
   const markup=" <img src=x onerror=window.UPSTREAM_ERROR_EXECUTED=true>";
   let opened=0;
-  f.app.provider.openTurn=()=>{opened++;return {
+  f.robin.openTurn=()=>{opened++;return {
     events:{async *[Symbol.asyncIterator](){yield {type:"end",httpStatus:200,grpcStatus:9};}},
     getSafeStatus:()=>({httpStatus:200,grpcStatus:9,grpcMessage:message+markup,ended:true,receivedBytes:123}),cancel(){},
   };};
@@ -579,9 +579,9 @@ test("Google error original and HTTP/gRPC statuses are shown as text in accounts
 
 test("new-user rejection remains observable without a local retry allowance or background generation", async ({page}) => {
   await f.admin("accounts/acc-1",{method:"PATCH",body:{enabled:false}});
-  const normal=f.app.provider.openTurn;let opened=0, fail=true;
+  const normal=f.robin.openTurn;let opened=0, fail=true;
   const message="com.google.assistant.boq.bard.application.utils.BardStatusException: Before proceeding, please accept our terms of service.";
-  f.app.provider.openTurn=(...args)=>{opened++;return fail?{events:{async *[Symbol.asyncIterator](){yield {type:"end",httpStatus:200,grpcStatus:9};}},getSafeStatus:()=>({httpStatus:200,grpcStatus:9,ended:true,receivedBytes:123,grpcMessage:message}),cancel(){}}:normal(...args);};
+  f.robin.openTurn=(...args)=>{opened++;return fail?{events:{async *[Symbol.asyncIterator](){yield {type:"end",httpStatus:200,grpcStatus:9};}},getSafeStatus:()=>({httpStatus:200,grpcStatus:9,ended:true,receivedBytes:123,grpcMessage:message}),cancel(){}}:normal(...args);};
   await login(page);await route(page,"accounts");
   await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').click();
   await expect(page.locator('#account-drawer')).toBeVisible();
@@ -617,7 +617,7 @@ test("new-user rejection remains observable without a local retry allowance or b
 
 test("HTTP2 reset code is distinct from gRPC status in admin and does not imply quota or tool execution", async ({page}) => {
   let opened=0;
-  f.app.provider.openTurn=()=>{opened++;return {
+  f.robin.openTurn=()=>{opened++;return {
     events:{async *[Symbol.asyncIterator](){throw Object.assign(Error("SYNTHETIC_PRIVATE_TRANSPORT_DETAIL"),{code:"NATIVE_STREAM_RESET"});}},
     getSafeStatus:()=>({httpStatus:200,grpcStatus:null,http2ResetCode:8,ended:false,receivedBytes:100}),cancel(){},
   };};

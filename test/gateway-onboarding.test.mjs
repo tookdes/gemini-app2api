@@ -65,6 +65,11 @@ test("fresh OAuth account is signed in but model-unverified; no inference until 
   assert.equal(readyBefore.ready, true);
   assert.equal(readyBefore.upstreamVerified, false);
   assert.equal(readyBefore.automaticModelProbes, false);
+  // Fresh accounts start on auto. This test specifically validates Robin model state.
+  assert.equal(account.providerMode, "auto");
+  assert.equal((await f.admin(`accounts/${account.id}`, {
+    method: "PATCH", body: { providerMode: "robin" },
+  })).status, 200);
   const response = await call(f);
   assert.equal(response.status, 200);
   await response.json();
@@ -82,7 +87,7 @@ test("fresh OAuth account is signed in but model-unverified; no inference until 
 test("precondition rejection preserves OAuth and evidence without blocking later requests or silently retrying", async (t) => {
   const f = await setup(t, { accountCount: 1, allowFailover: true });
   let opened = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     opened++;
     return rejectedTurn();
   };
@@ -118,9 +123,9 @@ test("precondition rejection preserves OAuth and evidence without blocking later
 test("removed provider-retry endpoint cannot mutate evidence; normal requests need no manual release", async (t) => {
   const f = await setup(t, { accountCount: 1 });
   let opened = 0;
-  const normal = f.app.provider.openTurn;
+  const normal = f.robin.openTurn;
   let fail = true;
-  f.app.provider.openTurn = (...args) => {
+  f.robin.openTurn = (...args) => {
     opened++;
     return fail ? rejectedTurn() : normal(...args);
   };
@@ -160,8 +165,8 @@ test("removed provider-retry endpoint cannot mutate evidence; normal requests ne
 
 test("Argon rejection and Flash verification remain distinct evidence, not routing vetoes", async (t) => {
   const f = await setup(t, { accountCount: 1 });
-  const normal = f.app.provider.openTurn;
-  f.app.provider.openTurn = (token, options) =>
+  const normal = f.robin.openTurn;
+  f.robin.openTurn = (token, options) =>
     options.modeCategory === 3 ? rejectedTurn() : normal(token, options);
   await (await call(f)).text();
   const response = await call(f, request(FLASH));
@@ -260,8 +265,8 @@ test("removed provider reset still requires admin auth; callers cannot fabricate
 test("two fresh accounts: a rejected first request is not retried; later caller request rebinds with a recorded reason", async (t) => {
   const f = await setup(t, { accountCount: 2, allowFailover: true });
   let opened = 0;
-  const normal = f.app.provider.openTurn;
-  f.app.provider.openTurn = (...args) =>
+  const normal = f.robin.openTurn;
+  f.robin.openTurn = (...args) =>
     ++opened === 1 ? rejectedTurn() : normal(...args);
   const headers = { "X-Session-ID": "fresh-shared-session" };
   const first = await call(f, request(), headers);
@@ -296,7 +301,7 @@ test("failed disk diagnostics cannot create a local retry block or log out the a
   f.app.accounts.recordUpstreamError = () => {
     throw Error("Synthetic disk failure");
   };
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     opened++;
     return rejectedTurn();
   };

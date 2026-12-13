@@ -39,8 +39,11 @@ export function isConfirmedCarbonExcludedSubscription(account) {
 const isPlanGatedModel = (account, model) =>
   (model === "gemini-neon" && isConfirmedNeonExcludedSubscription(account)) ||
   (model === "gemini-carbon" && isConfirmedCarbonExcludedSubscription(account));
-export function modelRoutingAllowed(account, model) {
-  if (account?.providerMode !== "robin") return true;
+export function modelRoutingAllowed(account, model, autoRoute = account?.providerMode === "auto" ? "web-agent" : "robin") {
+  // Free/Plus plan evidence is specific to Robin. Auto chooses its actual
+  // transport per request; forced Web accounts cannot accept media/search.
+  if (account?.providerMode === "web-agent") return autoRoute !== "robin-only";
+  if (account?.providerMode !== "robin" && autoRoute === "web-agent") return true;
   if (isPlanGatedModel(account, model)) {
     const state = account?.modelStates?.[model] ?? modelState(account, model);
     return state?.state === "verified";

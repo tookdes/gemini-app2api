@@ -83,11 +83,14 @@ test("real product entry starts on loopback, readiness fails without accounts, p
   const initial = new StateStore({ directory, adminPassword: password });
   initial.updateSettings({ timeoutMs: 91000 });
   const before = fs.readFileSync(path.join(directory, "state.json"));
-  const running = await launch(t, directory);
+  const running = await launch(t, directory, { GATEWAY_NATIVE_CALLER_TOOLS: "0" });
   assert.equal(running.event.mode, "native-direct");
+  assert.deepEqual(running.event.routingCapabilities.callerToolProtocols, ["prompt"]);
   assert.equal(running.event.toolProtocol, "prompt");
   assert.match(running.event.origin, /^http:\/\/127\.0\.0\.1:/);
-  assert.equal((await fetch(running.event.origin + "/health")).status, 200);
+  const health = await fetch(running.event.origin + "/health");
+  assert.equal(health.status, 200);
+  assert.deepEqual((await health.json()).routingCapabilities, running.event.routingCapabilities);
   assert.equal((await fetch(running.event.origin + "/ready")).status, 503);
   assert.deepEqual(fs.readFileSync(path.join(directory, "state.json")), before);
   running.child.kill("SIGTERM");

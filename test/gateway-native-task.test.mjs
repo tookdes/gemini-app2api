@@ -13,11 +13,13 @@ import {
   selectRegisteredDesktopInfo,
   decodeExecuteRemoteToolsResponse,
   parseTaskProcessFrame,
+  NativeTaskBridge,
   encodeRemoteToolResultRequest,
   virtualMcpList,
   NATIVE_TASK_CONSTANTS,
 } from "../src/gateway/native-task-bridge.mjs";
-import { buildCanonicalPrompt } from "../src/openai-contract.mjs";
+import { NativeDirectProvider } from "../src/native-provider.mjs";
+import { buildCanonicalPrompt, normalizeChatRequest, normalizeResponsesRequest } from "../src/openai-contract.mjs";
 import { compileToolPolicy } from "../src/tool-protocol.mjs";
 import { AccountProviderRouter } from "../src/gateway/web-agent-provider.mjs";
 
@@ -260,4 +262,231 @@ test("auto provider routing sends caller functions to Robin and forwards pending
   assert.equal(router.modeFor("a", { tools: [tool], tool_choice: "auto" }), "robin");
   assert.equal(router.modeFor("a", { tools: [tool], tool_choice: "none" }), "web-agent");
   assert.deepEqual(router.selectionHintFor("owner", { tools: [tool] }), { preferredAccountId: "acct-task" });
+});
+
+// The lifecycle probes use real frame decoding and public request normalization.
+// Device registration, ProcessQuery and ExecuteRemoteTools stay entirely local.
+const user = { role: "user", content: "Look up one result." };
+const lookup = { name: "lookup", parameters: { type: "object", properties: {} } };
+const request = { model: "gemini-neon", store: false, messages: [user], tools: [{ type: "function", function: lookup }] };
+const modelFrame = (text, done) => m(1003, m(1, cat(
+  m(1, m(2, s(1, text))), v(9, done ? 1 : 0), v(11, 0), s(30, "Used 4 Neon High model"),
+  v(31, 0), v(41, 3), v(42, 2),
+)));
+const normalEnd = { type: "end", httpStatus: 200, grpcStatus: 0 };
+
+function testTasks(t, { before = "", after = before + "Done", end = normalEnd, stall = false, failWrite = false, failRead = false, ...options } = {}) {
+  const stats = { sent: [], phases: [], opened: 0, registered: 0, closed: 0, ended: 0 };
+  const gates = new Map();
+  const accounts = { getValidAccessToken: async () => "fake" };
+  const bridge = new NativeTaskBridge(accounts, {
+    enabled: true,
+    connect() { throw Error("unexpected network"); },
+    openTurn() {
+      const id = "c_local_" + (++stats.opened);
+      const gate = Promise.withResolvers();
+      gates.set(id, gate);
+      const early = m(1014, m(1, cat(s(1, id), m(2, Buffer.from([1, 2, 3])))));
+      return {
+        events: (async function* () {
+          yield { type: "frame", bytes: cat(early, modelFrame(before, false)) };
+          await gate.promise;
+          if (failRead) throw Object.assign(Error("fixture read"), { code: "NATIVE_TURN_FAILED", status: 502 });
+          yield { type: "frame", bytes: modelFrame(after, true) };
+          if (stall) await new Promise(() => {});
+          if (!end) return;
+          stats.ended++;
+          yield end;
+        })(),
+        cancel() { stats.closed++; },
+      };
+    },
+    ...options,
+  });
+  bridge.ensureRegistered = async () => {
+    stats.registered++;
+    return { deviceId: "local", desktopInfo: Buffer.alloc(0) };
+  };
+  bridge.openRemoteWithRetry = async (_, id) => {
+    let delivered = false;
+    return {
+      async next() {
+        if (delivered) return new Promise(() => {});
+        delivered = true;
+        return { done: false, value: { type: "calls", conversationId: id, calls: [{
+          name: "ExecuteMcp", id: "native-1",
+          args: { ServerName: "openai-caller", ToolName: "lookup", Arguments: {} },
+        }] } };
+      },
+      sendResponses(batch) {
+        if (failWrite) throw Object.assign(Error("fixture write"), { code: "NATIVE_TASK_STREAM_CLOSED", status: 502 });
+        stats.sent.push(...batch);
+        gates.get(id).resolve();
+      },
+      close() {},
+    };
+  };
+  t.after(() => bridge.close());
+  const run = (body = normalizeChatRequest(request), owner = "owner") =>
+    bridge.runTurn("acct", body, undefined, { owner, onTaskPhase: (phase) => stats.phases.push(phase) });
+  return { run, stats, accounts, bridge };
+}
+
+function replay(first, strict = false) {
+  const calls = structuredClone(first.calls);
+  if (strict) calls[0].id = calls[0].id.replace("call_", "call");
+  return normalizeChatRequest({ ...request, messages: [
+    user, { role: "assistant", content: first.content, tool_calls: calls },
+    { role: "tool", tool_call_id: calls[0].id, content: "found" },
+  ] });
+}
+
+test("structured tools choose ordinary Robin before opening any Task", async (t) => {
+  const { bridge, accounts, stats } = testTasks(t);
+  const body = normalizeChatRequest({ ...request, response_format: { type: "json_object" } });
+  assert.equal(bridge.canHandle(body), false);
+  const provider = new NativeDirectProvider(accounts, {
+    nativeTaskBridge: bridge,
+    openTurn: () => ({
+      events: (async function* () {
+        yield { type: "frame", bytes: modelFrame('{"ok":true}', true) };
+        yield normalEnd;
+      })(),
+      cancel() {},
+    }),
+  });
+  const result = await provider.runTurn("acct", body, undefined, { owner: "owner", preNormalized: true });
+  assert.equal(result.content, '{"ok":true}');
+  assert.equal(stats.registered, 0);
+  assert.equal(stats.opened, 0);
+});
+
+test("strict Chat IDs resume once and emit only the unpublished cumulative suffix", async (t) => {
+  const { run, stats, bridge } = testTasks(t, { before: "Checking… " });
+  const first = await run();
+  assert.equal(first.content, "Checking… ");
+  assert.equal(first.nativeEvidence.wireEnded, false);
+  assert.equal(stats.ended, 0);
+  const second = replay(first, true);
+  assert.deepEqual(bridge.selectionHintFor("owner", second), { preferredAccountId: "acct" });
+  assert.equal(bridge.selectionHintFor("elsewhere", second), null);
+  const result = await run(second);
+  assert.equal(result.continued, true);
+  assert.equal(result.content, "Done");
+  assert.equal(result.nativeEvidence.wireEnded, true);
+  assert.equal(result.nativeEvidence.grpcStatus, 0);
+  assert.equal(stats.opened, 1);
+  assert.equal(stats.ended, 1);
+  assert.equal(stats.closed, 1);
+  assert.equal(bridge.pending.size, 0);
+  assert.deepEqual(stats.phases, ["start", "handoff", "resume", "writing", "queued", "finish"]);
+  assert.deepEqual(stats.sent, [{
+    name: "ExecuteMcp", id: "native-1",
+    response: { server: "openai-caller", tool: "lookup", output: "found" },
+  }]);
+});
+
+test("Responses replay reuses a single native Task with store:false", async (t) => {
+  const { run, stats } = testTasks(t);
+  const payload = { model: request.model, tools: [{ type: "function", ...lookup }], store: false };
+  const first = await run(normalizeResponsesRequest({ ...payload, input: [user] }).body);
+  const call_id = first.calls[0].id;
+  const second = normalizeResponsesRequest({ ...payload, input: [
+    user, { type: "function_call", name: "lookup", arguments: "{}", call_id },
+    { type: "function_call_output", call_id, output: "found" },
+  ] }).body;
+  const result = await run(second);
+  assert.equal(result.content, "Done");
+  assert.equal(result.continued, true);
+  assert.equal(stats.sent.length, 1);
+  assert.equal(stats.opened, 1);
+});
+
+test("an alias collision or wrong result leaves the pending stream intact; concurrent replay cannot double-send", async (t) => {
+  const { run, stats, bridge } = testTasks(t);
+  const second = replay(await run());
+  const output = second.messages.at(-1);
+  const alias = { ...output, tool_call_id: output.tool_call_id.replace("call_", "call") };
+  // Internal guard: the public normalizer also rejects malformed output sets.
+  for (const messages of [[...second.messages, alias], [...second.messages.slice(0, -1), { ...output, tool_call_id: "other" }]]) {
+    await assert.rejects(run({ ...second, messages }), { code: "INVALID_TOOL_RESULT", status: 400 });
+    assert.equal(stats.sent.length, 0);
+    assert.equal(bridge.pending.size, 1);
+  }
+  const active = run(second);
+  await assert.rejects(run(second), { code: "NATIVE_TASK_RESUME_IN_PROGRESS", status: 409 });
+  assert.equal((await active).content, "Done");
+  assert.equal(stats.sent.length, 1);
+});
+
+for (const [label, options, code] of [
+  ["local write failure", { failWrite: true }, "NATIVE_TASK_STREAM_CLOSED"],
+  ["read failure after local write", { failRead: true }, "NATIVE_TURN_FAILED"],
+  ["gRPC 13 after completed", { end: { ...normalEnd, grpcStatus: 13 } }, "NATIVE_TURN_FAILED"],
+  ["missing gRPC status", { end: { ...normalEnd, grpcStatus: null } }, "NATIVE_TURN_FAILED"],
+  ["missing end", { end: null }, "INCOMPLETE_NATIVE_RESPONSE"],
+  ["stalled end", { stall: true, terminalGraceMs: 15 }, "NATIVE_TURN_TIMEOUT"],
+  ["non-cumulative snapshot", { before: "Checking… ", after: "Done" }, "NON_MONOTONIC_NATIVE_RESPONSE"],
+]) {
+  test("no false success or fallback on post-handoff " + label, async (t) => {
+    const { run, stats, bridge } = testTasks(t, options);
+    const second = replay(await run());
+    await assert.rejects(run(second), (error) => {
+      assert.equal(error.code, code);
+      assert.notEqual(error.nativeTaskFallbackSafe, true);
+      assert.equal(stats.phases.at(-1), options.failWrite ? "writing" : "queued");
+      if (options.failRead) {
+        assert.equal(error.nativeEvidence.phase, "read");
+        assert.equal(error.nativeEvidence.wireEnded, false);
+        assert.equal(error.nativeEvidence.modelCompleted, false);
+      }
+      if (options.end?.grpcStatus === 13) {
+        assert.equal(error.nativeEvidence.phase, "end");
+        assert.equal(error.nativeEvidence.grpcStatus, 13);
+        assert.equal(error.nativeEvidence.wireEnded, true);
+        assert.equal(error.nativeEvidence.modelCompleted, true);
+      }
+      return true;
+    });
+    assert.equal(stats.sent.length, options.failWrite ? 0 : 1);
+    assert.equal(stats.closed, 1);
+    assert.equal(bridge.pending.size, 0);
+  });
+}
+
+test("pending Tasks expire without any follow-up traffic", async (t) => {
+  const { run, stats, bridge } = testTasks(t, { pendingTtlMs: 15 });
+  await run();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(bridge.pending.size, 0);
+  assert.equal(stats.closed, 1);
+});
+
+test("per-owner and global budgets close oldest idle Tasks and clear cancels timers", async (t) => {
+  const { run, stats, bridge } = testTasks(t, { maxPending: 2, maxPendingPerOwner: 1 });
+  const a = replay(await run(undefined, "a"));
+  const b = replay(await run(undefined, "b"));
+  const nextA = replay(await run(undefined, "a"));
+  assert.equal(bridge.selectionHintFor("a", a), null);
+  assert.ok(bridge.selectionHintFor("b", b));
+  await run(undefined, "c");
+  assert.equal(bridge.selectionHintFor("b", b), null);
+  assert.ok(bridge.selectionHintFor("a", nextA));
+  assert.equal(stats.closed, 2);
+  assert.equal(bridge.pending.size, 2);
+  bridge.clear();
+  assert.equal(stats.closed, 4);
+  assert.equal(bridge.pending.size, 0);
+});
+
+test("ineligible histories fall back before registration and pre-aborted requests do not open Tasks", async (t) => {
+  const { bridge, stats, run } = testTasks(t);
+  const body = normalizeChatRequest(request);
+  await assert.rejects(run({ ...body, messages: [...body.messages, { role: "assistant", content: "partial" }] }),
+    { code: "NATIVE_TASK_UNAVAILABLE", nativeTaskFallbackSafe: true });
+  await assert.rejects(bridge.runTurn("acct", body, undefined, { owner: "owner", signal: AbortSignal.abort() }),
+    { code: "NATIVE_TURN_ABORTED", status: 499 });
+  assert.deepEqual(stats.phases, ["fallback"]);
+  assert.equal(stats.opened, 0);
+  assert.equal(stats.registered, 0);
 });

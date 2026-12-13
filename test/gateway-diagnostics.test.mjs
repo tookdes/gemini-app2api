@@ -51,7 +51,7 @@ test("quota and non-quota downgrade reasons survive early cancellation into admi
   for (const reason of [1, 2, 5]) {
     const f = await fixture({ allowFailover: false }); t.after(f.close);
     let cancelled = false;
-    f.app.provider.openTurn = () => ({
+    f.robin.openTurn = () => ({
       events: { async *[Symbol.asyncIterator]() {
         yield { type: "frame", bytes: m(1003, m(1, Buffer.concat([v(11, 1), v(31, reason), v(41, 6), v(42, 1)]))) };
         throw Error("Must cancel before consuming the rest of a downgraded answer");
@@ -77,7 +77,7 @@ test("quota and non-quota downgrade reasons survive early cancellation into admi
 test("HTTP failure correlates to admin-only native status without leaking content", async (t) => {
   const f = await fixture({ allowFailover: false });
   t.after(f.close);
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "end", httpStatus: 200, grpcStatus: 13 };
@@ -118,7 +118,7 @@ test("HTTP failure correlates to admin-only native status without leaking conten
 test("decoder errors are distinguishable from a completed upstream rejection", async (t) => {
   const f = await fixture({ allowFailover: false });
   t.after(f.close);
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "frame", bytes: Buffer.from([0xff]) };
@@ -149,7 +149,7 @@ test("transport quota/auth classifications remain stopping errors with safe evid
     ["NATIVE_PERMISSION_OR_AUTH", 403, 7],
   ]) {
     let opened = 0;
-    f.app.provider.openTurn = () => {
+    f.robin.openTurn = () => {
       opened++;
       return {
         events: {
@@ -203,7 +203,7 @@ test("Google original error reaches admin request and account views, persists, b
   t.after(f.close);
   const message =
     "com.google.assistant.boq.bard.application.utils.BardStatusException: Before proceeding, please accept our terms of service.";
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "end", httpStatus: 200, grpcStatus: 9 };
@@ -247,7 +247,7 @@ test("diagnostic save failure does not replace Google's original failure status"
   f.app.accounts.recordUpstreamError = () => {
     throw Error("SYNTHETIC_PRIVATE");
   };
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "end", httpStatus: 200, grpcStatus: 9 };
@@ -537,7 +537,7 @@ test("cross-branch HTTP native_search citations and NATIVE_SEARCH_NOT_OBSERVED r
   );
   const frames = [plainFrame, groundedFrame];
   let idx = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const bytes = frames[idx++];
     return {
       cancel() {},
@@ -649,7 +649,7 @@ test("ModelTelemetry classifies native-search metadata, decoder, limit, and thin
   );
   const frames = [thinkingMismatchFrame, invalidUtf8MetadataFrame, tooManyToolStatusFrame];
   let idx = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const bytes = frames[idx++];
     return {
       cancel() {},
@@ -699,7 +699,7 @@ test("HTTP transport protocol failures NATIVE_FRAME_REJECTED, NATIVE_INVALID_STA
   t.after(f.close);
   const injectedCodes = ["NATIVE_FRAME_REJECTED", "NATIVE_INVALID_STATUS", "NATIVE_RECEIVE_LIMIT"];
   let idx = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     const code = injectedCodes[idx++];
     return {
       cancel() {},
@@ -733,8 +733,8 @@ test("HTTP transport protocol failures NATIVE_FRAME_REJECTED, NATIVE_INVALID_STA
 test("real native transport NATIVE_CREDENTIAL_REQUIRED guard preserves HTTP 503 and auth telemetry across Chat/Responses JSON/SSE", async () => {
   const f = await fixture({ allowFailover: false, accountCount: 1 });
   try {
-    f.app.provider.authManager.getValidAccessToken = async () => "   ";
-    f.app.provider.openTurn = (token, opts) =>
+    f.robin.authManager.getValidAccessToken = async () => "   ";
+    f.robin.openTurn = (token, opts) =>
       openDirectTurn(token, opts, {
         connect() {
           throw new Error("unexpected network connect during credential guard test");
@@ -757,7 +757,7 @@ test("real native transport NATIVE_CREDENTIAL_REQUIRED guard preserves HTTP 503 
     }
 
     // Also ensure a credential error thrown directly from getValidAccessToken is preserved as auth.
-    f.app.provider.authManager.getValidAccessToken = async () => {
+    f.robin.authManager.getValidAccessToken = async () => {
       throw Object.assign(new Error("missing token"), { code: "NATIVE_CREDENTIAL_REQUIRED", status: 503 });
     };
     const authThrowRes = await f.api("/v1/chat/completions", {
@@ -878,7 +878,7 @@ test("gateway request timings distinguish streaming published text from headers/
 
   // 1. Streaming text > 2048B publishes mid-stream and records openToHeadersMs, firstVerifiedTextMs, firstPublishedTextMs.
   const longText = "A".repeat(2600);
-  f.app.provider.openTurn = (_token, opts) => ({
+  f.robin.openTurn = (_token, opts) => ({
     events: (async function* () {
       opts.onHeaders?.();
       yield { type: "headers", httpStatus: 200 };
@@ -907,7 +907,7 @@ test("gateway request timings distinguish streaming published text from headers/
 
   // 2. Streaming tool-call-only turn (headers + role + tool call, zero prose text):
   // SSE headers / role / tool_calls must NOT count as firstPublishedTextMs.
-  f.app.provider.openTurn = (_token, opts) => ({
+  f.robin.openTurn = (_token, opts) => ({
     events: (async function* () {
       opts.onHeaders?.();
       yield { type: "headers", httpStatus: 200 };
@@ -928,7 +928,7 @@ test("gateway request timings distinguish streaming published text from headers/
   assert.equal(toolRow.timings.attempts[0].firstPublishedTextMs, null);
 
   // 3. Non-streaming buffered turn records logical firstPublishedTextMs on JSON write.
-  f.app.provider.openTurn = (_token, opts) => ({
+  f.robin.openTurn = (_token, opts) => ({
     events: (async function* () {
       opts.onHeaders?.();
       yield { type: "frame", bytes: textFrame("PRIVATE_TIMING_REPLY", 3, 2) };
@@ -1043,7 +1043,7 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
     const f = await fixture({ accountCount: 2, allowFailover: true, allowAutomaticRecovery: true });
     t.after(() => f.close());
     let calls = 0;
-    f.app.provider.openTurn = (_token, opts) => {
+    f.robin.openTurn = (_token, opts) => {
       const attemptNo = ++calls;
       return {
         events: (async function* () {
@@ -1087,7 +1087,7 @@ test("request timings reject post-finish/superseded open callbacks, mark write a
       m(30, Buffer.from("Used 4 Neon High model")),
       v(9, 1), v(41, 3), v(42, 2),
     ])));
-    f.app.provider.openTurn = (_token, opts) => ({
+    f.robin.openTurn = (_token, opts) => ({
       events: (async function* () {
         opts.onHeaders?.();
         yield { type: "frame", bytes: searchFrame };

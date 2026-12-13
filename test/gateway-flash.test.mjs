@@ -207,8 +207,8 @@ test('Hydrogen prompt-tool calls and caller result IDs replay through both APIs'
 
 test('Hydrogen rejection is model-scoped, original diagnostics and quota provenance retain current and historical model names', async t => {
   const f = await setup(t);
-  const originalOpenTurn = f.app.provider.openTurn;
-  f.app.provider.openTurn = () => ({ events: (async function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 9 }; })(), getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, ended: true, grpcMessage: 'Synthetic provider precondition.' }), cancel() {} });
+  const originalOpenTurn = f.robin.openTurn;
+  f.robin.openTurn = () => ({ events: (async function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 9 }; })(), getSafeStatus: () => ({ httpStatus: 200, grpcStatus: 9, ended: true, grpcMessage: 'Synthetic provider precondition.' }), cancel() {} });
   const r = await f.api('/v1/chat/completions', { method: 'POST', body: input }); assert.equal(r.status, 502); await r.text();
   const account = (await (await f.admin('accounts')).json()).accounts[0];
   assert.equal(account.lastError.model, HYDROGEN); assert.equal(account.modelStates[HYDROGEN].state, 'rejected');
@@ -231,7 +231,7 @@ test('Hydrogen rejection is model-scoped, original diagnostics and quota provena
   for (const model of NATIVE_MODELS) assert.equal(upgradedStates[model].state, 'unverified');
   const removed = await f.admin('accounts/acc-0/provider-retry', { method: 'POST', body: { model: HYDROGEN, confirmed: true } });
   assert.equal(removed.status, 404); await removed.text();
-  f.app.provider.openTurn = originalOpenTurn;
+  f.robin.openTurn = originalOpenTurn;
   const retry = await f.api('/v1/chat/completions', { method: 'POST', body: input }); assert.equal(retry.status, 200); await retry.text();
   assert.equal((await (await f.admin('accounts')).json()).accounts[0].modelStates[HYDROGEN].state, 'verified');
 });
@@ -260,7 +260,7 @@ test('Hydrogen accepts interleaved unresolved Legacy thinking frames before and 
       ...(mode === null ? [] : [v(41, mode)]),
       v(42, thinking),
     ])));
-  f.app.provider.openTurn = (_token, options) => {
+  f.robin.openTurn = (_token, options) => {
     f.seen.push(options);
     return {
       events: {

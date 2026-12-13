@@ -97,8 +97,10 @@ export class WebAgentTransport{
     const credential=await this.credentials.get(account,signal,{force:forceCredential});
     const cached=this.slots.get(account.id);
     if(cached&&!forceCredential&&cached.credential===credential)return cached;
-    const page=await this.credentials.fetchWithCredential(credential,ORIGIN+"/agent",{headers:{Accept:"text/html"},redirect:"manual",signal});
-    if(page.status>=300&&page.status<400){await page.body?.cancel();fail("NATIVE_PERMISSION_OR_AUTH",401);}
+    const navigation=await this.credentials.navigateWithCredential(credential,ORIGIN+"/agent",{headers:{Accept:"text/html"},signal});
+    const page=navigation.response;
+    const finalHost=navigation.url.hostname.toLowerCase();
+    if(finalHost!=="gemini.google.com"){await page.body?.cancel();fail("NATIVE_PERMISSION_OR_AUTH",401);}
     if(!page.ok){await page.body?.cancel();fail(page.status===401||page.status===403?"NATIVE_PERMISSION_OR_AUTH":"NATIVE_UPSTREAM_UNAVAILABLE",page.status===401||page.status===403?401:503);}
     const w=parseWiz(await readText(page));if(!w)fail("WEB_AGENT_BOOTSTRAP_INVALID");
     const subject=String(w.S06Grb||"").trim(),email=String(w.oPEP7c||"").trim().toLowerCase();

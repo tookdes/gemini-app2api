@@ -325,4 +325,24 @@ export class WebAgentCredentialManager {
     credential.jar.absorb(url, response.headers);
     return response;
   }
+
+  async navigateWithCredential(credential, rawUrl, init = {}) {
+    let url = googleUrl(rawUrl);
+    for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+      const response = await this.fetchWithCredential(credential, url, {
+        ...init,
+        redirect: 'manual',
+      });
+      if (response.status < 300 || response.status >= 400) {
+        return { response, url };
+      }
+      const location = response.headers.get('location');
+      await response.body?.cancel();
+      if (!location || redirects === MAX_REDIRECTS) {
+        fail('WEB_AGENT_LOGIN_REDIRECT_FAILED');
+      }
+      url = googleUrl(location, url);
+    }
+    fail('WEB_AGENT_LOGIN_REDIRECT_FAILED');
+  }
 }

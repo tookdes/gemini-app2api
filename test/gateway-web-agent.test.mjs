@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
-import { WebAgentCredentialManager, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
+import { WebAgentCredentialManager, WebCookieJar, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
 
 class FakeAccounts {
@@ -274,6 +274,82 @@ test('WebAgentCredentialManager follows MergeSession across Google regional doma
     'https://accounts.google.com.hk/accounts/SetSID',
     'https://www.google.com/',
   ]);
+});
+
+
+
+test('WebAgentCredentialManager completes Gemini ServiceLogin -> SetOSID bootstrap redirects', async () => {
+  const seen = [];
+  const fakeFetch = async (url, init = {}) => {
+    const href = String(url);
+    const headers = new Headers(init.headers || {});
+    seen.push({ href, cookie: headers.get('cookie') || '' });
+
+    if (href === 'https://gemini.google.com/agent') {
+      if ((headers.get('cookie') || '').includes('__Secure-OSID=gemini-osid')) {
+        return new Response('<html>agent</html>', { status: 200 });
+      }
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fagent' },
+      });
+    }
+    if (href.startsWith('https://accounts.google.com/ServiceLogin')) {
+      assert.match(headers.get('cookie') || '', /__Secure-1PSID=web-session/);
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'https://accounts.google.com/SetOSID?continue=https%3A%2F%2Fgemini.google.com%2Fagent' },
+      });
+    }
+    if (href.startsWith('https://accounts.google.com/SetOSID')) {
+      const responseHeaders = new Headers({ Location: 'https://gemini.google.com/agent' });
+      responseHeaders.append('Set-Cookie', '__Secure-OSID=gemini-osid; Domain=.google.com; Path=/; Secure; HttpOnly; Max-Age=3600');
+      responseHeaders.append('Set-Cookie', 'OSID=gemini-osid-plain; Domain=.google.com; Path=/; Secure; HttpOnly; Max-Age=3600');
+      return new Response(null, { status: 302, headers: responseHeaders });
+    }
+    throw new Error('unexpected URL ' + href);
+  };
+
+  const manager = new WebAgentCredentialManager({ fetchImpl: fakeFetch });
+  const credential = {
+    jar: new WebCookieJar(),
+    webUserAgent: 'test-agent',
+  };
+  credential.jar.set('https://accounts.google.com/', '__Secure-1PSID=web-session; Domain=.google.com; Path=/; Secure; Max-Age=3600');
+
+  const { response, url } = await manager.navigateWithCredential(credential, 'https://gemini.google.com/agent', {
+    headers: { Accept: 'text/html' },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(url.href, 'https://gemini.google.com/agent');
+  assert.match(credential.jar.header('https://gemini.google.com/agent'), /__Secure-OSID=gemini-osid/);
+  assert.deepEqual(seen.map((entry) => entry.href), [
+    'https://gemini.google.com/agent',
+    'https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fagent',
+    'https://accounts.google.com/SetOSID?continue=https%3A%2F%2Fgemini.google.com%2Fagent',
+    'https://gemini.google.com/agent',
+  ]);
+});
+
+test('WebAgentCredentialManager stops when ServiceLogin becomes an interactive terminal page', async () => {
+  const fakeFetch = async (url) => {
+    const href = String(url);
+    if (href === 'https://gemini.google.com/agent') {
+      return new Response(null, { status: 302, headers: { Location: 'https://accounts.google.com/ServiceLogin' } });
+    }
+    if (href === 'https://accounts.google.com/ServiceLogin') {
+      return new Response('<html>sign in</html>', { status: 200 });
+    }
+    throw new Error('unexpected URL ' + href);
+  };
+  const manager = new WebAgentCredentialManager({ fetchImpl: fakeFetch });
+  const credential = {
+    jar: new WebCookieJar(),
+    webUserAgent: 'test-agent',
+  };
+  const { response, url } = await manager.navigateWithCredential(credential, 'https://gemini.google.com/agent');
+  assert.equal(response.status, 200);
+  assert.equal(url.hostname, 'accounts.google.com');
 });
 
 test('WebAgentCredentialManager derives a Gemini Web cookie jar from the existing refresh token and caches it per account', async () => {

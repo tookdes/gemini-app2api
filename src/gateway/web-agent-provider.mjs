@@ -46,6 +46,30 @@ const THINK = {
 const TERMINAL = new Set(["COMPLETED","FAILED","STOPPED","HANDED_OFF","REQUIRES_CLIENT_ACTION"]);
 
 function fail(code,status=502){ throw protocolError(code,status); }
+function webAgentErrorMessage(errors){
+  if(!Array.isArray(errors)||!errors.length)return "";
+  const parts=[];
+  for(const error of errors.slice(0,4)){
+    if(!error||typeof error!=="object")continue;
+    const code=error.code??error.errorCode??error.extensions?.code??error.extensions?.errorCode??"";
+    const message=typeof error.message==="string"?error.message:"";
+    const detail=typeof error.details==="string"?error.details:"";
+    const text=[code,message,detail].filter(Boolean).join(": ");
+    if(text)parts.push(text);
+    else{
+      try{parts.push(JSON.stringify(error).slice(0,1024));}catch{}
+    }
+  }
+  return parts.join(" | ").slice(0,4096);
+}
+export function webAgentSummaryFailureCode(summary){
+  const hasText=typeof summary?.text==="string"&&summary.text.trim().length>0;
+  if(hasText)return null;
+  if(Array.isArray(summary?.errors)&&summary.errors.length)return "NATIVE_TURN_FAILED";
+  if(!TERMINAL.has(summary?.phase))return "INCOMPLETE_NATIVE_RESPONSE";
+  if(summary.phase!=="COMPLETED"&&summary.phase!=="STOPPED")return "NATIVE_ASYNC_RESPONSE_UNSUPPORTED";
+  return "EMPTY_NATIVE_RESPONSE";
+}
 function varint(n){ const a=[]; do{ let b=n&127; n=Math.floor(n/128); if(n)b|=128; a.push(b); }while(n); return Buffer.from(a); }
 function vi(f,n){ return Buffer.concat([varint(f<<3),varint(n)]); }
 function by(f,b){ return Buffer.concat([varint((f<<3)|2),varint(b.length),b]); }
@@ -143,7 +167,20 @@ export class WebAgentTransport{
     const raw=await readText(r,32*1024*1024),parser=new GraphQLArrayStreamParser(),items=parser.push(raw);
     let out={phase:"",errors:[],conversationId:"",requestId:"",responseId:"",text:"",resolvedModeCategory:"",modelAttributionName:""},frames=0;
     for(const it of items){frames++;const q=extractWebAgentSnapshot(it);out.errors.push(...q.errors);for(const k of ["phase","conversationId","requestId","responseId","resolvedModeCategory","modelAttributionName"])if(q[k])out[k]=q[k];if(q.text)out.text=q.text;}
-    if(out.errors.length)fail("NATIVE_TURN_FAILED");if(!TERMINAL.has(out.phase))fail("INCOMPLETE_NATIVE_RESPONSE");if(out.phase!=="COMPLETED"&&out.phase!=="STOPPED")fail("NATIVE_ASYNC_RESPONSE_UNSUPPORTED",422);if(!out.text.trim())fail("EMPTY_NATIVE_RESPONSE");
+    const failureCode=webAgentSummaryFailureCode(out);
+    if(failureCode){
+      const error=protocolError(failureCode,failureCode==="NATIVE_ASYNC_RESPONSE_UNSUPPORTED"?422:502);
+      error.nativeEvidence={
+        phase:"validate",
+        upstreamHttpStatus:r.status,
+        wireEnded:true,
+        modelCompleted:TERMINAL.has(out.phase),
+        frameCount:frames,
+        receivedBytes:Buffer.byteLength(raw),
+        upstreamMessage:webAgentErrorMessage(out.errors),
+      };
+      throw error;
+    }
     const observed=MODE_NUM[out.resolvedModeCategory]??null;if(!isAcceptableResolvedMode(mm[1],observed))fail("MODEL_DOWNGRADE_REJECTED");
     return {...out,frames,observedMode:observed,thinkingLevel:th[1],receivedBytes:Buffer.byteLength(raw),upstreamHttpStatus:r.status,authuser:cfg.authuser};
   }
@@ -174,7 +211,7 @@ export class WebAgentProvider{
       if(key&&up.conversationId&&up.requestId&&up.responseId&&plan.eligible){const hash=plan.computeNextPrefixHash({role:"assistant",content,tool_calls:calls});if(hash)this.sessions.set(key,{model:body.model,cid:up.conversationId,rid:up.requestId,pid:up.responseId,hash,at:Date.now()});}
       else if(key&&!cont)this.sessions.delete(key);
       const result={...identity,providerMode:"web-agent",webAgentAuthuser:up.authuser,content,calls,frames:up.frames,thinkingLevel:up.thinkingLevel,resolvedModeCategory:up.observedMode,continued:cont,revisionCount:0};
-      result.nativeEvidence=safeNativeEvidence({phase:"validate",upstreamHttpStatus:up.upstreamHttpStatus,wireEnded:true,modelCompleted:true,frameCount:up.frames,receivedBytes:up.receivedBytes,observedMode:up.observedMode,observedThinking:up.thinkingLevel,nativeTextBytes:Buffer.byteLength(up.text),nativeShareableTextBytes:Buffer.byteLength(up.text),nativeThoughtsPresent:false,nativeThoughtBytes:0,nativeStructuredOutputPresent:Boolean(body.response_format),nativeRefusalPresent:false});
+      result.nativeEvidence=safeNativeEvidence({phase:"validate",upstreamHttpStatus:up.upstreamHttpStatus,wireEnded:true,modelCompleted:true,frameCount:up.frames,receivedBytes:up.receivedBytes,observedMode:up.observedMode,observedThinking:up.thinkingLevel,nativeTextBytes:Buffer.byteLength(up.text),nativeShareableTextBytes:Buffer.byteLength(up.text),nativeThoughtsPresent:false,nativeThoughtBytes:0,nativeStructuredOutputPresent:Boolean(body.response_format),nativeRefusalPresent:false,upstreamMessage:webAgentErrorMessage(up.errors)});
       return result;
     }finally{if(key)this.inFlightKeys.delete(key);}
   }

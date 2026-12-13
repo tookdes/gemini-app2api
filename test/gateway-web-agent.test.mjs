@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AccountProviderRouter, buildWebAgentExtensionHeader, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+import { AccountProviderRouter, buildWebAgentExtensionHeader, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, webAgentSummaryFailureCode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
 import { WebAgentCredentialManager, WebCookieJar, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
 
@@ -77,6 +77,29 @@ test('Web Agent Temporary Chat sets extension header field 8 to 1', () => {
     throw new Error('unexpected wire type ' + wire);
   }
   assert.equal(temporary, 1);
+});
+
+test('Web Agent accepts usable text even when GraphQL includes non-fatal errors', () => {
+  assert.equal(webAgentSummaryFailureCode({
+    phase: 'COMPLETED',
+    text: 'OK',
+    errors: [{ code: 'NON_FATAL', message: 'background task warning' }],
+  }), null);
+  assert.equal(webAgentSummaryFailureCode({
+    phase: 'FAILED',
+    text: 'usable fenced tool call',
+    errors: [{ code: 'PARTIAL_FAILURE' }],
+  }), null);
+  assert.equal(webAgentSummaryFailureCode({
+    phase: 'FAILED',
+    text: '',
+    errors: [{ code: 'REAL_FAILURE' }],
+  }), 'NATIVE_TURN_FAILED');
+  assert.equal(webAgentSummaryFailureCode({
+    phase: 'RUNNING',
+    text: '',
+    errors: [],
+  }), 'INCOMPLETE_NATIVE_RESPONSE');
 });
 
 test('flash-lite accepts Hydrogen fallback while Neon and Carbon remain strict', () => {

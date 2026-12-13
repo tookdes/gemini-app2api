@@ -32,6 +32,11 @@ const MODE_NUM = {
   MODE_CATEGORY_FAST:1, MODE_CATEGORY_PRO:3, MODE_CATEGORY_FLASH_LITE:6,
   MODE_CATEGORY_ULTRA:8,
 };
+export function isAcceptableResolvedMode(requestedMode, observedMode) {
+  if (observedMode === null || observedMode === undefined) return true;
+  if (requestedMode === 6 && observedMode === 1) return true;
+  return observedMode === requestedMode;
+}
 const THINK = {
   0:["THINKING_LEVEL_UNSPECIFIED",0],
   1:["THINKING_LEVEL_STANDARD",1],
@@ -137,7 +142,7 @@ export class WebAgentTransport{
     let out={phase:"",errors:[],conversationId:"",requestId:"",responseId:"",text:"",resolvedModeCategory:"",modelAttributionName:""},frames=0;
     for(const it of items){frames++;const q=extractWebAgentSnapshot(it);out.errors.push(...q.errors);for(const k of ["phase","conversationId","requestId","responseId","resolvedModeCategory","modelAttributionName"])if(q[k])out[k]=q[k];if(q.text)out.text=q.text;}
     if(out.errors.length)fail("NATIVE_TURN_FAILED");if(!TERMINAL.has(out.phase))fail("INCOMPLETE_NATIVE_RESPONSE");if(out.phase!=="COMPLETED"&&out.phase!=="STOPPED")fail("NATIVE_ASYNC_RESPONSE_UNSUPPORTED",422);if(!out.text.trim())fail("EMPTY_NATIVE_RESPONSE");
-    const observed=MODE_NUM[out.resolvedModeCategory]??null;if(observed!==null&&observed!==mm[1])fail("MODEL_DOWNGRADE_REJECTED");
+    const observed=MODE_NUM[out.resolvedModeCategory]??null;if(!isAcceptableResolvedMode(mm[1],observed))fail("MODEL_DOWNGRADE_REJECTED");
     return {...out,frames,observedMode:observed,thinkingLevel:th[1],receivedBytes:Buffer.byteLength(raw),upstreamHttpStatus:r.status,authuser:cfg.authuser};
   }
 }

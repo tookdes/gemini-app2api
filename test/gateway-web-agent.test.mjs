@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
 import { WebAgentCredentialManager, WebCookieJar, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
 
@@ -43,6 +43,16 @@ const base = (messages, extra = {}) => ({
   stream: false,
   store: false,
   ...extra,
+});
+
+test('flash-lite accepts Hydrogen fallback while Neon and Carbon remain strict', () => {
+  assert.equal(isAcceptableResolvedMode(6, 6), true);
+  assert.equal(isAcceptableResolvedMode(6, 1), true);
+  assert.equal(isAcceptableResolvedMode(3, 3), true);
+  assert.equal(isAcceptableResolvedMode(8, 8), true);
+  assert.equal(isAcceptableResolvedMode(3, 1), false);
+  assert.equal(isAcceptableResolvedMode(8, 1), false);
+  assert.equal(isAcceptableResolvedMode(3, 6), false);
 });
 
 test('GraphQLArrayStreamParser handles fragmented Web Agent arrays', () => {

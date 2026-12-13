@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+import { fixture } from './gateway-fixture.mjs';
 
 class FakeAccounts {
   constructor(records) { this.records = new Map(records.map((a) => [a.id, a])); }
@@ -155,4 +156,26 @@ test('AccountProviderRouter chooses Robin or Web Agent independently per existin
   await router.runTurn('acc-r', {}, () => {}, {});
   await router.runTurn('acc-w', {}, () => {}, {});
   assert.deepEqual(seen, [['robin', 'acc-r'], ['web-agent', 'acc-w']]);
+});
+
+
+test('admin can switch an existing account between Robin and Web Agent without creating a new account', async () => {
+  const f = await fixture({ accountCount: 1 });
+  try {
+    const id = f.store.data.accounts[0].id;
+    const changed = await f.admin(`accounts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { providerMode: 'web-agent', webAgentAuthuser: '2' },
+    });
+    assert.equal(changed.status, 200);
+    const listed = await f.admin('accounts');
+    assert.equal(listed.status, 200);
+    const body = await listed.json();
+    assert.equal(body.accounts.length, 1);
+    assert.equal(body.accounts[0].id, id);
+    assert.equal(body.accounts[0].providerMode, 'web-agent');
+    assert.equal(body.accounts[0].webAgentAuthuser, '2');
+  } finally {
+    await f.close();
+  }
 });

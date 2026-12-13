@@ -192,7 +192,9 @@ export class WebAgentTransport{
     const base=this.c.snapshot(); if(!base.cookie)fail("WEB_AGENT_CREDENTIAL_REQUIRED",503);
     let cfg=await this.#resolveAccount(account,base,signal);
     const canon=canonicalModel(model); if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
-    const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid=modeId(cfg.availableModels,canon),turn=crypto.randomUUID();
+    // requestedModeId is account-specific; until model discovery is done per /u/N slot,
+    // route by the verified ModeCategory instead of reusing another slot's cached id.
+    const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid="",turn=crypto.randomUUID();
     const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
     if(mid)request.requestedModeId=mid;if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
     const body=JSON.stringify({querySignature:SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
@@ -212,7 +214,7 @@ export class WebAgentTransport{
 function continuationBody(body){return body.store===false?{...body,store:null}:body;}
 export class WebAgentProvider{
   constructor(accounts,{transport=new WebAgentTransport(),sessionTtlMs=3600000,maxSessions=256}={}){this.accounts=accounts;this.t=transport;this.ttl=sessionTtlMs;this.max=maxSessions;this.sessions=new Map();this.inFlightKeys=new Set();}
-  isConfigured(){return this.t.isConfigured();} close(){this.sessions.clear();}
+  isConfigured(){return this.t.isConfigured();} close(){this.sessions.clear();this.inFlightKeys.clear();}
   invalidateAccount(id){this.t.invalidateAccount?.(id);for(const k of this.sessions.keys())if(k.startsWith(id+"\0"))this.sessions.delete(k);}
   prune(){const n=Date.now();for(const [k,v] of this.sessions)if(n-v.at>this.ttl)this.sessions.delete(k);while(this.sessions.size>this.max)this.sessions.delete(this.sessions.keys().next().value);}
   async runTurn(accountId,raw,onDelta=()=>{},ctx={}){

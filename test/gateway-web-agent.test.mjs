@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AccountProviderRouter, buildWebAgentExtensionHeader, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, webAgentSummaryFailureCode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+import { AccountProviderRouter, buildWebAgentExtensionHeader, decodeGraphQLStreamItems, detectWebAgentGraphqlSignature, detectWebAgentLocale, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, summarizeWebAgentItems, webAgentErrorCode, webAgentSummaryFailureCode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
 import { WebAgentCredentialManager, WebCookieJar, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
 
@@ -125,6 +125,86 @@ test('GraphQLArrayStreamParser handles fragmented Web Agent arrays', () => {
   assert.equal(snap.responseId, 'p1');
   assert.equal(snap.text, 'pong');
   assert.equal(snap.resolvedModeCategory, 'MODE_CATEGORY_PRO');
+});
+
+test('Web Agent bootstrap discovers current GraphQL signature and account locale like agx', () => {
+  const signature = '2//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+  const html = `<html lang="ja"><script>window.WIZ_global_data={"TuX5cc":"zh-CN"};</script><script>{"graphqlSubscriptionChatTransportSubscription":"${signature}"}</script></html>`;
+  assert.equal(detectWebAgentGraphqlSignature(html), signature);
+  assert.equal(detectWebAgentLocale(html, { TuX5cc: 'zh-CN' }), 'zh-CN');
+  assert.equal(detectWebAgentLocale('<html lang="ja-JP">', {}), 'ja-JP');
+  assert.equal(detectWebAgentLocale('<html lang="../../bad">', {}), 'en-US');
+});
+
+test('Web Agent error code extraction mirrors agx BardErrorInfo fallbacks', () => {
+  assert.equal(webAgentErrorCode({ code: 1061 }), '1061');
+  assert.equal(webAgentErrorCode({ details: [{ metadata: { bard_error_code: 1037 } }] }), '1037');
+  assert.equal(webAgentErrorCode({ extensions: { status: { details: [{ metadata: { bard_error_code: 16 } }] } } }), '16');
+  assert.equal(webAgentErrorCode({ extensions: { status: { code: 'UNAUTHENTICATED' } } }), 'UNAUTHENTICATED');
+});
+
+test('Web Agent parser mirrors agx response-shape fallbacks', () => {
+  const item = {
+    errors: ['top warning'],
+    error: 'top error',
+    data: {
+      generate: {
+        phase: 'COMPLETED',
+        error: 'generate warning',
+        conversation: { id: 'conv-fallback' },
+        requestId: 'req-fallback',
+        turn: {
+          responseId: 'resp-turn',
+          response: {
+            responseId: 'resp-response',
+            resolvedModeCategory: 'MODE_CATEGORY_FAST',
+            modelAttributionName: '4 Hydrogen',
+            modelResponses: [{
+              responseId: 'resp-model',
+              textResponse: { unexpected: 'object without text' },
+            }],
+            selectedParsedResponse: {
+              constrainedChildren: [
+                { displayText: 'AST ' },
+                { text: { displayText: 'fallback' } },
+              ],
+            },
+          },
+        },
+      },
+    },
+  };
+  const snap = extractWebAgentSnapshot(item);
+  assert.equal(snap.phase, 'COMPLETED');
+  assert.equal(snap.conversationId, 'conv-fallback');
+  assert.equal(snap.requestId, 'req-fallback');
+  assert.equal(snap.responseId, 'resp-response');
+  assert.equal(snap.resolvedModeCategory, 'MODE_CATEGORY_FAST');
+  assert.equal(snap.modelAttributionName, '4 Hydrogen');
+  assert.equal(snap.text, 'AST \nfallback');
+  assert.deepEqual(snap.errors.map((error) => error.message), ['top warning', 'top error', 'generate warning']);
+  assert.equal(typeof snap.text, 'string');
+});
+
+test('Web Agent parser accepts object streams and does not require one complete JSON array', () => {
+  const raw = `)]}'\n{"data":{"generate":{"phase":"RUNNING"}}}\n{"data":{"generate":{"phase":"COMPLETED","turn":{"response":{"modelResponses":[{"markdownResponse":"done"}]}}}}}`;
+  const items = decodeGraphQLStreamItems(raw);
+  assert.equal(items.length, 2);
+  const summary = summarizeWebAgentItems(items);
+  assert.equal(summary.phase, 'COMPLETED');
+  assert.equal(summary.text, 'done');
+});
+
+test('Web Agent summary keeps longer progressive text but accepts a shorter terminal revision', () => {
+  const make = (phase, text) => ({ data: { generate: { phase, turn: { response: { modelResponses: [{ markdownResponse: text }] } } } } });
+  assert.equal(summarizeWebAgentItems([
+    make('RUNNING', 'long progressive draft'),
+    make('RUNNING', 'short'),
+  ]).text, 'long progressive draft');
+  assert.equal(summarizeWebAgentItems([
+    make('RUNNING', 'long progressive draft'),
+    make('COMPLETED', 'final'),
+  ]).text, 'final');
 });
 
 test('WebAgentProvider continues by strict history prefix without a client session header', async () => {

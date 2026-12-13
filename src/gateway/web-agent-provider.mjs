@@ -46,15 +46,47 @@ const THINK = {
 const TERMINAL = new Set(["COMPLETED","FAILED","STOPPED","HANDED_OFF","REQUIRES_CLIENT_ACTION"]);
 
 function fail(code,status=502){ throw protocolError(code,status); }
+export function webAgentErrorCode(error){
+  if(!error||typeof error!=="object")return"UNKNOWN";
+  let code=error.code;
+  if(code==null&&Array.isArray(error.details)){
+    for(const detail of error.details){
+      if(!detail||typeof detail!=="object")continue;
+      if(detail.metadata&&typeof detail.metadata==="object"&&detail.metadata.bard_error_code!=null){code=detail.metadata.bard_error_code;break;}
+      if(detail.code!=null){code=detail.code;break;}
+    }
+  }
+  const ext=error.extensions;
+  if(code==null&&ext&&typeof ext==="object"){
+    const status=ext.status;
+    if(status&&typeof status==="object"){
+      if(Array.isArray(status.details)){
+        for(const detail of status.details){
+          if(!detail||typeof detail!=="object")continue;
+          if(detail.metadata&&typeof detail.metadata==="object"&&detail.metadata.bard_error_code!=null){code=detail.metadata.bard_error_code;break;}
+          if(detail.code!=null){code=detail.code;break;}
+        }
+      }
+      if(code==null)code=status.code??status.status;
+    }
+    if(code==null)code=ext.code;
+  }
+  if(code==null&&error.status!=null)code=error.status;
+  return typeof code==="number"&&Number.isInteger(code)?String(code):code==null?"UNKNOWN":String(code);
+}
+function hasWebAgentAuthExpiry(errors){
+  const authCodes=new Set(["1061","7","16","401","403","UNAUTHENTICATED","PERMISSION_DENIED"]);
+  return Array.isArray(errors)&&errors.some(error=>authCodes.has(webAgentErrorCode(error)));
+}
 function webAgentErrorMessage(errors){
   if(!Array.isArray(errors)||!errors.length)return "";
   const parts=[];
   for(const error of errors.slice(0,4)){
     if(!error||typeof error!=="object")continue;
-    const code=error.code??error.errorCode??error.extensions?.code??error.extensions?.errorCode??"";
+    const code=webAgentErrorCode(error);
     const message=typeof error.message==="string"?error.message:"";
     const detail=typeof error.details==="string"?error.details:"";
-    const text=[code,message,detail].filter(Boolean).join(": ");
+    const text=[code!=="UNKNOWN"?code:"",message,detail].filter(Boolean).join(": ");
     if(text)parts.push(text);
     else{
       try{parts.push(JSON.stringify(error).slice(0,1024));}catch{}
@@ -78,7 +110,7 @@ function packed(f,a){ return by(f,Buffer.concat(a.map(varint))); }
 export function buildWebAgentExtensionHeader(o={}){
   const a=[vi(1,1)];
   if(o.modeId)a.push(st(5,o.modeId));
-  a.push(st(7,"en-US"));
+  a.push(st(7,o.locale||"en-US"));
   if(o.temporaryChat)a.push(vi(8,1));
   a.push(packed(9,CAPS));
   if(o.modeCategory)a.push(vi(15,o.modeCategory));
@@ -88,33 +120,179 @@ export function buildWebAgentExtensionHeader(o={}){
   a.push(st(28,o.timezone||"UTC"));
   return Buffer.concat(a).toString("base64");
 }
-function xssi(s){ s=String(s||"").trimStart(); if(!s.startsWith(")]}'"))return s; const i=s.indexOf("\n"); return i<0?"":s.slice(i+1); }
+function xssi(s){
+  s=String(s||"").trimStart();
+  if(!s.startsWith(")]}'"))return s;
+  const i=s.indexOf("\n");
+  return i<0?"":s.slice(i+1);
+}
+function isObject(v){return v!==null&&typeof v==="object"&&!Array.isArray(v);}
+function appendWebAgentError(out,value){
+  if(isObject(value))out.push(value);
+  else if(typeof value==="string"&&value.trim())out.push({message:value.trim()});
+}
 export class GraphQLArrayStreamParser{
-  constructor(){this.buf="";}
-  push(s){ this.buf+=s; const t=xssi(this.buf); if(!t.trim().startsWith("["))return[]; try{const v=JSON.parse(t);this.buf="";return Array.isArray(v)?v.filter(x=>x&&typeof x==="object"):[];}catch{return[];} }
+  constructor(){this.started=false;this.done=false;this.prefix="";this.item="";this.depth=0;this.inString=false;this.escaped=false;}
+  push(chunk){
+    if(!chunk||this.done)return[];
+    let data=String(chunk);
+    if(!this.started){
+      this.prefix+=data;
+      const stripped=xssi(this.prefix);
+      const ia=stripped.indexOf("["),io=stripped.indexOf("{");
+      if(ia<0&&io<0)return[];
+      data=ia>=0&&(io<0||ia<io)?stripped.slice(ia+1):stripped.slice(io);
+      this.prefix="";this.started=true;
+    }
+    const emitted=[];
+    for(const ch of data){
+      if(this.done)break;
+      if(this.depth>0){
+        this.item+=ch;
+        if(this.inString){
+          if(this.escaped)this.escaped=false;
+          else if(ch==="\\")this.escaped=true;
+          else if(ch==='"')this.inString=false;
+          continue;
+        }
+        if(ch==='"'){this.inString=true;continue;}
+        if(ch==="{"||ch==="["){this.depth++;continue;}
+        if(ch==="}"||ch==="]"){
+          this.depth--;
+          if(this.depth===0){
+            const raw=this.item;this.item="";
+            try{const parsed=JSON.parse(raw);if(isObject(parsed))emitted.push(parsed);}catch{}
+          }
+        }
+        continue;
+      }
+      if(" \t\r\n,".includes(ch))continue;
+      if(ch==="]"){this.done=true;break;}
+      if(ch==="{"){this.item=ch;this.depth=1;this.inString=false;this.escaped=false;}
+    }
+    return emitted;
+  }
+}
+export function decodeGraphQLStreamItems(raw){
+  const parser=new GraphQLArrayStreamParser(),items=parser.push(String(raw||""));
+  if(items.length)return items;
+  const text=xssi(raw).trim();
+  if(!text)return[];
+  try{
+    const value=JSON.parse(text);
+    if(Array.isArray(value))return value.filter(isObject);
+    if(isObject(value))return[value];
+  }catch{}
+  return[];
 }
 function modelResponse(r){
-  const a=r?.modelResponses; if(!Array.isArray(a))return null;
-  return a.find(x=>x?.responseId===r.selectedResponseId)||a.find(x=>x&&typeof x==="object")||null;
+  const a=r?.modelResponses;if(!Array.isArray(a)||!a.length)return null;
+  if(typeof r?.selectedResponseId==="string"&&r.selectedResponseId){
+    const selected=a.find(x=>isObject(x)&&x.responseId===r.selectedResponseId);
+    if(selected)return selected;
+  }
+  return a.find(isObject)||null;
+}
+function extractAstText(node,parts,topLevel=false){
+  const skip=new Set(["__typename","id","sourceItemId","conversationId","requestId","responseId","clientTurnId","draftId","resumeToken","language","mimeType","url","uri","href"]);
+  if(Array.isArray(node)){
+    for(const item of node){
+      const before=parts.length;
+      extractAstText(item,parts,false);
+      if(topLevel&&parts.length>before&&parts.at(-1)&&!parts.at(-1).endsWith("\n"))parts.push("\n");
+    }
+    return;
+  }
+  if(!isObject(node))return;
+  for(const key of ["markdownResponse","markdown","displayText","code"]){
+    const value=node[key];
+    if(typeof value==="string"&&value){parts.push(value);return;}
+  }
+  const text=node.text;
+  if(typeof text==="string"&&text){parts.push(text);return;}
+  if(Array.isArray(text)||isObject(text)){extractAstText(text,parts,false);return;}
+  for(const [key,value] of Object.entries(node)){
+    if(skip.has(key))continue;
+    if(Array.isArray(value)||isObject(value))extractAstText(value,parts,false);
+  }
 }
 export function extractWebAgentSnapshot(item){
   const s={phase:"",errors:[],conversationId:"",requestId:"",responseId:"",text:"",resolvedModeCategory:"",modelAttributionName:""};
-  if(Array.isArray(item?.errors))s.errors.push(...item.errors.filter(x=>x&&typeof x==="object"));
-  if(item?.error&&typeof item.error==="object")s.errors.push(item.error);
-  const g=item?.data?.generate; if(!g)return s;
-  s.phase=typeof g.phase==="string"?g.phase:""; if(g.error)s.errors.push(g.error);
-  const t=g.turn; const ids=t?.currentTurnIdentifiers||{};
-  s.conversationId=ids.conversationId||g.conversationId||""; s.requestId=ids.requestId||g.requestId||""; s.responseId=ids.responseId||"";
-  const r=t?.response||t||{}; s.responseId=r.selectedResponseId||s.responseId;
+  if(Array.isArray(item?.errors))for(const error of item.errors)appendWebAgentError(s.errors,error);
+  appendWebAgentError(s.errors,item?.error);
+  const g=isObject(item?.data?.generate)?item.data.generate:null;if(!g)return s;
+  if(typeof g.phase==="string"&&g.phase)s.phase=g.phase;
+  appendWebAgentError(s.errors,g.error);
+  if(typeof g.conversationId==="string"&&g.conversationId)s.conversationId=g.conversationId;
+  if(typeof g.requestId==="string"&&g.requestId)s.requestId=g.requestId;
+  const gc=isObject(g.conversation)?g.conversation:null;
+  if(gc&&!s.conversationId){
+    const cid=gc.conversationId||gc.id;
+    if(typeof cid==="string"&&cid)s.conversationId=cid;
+  }
+  const t=isObject(g.turn)?g.turn:null;if(!t)return s;
+  const ids=isObject(t.currentTurnIdentifiers)?t.currentTurnIdentifiers:{};
+  for(const [source,target] of [["conversationId","conversationId"],["requestId","requestId"],["responseId","responseId"]]){
+    if(typeof ids[source]==="string"&&ids[source])s[target]=ids[source];
+  }
+  if(!s.conversationId&&typeof t.conversationId==="string"&&t.conversationId)s.conversationId=t.conversationId;
+  if(!s.requestId&&typeof t.requestId==="string"&&t.requestId)s.requestId=t.requestId;
+  if(!s.responseId&&typeof t.responseId==="string"&&t.responseId)s.responseId=t.responseId;
+  const r=isObject(t.response)?t.response:t;
+  if(typeof r.selectedResponseId==="string"&&r.selectedResponseId)s.responseId=r.selectedResponseId;
+  else if(!s.responseId&&typeof r.responseId==="string"&&r.responseId)s.responseId=r.responseId;
+  if(typeof r.modelAttributionName==="string"&&r.modelAttributionName.trim())s.modelAttributionName=r.modelAttributionName.trim();
+  if(typeof r.resolvedModeCategory==="string"&&r.resolvedModeCategory.trim())s.resolvedModeCategory=r.resolvedModeCategory.trim();
   const m=modelResponse(r);
-  if(m){ s.responseId=m.responseId||s.responseId; s.text=m.markdownResponse||m.textResponse?.text||m.textResponse||""; s.resolvedModeCategory=m.resolvedModeCategory||r.resolvedModeCategory||""; s.modelAttributionName=m.modelAttributionName||r.modelAttributionName||""; }
+  if(m){
+    if(!s.responseId&&typeof m.responseId==="string"&&m.responseId)s.responseId=m.responseId;
+    if(typeof m.modelAttributionName==="string"&&m.modelAttributionName.trim())s.modelAttributionName=m.modelAttributionName.trim();
+    if(typeof m.resolvedModeCategory==="string"&&m.resolvedModeCategory.trim())s.resolvedModeCategory=m.resolvedModeCategory.trim();
+    if(typeof m.markdownResponse==="string"&&m.markdownResponse.trim())s.text=m.markdownResponse;
+    else{
+      const tr=m.textResponse;
+      if(isObject(tr)&&typeof tr.text==="string"&&tr.text.trim())s.text=tr.text;
+      else if(typeof tr==="string"&&tr.trim())s.text=tr;
+    }
+  }
+  if(!s.text&&isObject(r.selectedParsedResponse)&&Array.isArray(r.selectedParsedResponse.constrainedChildren)){
+    const parts=[];extractAstText(r.selectedParsedResponse.constrainedChildren,parts,true);
+    const joined=parts.join("").trim();if(joined)s.text=joined;
+  }
   return s;
+}
+export function summarizeWebAgentItems(items){
+  const out={phase:"",errors:[],conversationId:"",requestId:"",responseId:"",text:"",resolvedModeCategory:"",modelAttributionName:""};
+  for(const item of Array.isArray(items)?items:[]){
+    const q=extractWebAgentSnapshot(item);
+    out.errors.push(...q.errors);
+    for(const key of ["phase","conversationId","requestId","responseId","resolvedModeCategory","modelAttributionName"])if(q[key])out[key]=q[key];
+    if(q.text&&(q.text.length>=out.text.length||TERMINAL.has(q.phase)))out.text=q.text;
+  }
+  return out;
 }
 function parseWiz(html){
   const m=/window\.WIZ_global_data\s*=\s*/g.exec(html); if(!m)return null;
   let i=m.index+m[0].length; while(/\s/.test(html[i]||""))i++; const start=i; let d=0,q=false,e=false;
   for(;i<html.length;i++){const c=html[i];if(q){if(e)e=false;else if(c==="\\")e=true;else if(c==="\"")q=false;continue;}if(c==="\""){q=true;continue;}if(c==="{")d++;else if(c==="}"&&--d===0){try{return JSON.parse(html.slice(start,i+1));}catch{return null;}}}
   return null;
+}
+export function detectWebAgentGraphqlSignature(html){
+  return String(html||"").match(/graphqlSubscriptionChatTransportSubscription["']\s*[,:]\s*["']([A-Za-z0-9+/=_-]{24,80})["']/)?.[1]||"";
+}
+export function detectWebAgentLocale(html,wiz={}){
+  const htmlLocale=String(html||"").match(/<html[^>]*\blang=["']([A-Za-z0-9_-]{2,16})["']/i)?.[1]||"";
+  const locale=String(wiz?.TuX5cc||htmlLocale).trim();
+  return /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(locale)?locale:"en-US";
+}
+function isXsrf400Body(raw){
+  const text=String(raw||"");
+  if(/XsrfException|XSRF token/i.test(text))return true;
+  for(const item of decodeGraphQLStreamItems(text)){
+    const detailList=item?.error?.details;
+    if(Array.isArray(detailList)&&detailList.some(detail=>detail&&typeof detail==="object"&&detail["@type"]==="type.googleapis.com/fava.request.XsrfData"))return true;
+  }
+  return false;
 }
 async function readText(r,limit=8*1024*1024){ const v=await r.text(); if(Buffer.byteLength(v)>limit)fail("RESPONSE_TOO_LARGE"); return v; }
 function normalizeRpc(raw){
@@ -133,13 +311,15 @@ export class WebAgentTransport{
     const finalHost=navigation.url.hostname.toLowerCase();
     if(finalHost!=="gemini.google.com"){await page.body?.cancel();fail("NATIVE_PERMISSION_OR_AUTH",401);}
     if(!page.ok){await page.body?.cancel();fail(page.status===401||page.status===403?"NATIVE_PERMISSION_OR_AUTH":"NATIVE_UPSTREAM_UNAVAILABLE",page.status===401||page.status===403?401:503);}
-    const w=parseWiz(await readText(page));if(!w)fail("WEB_AGENT_BOOTSTRAP_INVALID");
+    const html=await readText(page),w=parseWiz(html);if(!w)fail("WEB_AGENT_BOOTSTRAP_INVALID");
     const subject=String(w.S06Grb||"").trim(),email=String(w.oPEP7c||"").trim().toLowerCase();
     if(account.googleSubject&&subject&&subject!==String(account.googleSubject))fail("WEB_AGENT_ACCOUNT_MISMATCH",409);
     const rpc=normalizeRpc(w.eptZe||w.Im6cmf||RPC),bl=String(w.cfb2h||BL),authuser=String(w.QrtxK||"0");
+    const locale=detectWebAgentLocale(html,w);
+    const gqlSignature=detectWebAgentGraphqlSignature(html)||SIG;
     const xr=await this.credentials.fetchWithCredential(credential,ORIGIN+rpc+"/graphql/xsrfToken",{headers:{Accept:"text/plain"},signal});
     const xsrf=(await readText(xr,2048)).trim();if(!xr.ok||!xsrf||xsrf.startsWith("<"))fail(xr.status===401||xr.status===403?"NATIVE_PERMISSION_OR_AUTH":"WEB_AGENT_XSRF_FAILED",xr.status===401||xr.status===403?401:502);
-    const cfg={credential,rpc,bl,authuser,email,subject,xsrf,routingVariantId:""};
+    const cfg={credential,rpc,bl,authuser,email,subject,xsrf,gqlSignature,locale,routingVariantId:""};
     this.slots.set(account.id,cfg);return cfg;
   }
   invalidateAccount(accountId){this.slots.delete(accountId);this.credentials.invalidate(accountId);}
@@ -153,20 +333,41 @@ export class WebAgentTransport{
       cfg=await this.#bootstrap(account,signal,{forceCredential:true});
     }
     const canon=canonicalModel(model);if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
-    const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid="",turn=crypto.randomUUID();
-    const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,...(this.temporaryChat?{isTemporaryChat:true}:{}),userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
-    if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
-    const body=JSON.stringify({querySignature:SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
-    const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",temporaryChat:this.temporaryChat})},body,signal});
-    let r=await send();
-    if(r.status===400){await r.body?.cancel();this.slots.delete(account.id);cfg=await this.#bootstrap(account,signal);r=await send();}
-    if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);cfg=await this.#bootstrap(account,signal,{forceCredential:true});r=await send();}
-    if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);fail("NATIVE_PERMISSION_OR_AUTH",401);}
-    if(r.status===429){await r.body?.cancel();fail("NATIVE_QUOTA_EXHAUSTED",429);}
-    if(!r.ok){await r.body?.cancel();fail("NATIVE_UPSTREAM_UNAVAILABLE",503);}
-    const raw=await readText(r,32*1024*1024),parser=new GraphQLArrayStreamParser(),items=parser.push(raw);
-    let out={phase:"",errors:[],conversationId:"",requestId:"",responseId:"",text:"",resolvedModeCategory:"",modelAttributionName:""},frames=0;
-    for(const it of items){frames++;const q=extractWebAgentSnapshot(it);out.errors.push(...q.errors);for(const k of ["phase","conversationId","requestId","responseId","resolvedModeCategory","modelAttributionName"])if(q[k])out[k]=q[k];if(q.text)out.text=q.text;}
+    const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid="";
+    const execute=async()=>{
+      const turn=crypto.randomUUID();
+      const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,...(this.temporaryChat?{isTemporaryChat:true}:{}),userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
+      if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
+      const body=()=>JSON.stringify({querySignature:cfg.gqlSignature||SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
+      const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,locale:cfg.locale,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",temporaryChat:this.temporaryChat})},body:body(),signal});
+      let r=await send();
+      if(r.status===400){
+        const rejected=await readText(r,1024*1024);
+        if(isXsrf400Body(rejected)){
+          this.slots.delete(account.id);
+          cfg=await this.#bootstrap(account,signal);
+          r=await send();
+        }else{
+          const summary=summarizeWebAgentItems(decodeGraphQLStreamItems(rejected));
+          const error=protocolError("WEB_AGENT_REQUEST_REJECTED",502);
+          error.nativeEvidence={phase:"validate",upstreamHttpStatus:400,wireEnded:true,modelCompleted:false,frameCount:0,receivedBytes:Buffer.byteLength(rejected),upstreamMessage:webAgentErrorMessage(summary.errors)};
+          throw error;
+        }
+      }
+      if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);cfg=await this.#bootstrap(account,signal,{forceCredential:true});r=await send();}
+      if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);fail("NATIVE_PERMISSION_OR_AUTH",401);}
+      if(r.status===429){await r.body?.cancel();fail("NATIVE_QUOTA_EXHAUSTED",429);}
+      if(!r.ok){await r.body?.cancel();fail("NATIVE_UPSTREAM_UNAVAILABLE",503);}
+      const raw=await readText(r,32*1024*1024),items=decodeGraphQLStreamItems(raw),frames=items.length;
+      return {r,raw,frames,out:summarizeWebAgentItems(items)};
+    };
+    let result=await execute();
+    if(!result.out.text.trim()&&hasWebAgentAuthExpiry(result.out.errors)){
+      this.invalidateAccount(account.id);
+      cfg=await this.#bootstrap(account,signal,{forceCredential:true});
+      result=await execute();
+    }
+    const {r,raw,frames,out}=result;
     const failureCode=webAgentSummaryFailureCode(out);
     if(failureCode){
       const error=protocolError(failureCode,failureCode==="NATIVE_ASYNC_RESPONSE_UNSUPPORTED"?422:502);

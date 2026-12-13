@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GraphQLArrayStreamParser, extractWebAgentSnapshot, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
-import { WebAgentPool } from '../src/gateway/web-agent-pool.mjs';
+import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+
+class FakeAccounts {
+  constructor(records) { this.records = new Map(records.map((a) => [a.id, a])); }
+  record(id) {
+    const value = this.records.get(id);
+    if (!value) throw Object.assign(new Error('ACCOUNT_NOT_FOUND'), { code: 'ACCOUNT_NOT_FOUND', status: 404 });
+    return value;
+  }
+}
+
+const webAccount = { id: 'acc-a', label: 'a@example.invalid', googleSubject: '10001', providerMode: 'web-agent' };
+const fakeAccounts = () => new FakeAccounts([webAccount]);
 
 class FakeTransport {
   constructor(replies) { this.replies = [...replies]; this.seen = []; }
@@ -17,6 +28,7 @@ class FakeTransport {
       upstreamHttpStatus: 200,
       receivedBytes: Buffer.byteLength(reply.text),
       modelAttributionName: 'synthetic web agent',
+      authuser: input.account?.webAgentAuthuser ?? '0',
       ...reply,
     };
   }
@@ -51,10 +63,12 @@ test('WebAgentProvider continues the real upstream conversation with only the sa
     { text: 'pong', conversationId: 'conv-1', requestId: 'req-1', responseId: 'resp-1' },
     { text: 'second', conversationId: 'conv-1', requestId: 'req-2', responseId: 'resp-2' },
   ]);
-  const provider = new WebAgentProvider(null, { transport });
+  const provider = new WebAgentProvider(fakeAccounts(), { transport });
   const context = { owner: 'owner', sessionId: 'stable', preNormalized: false };
-  const first = await provider.runTurn('web-agent', base([{ role: 'user', content: 'ping' }]), () => {}, context);
+  const first = await provider.runTurn('acc-a', base([{ role: 'user', content: 'ping' }]), () => {}, context);
+  assert.equal(first.providerMode, 'web-agent');
   assert.equal(first.continued, false);
+  assert.equal(transport.seen[0].account.id, 'acc-a');
   assert.deepEqual(transport.seen[0].identifiers, {});
   assert.match(transport.seen[0].prompt, /\[User\]\nping/);
 
@@ -63,7 +77,7 @@ test('WebAgentProvider continues the real upstream conversation with only the sa
     { role: 'assistant', content: 'pong' },
     { role: 'user', content: 'again' },
   ]);
-  const second = await provider.runTurn('web-agent', secondBody, () => {}, context);
+  const second = await provider.runTurn('acc-a', secondBody, () => {}, context);
   assert.equal(second.continued, true);
   assert.deepEqual(transport.seen[1].identifiers, {
     conversationId: 'conv-1', parentRequestId: 'req-1', parentResponseId: 'resp-1',
@@ -77,15 +91,15 @@ test('WebAgentProvider drops the cursor when caller history diverges', async () 
     { text: 'pong', conversationId: 'conv-1', requestId: 'req-1', responseId: 'resp-1' },
     { text: 'fresh', conversationId: 'conv-2', requestId: 'req-2', responseId: 'resp-2' },
   ]);
-  const provider = new WebAgentProvider(null, { transport });
+  const provider = new WebAgentProvider(fakeAccounts(), { transport });
   const context = { owner: 'owner', sessionId: 'stable' };
-  await provider.runTurn('web-agent', base([{ role: 'user', content: 'ping' }]), () => {}, context);
+  await provider.runTurn('acc-a', base([{ role: 'user', content: 'ping' }]), () => {}, context);
   const divergent = base([
     { role: 'user', content: 'different root' },
     { role: 'assistant', content: 'not pong' },
     { role: 'user', content: 'continue' },
   ]);
-  const result = await provider.runTurn('web-agent', divergent, () => {}, context);
+  const result = await provider.runTurn('acc-a', divergent, () => {}, context);
   assert.equal(result.continued, false);
   assert.deepEqual(transport.seen[1].identifiers, {});
   assert.match(transport.seen[1].prompt, /different root/);
@@ -96,9 +110,9 @@ test('WebAgentProvider preserves the existing validated caller-tool protocol', a
     text: '```tool_call\n{"name":"lookup","arguments":{"key":"x"}}\n```',
     conversationId: 'conv-t', requestId: 'req-t', responseId: 'resp-t',
   }]);
-  const provider = new WebAgentProvider(null, { transport });
+  const provider = new WebAgentProvider(fakeAccounts(), { transport });
   const events = [];
-  const result = await provider.runTurn('web-agent', {
+  const result = await provider.runTurn('acc-a', {
     model: 'gemini-neon',
     messages: [{ role: 'user', content: 'use the tool' }],
     tools: [{ type: 'function', function: { name: 'lookup', description: 'test', parameters: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'], additionalProperties: false } } }],
@@ -111,18 +125,34 @@ test('WebAgentProvider preserves the existing validated caller-tool protocol', a
   assert.ok(events.some((event) => event.call?.function?.name === 'lookup'));
 });
 
-test('WebAgentPool exposes one virtual local credential account and session affinity', async () => {
-  const settings = () => ({ sessionTtlMs: 60_000, maxSessions: 8 });
-  const pool = new WebAgentPool({ settings, isConfigured: () => true });
-  assert.equal(pool.requiresProfile, false);
-  assert.equal(pool.available('gemini-neon').length, 1);
-  const result = await pool.run({ owner: 'owner', sessionId: 's1', model: 'gemini-neon' }, async (accountId, context) => {
-    assert.equal(accountId, 'web-agent');
-    assert.equal(context.sessionId, 's1');
-    return { content: 'ok', calls: [] };
-  });
-  assert.equal(result.accountId, 'web-agent');
-  assert.equal(pool.listSessions().length, 1);
-  assert.equal(pool.selectionHintFor('owner', 's1', 'gemini-neon'), 'web-agent');
-  pool.close();
+test('WebAgentProvider separates upstream cursors by the existing account id', async () => {
+  const accounts = new FakeAccounts([
+    webAccount,
+    { id: 'acc-b', label: 'b@example.invalid', googleSubject: '10002', providerMode: 'web-agent' },
+  ]);
+  const transport = new FakeTransport([
+    { text: 'A', conversationId: 'conv-a', requestId: 'req-a', responseId: 'resp-a' },
+    { text: 'B', conversationId: 'conv-b', requestId: 'req-b', responseId: 'resp-b' },
+  ]);
+  const provider = new WebAgentProvider(accounts, { transport });
+  const context = { owner: 'owner', sessionId: 'same-client-session' };
+  await provider.runTurn('acc-a', base([{ role: 'user', content: 'one' }]), () => {}, context);
+  await provider.runTurn('acc-b', base([{ role: 'user', content: 'two' }]), () => {}, context);
+  assert.deepEqual(transport.seen[1].identifiers, {});
+  assert.equal(transport.seen[0].account.id, 'acc-a');
+  assert.equal(transport.seen[1].account.id, 'acc-b');
+});
+
+test('AccountProviderRouter chooses Robin or Web Agent independently per existing account', async () => {
+  const accounts = new FakeAccounts([
+    { id: 'acc-r', providerMode: 'robin' },
+    { id: 'acc-w', providerMode: 'web-agent' },
+  ]);
+  const seen = [];
+  const robinProvider = { sessions: new Map(), async runTurn(id) { seen.push(['robin', id]); return { content: 'r', calls: [] }; } };
+  const webAgentProvider = { sessions: new Map(), async runTurn(id) { seen.push(['web-agent', id]); return { providerMode: 'web-agent', content: 'w', calls: [] }; }, close() {}, invalidateAccount() {} };
+  const router = new AccountProviderRouter(accounts, { robinProvider, webAgentProvider });
+  await router.runTurn('acc-r', {}, () => {}, {});
+  await router.runTurn('acc-w', {}, () => {}, {});
+  assert.deepEqual(seen, [['robin', 'acc-r'], ['web-agent', 'acc-w']]);
 });

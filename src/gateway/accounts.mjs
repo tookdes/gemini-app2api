@@ -158,26 +158,33 @@ export class Accounts {
     };
   }
   list() {
-    return this.store.data.accounts.map((a) => ({
+    return this.store.data.accounts.map((a) => {
+      const webAgent = a.providerMode === "web-agent";
+      return ({
       id: a.id,
       label: a.label,
       enabled: a.enabled,
       status: !a.enabled
         ? "disabled"
-        : (a.status ?? (a.refreshToken ? "ready" : "login_required")),
+        : webAgent
+          ? "ready"
+          : (a.status ?? (a.refreshToken ? "ready" : "login_required")),
       authenticationStatus:
-        a.status === "auth_error"
-          ? "auth_error"
-          : a.refreshToken
-            ? "signed_in"
-            : "login_required",
+        webAgent
+          ? "signed_in"
+          : a.status === "auth_error"
+            ? "auth_error"
+            : a.refreshToken
+              ? "signed_in"
+              : "login_required",
       modelStates: modelStates(a),
       createdAt: a.createdAt,
       quota: safeQuota(a.quota),
       subscription: safeSubscription(a.subscription),
       terms: safeTerms(a.terms),
-      ...(a.lastError ? { lastError: safeAccountError(a.lastError) } : {}),
-    }));
+      ...(a.lastError && !webAgent ? { lastError: safeAccountError(a.lastError) } : {}),
+    });
+    });
   }
   record(id) {
     const r = this.store.data.accounts.find((a) => a.id === id);

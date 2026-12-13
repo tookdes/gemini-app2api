@@ -14,8 +14,6 @@ import {
 import { createGateway, parseProbeHosts } from "./gateway/app.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
 import { parseRoutingAccountIds } from './gateway/routing-policy.mjs';
-import { WebAgentProvider } from './gateway/web-agent-provider.mjs';
-import { WebAgentPool } from './gateway/web-agent-pool.mjs';
 
 async function closeBounded(instance, timeoutMs = 7000) {
   if (!instance) return { ok: true, timedOut: false };
@@ -120,25 +118,9 @@ try {
   if (emptyFailover !== undefined && !["0", "1"].includes(emptyFailover)) throw fault("INVALID_EMPTY_RESPONSE_FAILOVER");
   const automaticRecovery = process.env.GATEWAY_AUTOMATIC_RECOVERY;
   if (automaticRecovery !== undefined && !['0', '1'].includes(automaticRecovery)) throw fault('INVALID_AUTOMATIC_RECOVERY');
-  const upstream = (process.env.GATEWAY_UPSTREAM ?? 'robin').trim().toLowerCase();
-  if (!['robin', 'web-agent'].includes(upstream)) throw fault('INVALID_UPSTREAM_PROVIDER');
   store.ensureInitialized();
-  let selectedProvider = null;
-  let selectedPool = null;
-  if (upstream === 'web-agent') {
-    selectedProvider = new WebAgentProvider(null, {
-      sessionTtlMs: store.settings().sessionTtlMs,
-      maxSessions: store.settings().maxSessions,
-    });
-    selectedPool = new WebAgentPool({
-      settings: () => store.settings(),
-      isConfigured: () => selectedProvider.isConfigured(),
-    });
-  }
   app = createGateway({
     store,
-    provider: selectedProvider,
-    pool: selectedPool,
     publicOrigin,
     secureCookies: publicOrigin?.startsWith("https:") ?? false,
     allowFailover: process.env.GATEWAY_LIVE_VALIDATION !== "1",
@@ -192,7 +174,7 @@ try {
   console.log(
     JSON.stringify({
       event: "gateway.started",
-      mode: upstream === 'web-agent' ? 'web-agent' : 'native-direct',
+      mode: "native-direct",
       origin,
       ready: app.overview().ready,
       toolProtocol: "prompt",

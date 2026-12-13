@@ -40,6 +40,7 @@ const isPlanGatedModel = (account, model) =>
   (model === "gemini-neon" && isConfirmedNeonExcludedSubscription(account)) ||
   (model === "gemini-carbon" && isConfirmedCarbonExcludedSubscription(account));
 export function modelRoutingAllowed(account, model) {
+  if (account?.providerMode === "web-agent") return true;
   if (isPlanGatedModel(account, model)) {
     const state = account?.modelStates?.[model] ?? modelState(account, model);
     return state?.state === "verified";

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  CANONICAL_BUILT, MODEL_MODES, NATIVE_MODELS, buildCanonicalPrompt,
+  CANONICAL_BUILT, NATIVE_MODELS, buildCanonicalPrompt,
   canonicalModel, normalizeChatRequest,
 } from "../openai-contract.mjs";
 import {
@@ -59,14 +59,14 @@ export function buildWebAgentExtensionHeader(o={}){
   a.push(st(28,o.timezone||"UTC"));
   return Buffer.concat(a).toString("base64");
 }
-function cookie(raw){
+function normalizeCookie(raw){
   const m=new Map();
   for(const p of String(raw||"").split(";")){
     const i=p.indexOf("="); if(i<=0)continue;
     const k=p.slice(0,i).trim(),v=p.slice(i+1).trim();
     if(/^[A-Za-z0-9_.-]+$/.test(k))m.set(k,v);
   }
-  return [...m].map(x=>x[0]+"="+x[1]).join("; ");
+  return [...m].map(([k,v])=>k+"="+v).join("; ");
 }
 function readSafe(file){
   try{
@@ -92,9 +92,9 @@ export class WebAgentCredentialSource{
     const txt=readSafe(sf);
     if(txt){ try{ state=JSON.parse(txt); }catch{ fail("WEB_AGENT_STATE_INVALID",503); } }
     return {
-      cookie:cookie(process.env.GATEWAY_WEB_AGENT_COOKIE||process.env.GEMINI_WEB_COOKIE||readSafe(cf)),
+      cookie:normalizeCookie(process.env.GATEWAY_WEB_AGENT_COOKIE||process.env.GEMINI_WEB_COOKIE||readSafe(cf)),
       rpc:String(state.rpc_prefix||RPC), bl:String(state.bl||BL),
-      xsrf:String(state.graphql_xsrf||""), authuser:String(state.authuser||"0"),
+      authuser:String(state.authuser||"0"),
       availableModels:Array.isArray(state.available_models)?state.available_models:[],
       routingVariantId:String(state.routing_variant_id||""),
     };
@@ -123,69 +123,130 @@ export function extractWebAgentSnapshot(item){
   if(m){ s.responseId=m.responseId||s.responseId; s.text=m.markdownResponse||m.textResponse?.text||m.textResponse||""; s.resolvedModeCategory=m.resolvedModeCategory||r.resolvedModeCategory||""; s.modelAttributionName=m.modelAttributionName||r.modelAttributionName||""; }
   return s;
 }
-function wiz(html){
-  const m=/window\.WIZ_global_data\s*=\s*/g.exec(html); if(!m)fail("WEB_AGENT_BOOTSTRAP_INVALID");
+function parseWiz(html){
+  const m=/window\.WIZ_global_data\s*=\s*/g.exec(html); if(!m)return null;
   let i=m.index+m[0].length; while(/\s/.test(html[i]||""))i++; const start=i; let d=0,q=false,e=false;
-  for(;i<html.length;i++){const c=html[i];if(q){if(e)e=false;else if(c==="\\")e=true;else if(c==="\"")q=false;continue;}if(c==="\""){q=true;continue;}if(c==="{")d++;else if(c==="}"&&--d===0){try{return JSON.parse(html.slice(start,i+1));}catch{break;}}}
-  fail("WEB_AGENT_BOOTSTRAP_INVALID");
+  for(;i<html.length;i++){const c=html[i];if(q){if(e)e=false;else if(c==="\\")e=true;else if(c==="\"")q=false;continue;}if(c==="\""){q=true;continue;}if(c==="{")d++;else if(c==="}"&&--d===0){try{return JSON.parse(html.slice(start,i+1));}catch{return null;}}}
+  return null;
 }
-async function text(r,limit=8*1024*1024){ const v=await r.text(); if(Buffer.byteLength(v)>limit)fail("RESPONSE_TOO_LARGE"); return v; }
+async function readText(r,limit=8*1024*1024){ const v=await r.text(); if(Buffer.byteLength(v)>limit)fail("RESPONSE_TOO_LARGE"); return v; }
 function modeId(models,name){
   const en=MODE[name]?.[0],a=(models||[]).filter(x=>x?.mode_category===en&&typeof x.id==="string");
   return a.length===1?a[0].id:"";
 }
+function accountEmailHint(account){
+  const label=typeof account?.label==="string"?account.label.trim().toLowerCase():"";
+  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(label)?label:"";
+}
+function normalizeRpc(raw){
+  const s=String(raw||"").trim().replace(/\/+$/,"");
+  const i=s.indexOf("/_/BardChatUi");
+  return i>=0?s.slice(0,i)+"/_/BardChatUi":RPC;
+}
 export class WebAgentTransport{
-  constructor({credentialSource=new WebAgentCredentialSource(),fetchImpl=globalThis.fetch}={}){this.c=credentialSource;this.fetch=fetchImpl;this.live=null;this.ck="";}
+  constructor({credentialSource=new WebAgentCredentialSource(),fetchImpl=globalThis.fetch,maxAuthuser=15}={}){this.c=credentialSource;this.fetch=fetchImpl;this.maxAuthuser=maxAuthuser;this.ck="";this.slots=new Map();}
   isConfigured(){return this.c.configured();}
-  async bootstrap(base,signal){
-    const au=/^\d+$/.test(base.authuser)&&base.authuser!=="0"?"/u/"+base.authuser:"";
-    const page=await this.fetch(ORIGIN+au+"/agent",{headers:{Cookie:base.cookie,Accept:"text/html"},redirect:"follow",signal});
-    if(!page.ok)fail(page.status===401||page.status===403?"NATIVE_PERMISSION_OR_AUTH":"NATIVE_UPSTREAM_UNAVAILABLE",page.status===401||page.status===403?403:503);
-    const w=wiz(await text(page)); const rpc=String(w.eptZe||w.Im6cmf||base.rpc||RPC).replace(/\/+$/,""); const bl=String(w.cfb2h||base.bl||BL); const authuser=String(w.QrtxK||base.authuser||"0");
-    const xr=await this.fetch(ORIGIN+rpc+"/graphql/xsrfToken",{headers:{Cookie:base.cookie,Accept:"text/plain"},signal});
-    const xsrf=(await text(xr,2048)).trim(); if(!xr.ok||!xsrf||xsrf.startsWith("<"))fail("WEB_AGENT_XSRF_FAILED");
-    this.live={rpc,bl,authuser,xsrf};this.ck=base.cookie; return {...base,...this.live};
+  #resetIfCookieChanged(cookie){ if(this.ck===cookie)return;this.ck=cookie;this.slots.clear(); }
+  async #page(base,authuser,signal){
+    const au=String(authuser||"0");
+    const prefix=au!=="0"?"/u/"+au:"";
+    let r;
+    try{r=await this.fetch(ORIGIN+prefix+"/agent",{headers:{Cookie:base.cookie,Accept:"text/html"},redirect:"follow",signal});}catch(e){if(signal?.aborted)throw e;return null;}
+    if(!r.ok)return null;
+    const w=parseWiz(await readText(r)); if(!w)return null;
+    return {
+      ...base,
+      rpc:normalizeRpc(w.eptZe||w.Im6cmf||base.rpc),
+      bl:String(w.cfb2h||base.bl||BL),
+      authuser:String(w.QrtxK||au),
+      email:String(w.oPEP7c||"").trim().toLowerCase(),
+      subject:String(w.S06Grb||"").trim(),
+    };
   }
-  async runTurn({prompt,model,thinkingLevel,identifiers={},signal}){
-    let base=this.c.snapshot(); if(!base.cookie)fail("WEB_AGENT_CREDENTIAL_REQUIRED",503);
-    if(this.ck!==base.cookie){this.live=null;this.ck=base.cookie;} let cfg=this.live?{...base,...this.live}:await this.bootstrap(base,signal);
+  async #activate(cfg,signal){
+    const r=await this.fetch(ORIGIN+cfg.rpc+"/graphql/xsrfToken",{headers:{Cookie:cfg.cookie,Accept:"text/plain"},signal});
+    const xsrf=(await readText(r,2048)).trim(); if(!r.ok||!xsrf||xsrf.startsWith("<"))fail("WEB_AGENT_XSRF_FAILED");
+    return {...cfg,xsrf};
+  }
+  async #resolveAccount(account,base,signal){
+    this.#resetIfCookieChanged(base.cookie);
+    const cached=this.slots.get(account.id);
+    if(cached)return cached;
+    const explicit=account.webAgentAuthuser===undefined||account.webAgentAuthuser===null?"":String(account.webAgentAuthuser);
+    const candidates=[];
+    if(explicit)candidates.push(explicit);
+    if(base.authuser)candidates.push(String(base.authuser));
+    for(let i=0;i<=this.maxAuthuser;i++)candidates.push(String(i));
+    const seen=new Set(),subject=String(account.googleSubject||""),email=accountEmailHint(account);
+    for(const au of candidates){
+      if(!/^\d{1,3}$/.test(au)||seen.has(au))continue;seen.add(au);
+      const cfg=await this.#page(base,au,signal); if(!cfg)continue;
+      const match=explicit?cfg.authuser===explicit:(Boolean(subject)&&cfg.subject===subject)||(Boolean(email)&&cfg.email===email);
+      if(!match)continue;
+      const active=await this.#activate(cfg,signal);this.slots.set(account.id,active);return active;
+    }
+    fail("WEB_AGENT_ACCOUNT_SLOT_NOT_FOUND",409);
+  }
+  invalidateAccount(accountId){this.slots.delete(accountId);}
+  async runTurn({account,prompt,model,thinkingLevel,identifiers={},signal}){
+    const base=this.c.snapshot(); if(!base.cookie)fail("WEB_AGENT_CREDENTIAL_REQUIRED",503);
+    let cfg=await this.#resolveAccount(account,base,signal);
     const canon=canonicalModel(model); if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
     const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid=modeId(cfg.availableModels,canon),turn=crypto.randomUUID();
-    const req={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
-    if(mid)req.requestedModeId=mid;if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")req.requestedThinkingLevel=th[0];
-    const body=JSON.stringify({querySignature:SIG,variables:{input:{request:req,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
+    const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
+    if(mid)request.requestedModeId=mid;if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
+    const body=JSON.stringify({querySignature:SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
     const send=()=>this.fetch(ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/",Cookie:cfg.cookie,"Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC"})},body,signal});
-    let r=await send(); if(r.status===400){cfg=await this.bootstrap(base,signal);r=await send();}
-    if(r.status===401||r.status===403)fail("NATIVE_PERMISSION_OR_AUTH",403); if(r.status===429)fail("NATIVE_QUOTA_EXHAUSTED",429); if(!r.ok)fail("NATIVE_UPSTREAM_UNAVAILABLE",503);
-    const raw=await text(r,32*1024*1024); const parser=new GraphQLArrayStreamParser(),items=parser.push(raw);
+    let r=await send();
+    if(r.status===400){this.invalidateAccount(account.id);cfg=await this.#resolveAccount(account,base,signal);r=await send();}
+    if(r.status===401||r.status===403){this.invalidateAccount(account.id);fail("NATIVE_PERMISSION_OR_AUTH",403);}
+    if(r.status===429)fail("NATIVE_QUOTA_EXHAUSTED",429); if(!r.ok)fail("NATIVE_UPSTREAM_UNAVAILABLE",503);
+    const raw=await readText(r,32*1024*1024); const parser=new GraphQLArrayStreamParser(),items=parser.push(raw);
     let out={phase:"",errors:[],conversationId:"",requestId:"",responseId:"",text:"",resolvedModeCategory:"",modelAttributionName:""},frames=0;
     for(const it of items){frames++;const q=extractWebAgentSnapshot(it);out.errors.push(...q.errors);for(const k of ["phase","conversationId","requestId","responseId","resolvedModeCategory","modelAttributionName"])if(q[k])out[k]=q[k];if(q.text)out.text=q.text;}
     if(out.errors.length)fail("NATIVE_TURN_FAILED"); if(!TERMINAL.has(out.phase))fail("INCOMPLETE_NATIVE_RESPONSE"); if(out.phase!=="COMPLETED"&&out.phase!=="STOPPED")fail("NATIVE_ASYNC_RESPONSE_UNSUPPORTED",422); if(!out.text.trim())fail("EMPTY_NATIVE_RESPONSE");
     const observed=MODE_NUM[out.resolvedModeCategory]??null;if(observed!==null&&observed!==mm[1])fail("MODEL_DOWNGRADE_REJECTED");
-    return {...out,frames,observedMode:observed,thinkingLevel:th[1],receivedBytes:Buffer.byteLength(raw),upstreamHttpStatus:r.status};
+    return {...out,frames,observedMode:observed,thinkingLevel:th[1],receivedBytes:Buffer.byteLength(raw),upstreamHttpStatus:r.status,authuser:cfg.authuser};
   }
 }
 function continuationBody(body){return body.store===false?{...body,store:null}:body;}
 export class WebAgentProvider{
-  constructor(_accounts=null,{transport=new WebAgentTransport(),sessionTtlMs=3600000,maxSessions=256}={}){this.t=transport;this.ttl=sessionTtlMs;this.max=maxSessions;this.sessions=new Map();}
+  constructor(accounts,{transport=new WebAgentTransport(),sessionTtlMs=3600000,maxSessions=256}={}){this.accounts=accounts;this.t=transport;this.ttl=sessionTtlMs;this.max=maxSessions;this.sessions=new Map();}
   isConfigured(){return this.t.isConfigured();} close(){this.sessions.clear();}
+  invalidateAccount(id){this.t.invalidateAccount?.(id);for(const k of this.sessions.keys())if(k.startsWith(id+"\0"))this.sessions.delete(k);}
   prune(){const n=Date.now();for(const [k,v] of this.sessions)if(n-v.at>this.ttl)this.sessions.delete(k);while(this.sessions.size>this.max)this.sessions.delete(this.sessions.keys().next().value);}
-  async runTurn(_id,raw,onDelta=()=>{},ctx={}){
+  async runTurn(accountId,raw,onDelta=()=>{},ctx={}){
+    const account=this.accounts?.record?.(accountId);if(!account)fail("ACCOUNT_NOT_FOUND",404);
     const body=ctx.preNormalized===true?raw:normalizeChatRequest(raw);if(body.native_search||body.native_youtube)fail("NATIVE_TOOL_UNSUPPORTED",501);
     const built=body[CANONICAL_BUILT]||buildCanonicalPrompt(body);if(built.images?.length)fail("WEB_AGENT_IMAGES_UNSUPPORTED",400);
-    const policy=isCompiledToolPolicy(built.policy)?built.policy:compileToolPolicy(body.tools,body.tool_choice),key=ctx.owner&&ctx.sessionId?ctx.owner+"\0"+ctx.sessionId:"";
+    const policy=isCompiledToolPolicy(built.policy)?built.policy:compileToolPolicy(body.tools,body.tool_choice);
+    const key=ctx.owner&&ctx.sessionId?accountId+"\0"+ctx.owner+"\0"+ctx.sessionId:"";
     this.prune();const plan=buildContinuationPlan(continuationBody(body),{compiledPolicy:policy}),prior=key?this.sessions.get(key):null;
     const cont=Boolean(prior&&!ctx.recoveryCode&&plan.canHit&&prior.hash===plan.prefixHash&&prior.model===body.model);
     const prompt=cont?plan.deltaPrompt:built.messages?.[0]?.content,ids=cont?{conversationId:prior.cid,parentRequestId:prior.rid,parentResponseId:prior.pid}:{};
-    const up=await this.t.runTurn({prompt,model:body.model,thinkingLevel:body.thinking_level,identifiers:ids,signal:ctx.signal});
+    const up=await this.t.runTurn({account,prompt,model:body.model,thinkingLevel:body.thinking_level,identifiers:ids,signal:ctx.signal});
     const split=createToolCallSplitter({policy}),parts=[...split.push(up.text),...split.flush()],calls=parts.filter(x=>x.type==="call").map(x=>x.call);let content=parts.filter(x=>x.type==="content").map(x=>x.text).join("");
     if(body.parallel_tool_calls===false&&calls.length>1)fail("PARALLEL_TOOL_CALLS_DISABLED");validateToolCompletion(calls,policy);if(body.response_format&&!calls.length)content=validateStructuredOutputText(content,body.response_format);if(!body.response_format&&softErrorReason(content,body,calls.length))fail("NATIVE_SOFT_ERROR_RESPONSE");
     const identity={id:"chatcmpl-"+crypto.randomBytes(16).toString("hex"),created:Math.floor(Date.now()/1000),model:body.model,requestedThinkingLevel:body.thinking_level,ignoredTokenParameters:[]};
     for(const p of parts){if(p.type==="call")await onDelta({call:p.call,response:identity});else if(p.text)await onDelta({content:p.text,response:identity});}
     if(key&&up.conversationId&&up.requestId&&up.responseId&&plan.eligible){const hash=plan.computeNextPrefixHash({role:"assistant",content,tool_calls:calls});if(hash)this.sessions.set(key,{model:body.model,cid:up.conversationId,rid:up.requestId,pid:up.responseId,hash,at:Date.now()});}
     else if(key&&!cont)this.sessions.delete(key);
-    const result={...identity,content,calls,frames:up.frames,thinkingLevel:up.thinkingLevel,resolvedModeCategory:up.observedMode,continued:cont,revisionCount:0};
+    const result={...identity,providerMode:"web-agent",webAgentAuthuser:up.authuser,content,calls,frames:up.frames,thinkingLevel:up.thinkingLevel,resolvedModeCategory:up.observedMode,continued:cont,revisionCount:0};
     result.nativeEvidence=safeNativeEvidence({phase:"validate",upstreamHttpStatus:up.upstreamHttpStatus,wireEnded:true,modelCompleted:true,frameCount:up.frames,receivedBytes:up.receivedBytes,observedMode:up.observedMode,observedThinking:up.thinkingLevel,nativeTextBytes:Buffer.byteLength(up.text),nativeShareableTextBytes:Buffer.byteLength(up.text),nativeThoughtsPresent:false,nativeThoughtBytes:0,nativeStructuredOutputPresent:Boolean(body.response_format),nativeRefusalPresent:false});
     return result;
   }
+}
+export class AccountProviderRouter{
+  constructor(accounts,{robinProvider,webAgentProvider=new WebAgentProvider(accounts)}={}){
+    if(!accounts||!robinProvider)throw new TypeError("accounts and robinProvider required");
+    this.accounts=accounts;this.robin=robinProvider;this.web=webAgentProvider;
+    this.sessions={clear:()=>{this.robin.sessions?.clear?.();this.web.sessions?.clear?.();}};
+  }
+  modeFor(accountId){return this.accounts.record(accountId).providerMode==="web-agent"?"web-agent":"robin";}
+  async runTurn(accountId,body,onDelta,context){
+    if(this.modeFor(accountId)!=="web-agent")return this.robin.runTurn(accountId,body,onDelta,context);
+    try{return await this.web.runTurn(accountId,body,onDelta,context);}catch(error){error.providerMode="web-agent";throw error;}
+  }
+  invalidateAccount(accountId){this.web.invalidateAccount(accountId);}
+  close(){this.web.close?.();this.robin.close?.();}
 }

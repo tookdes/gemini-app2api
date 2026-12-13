@@ -10,6 +10,7 @@ import { Security } from "./security.mjs";
 import { openDirectTurn } from "./native-transport.mjs";
 import { runNativeToolTurn } from "./native-search-diagnostic.mjs";
 import { Accounts } from "./accounts.mjs";
+import { AccountProviderRouter, WebAgentProvider } from "./web-agent-provider.mjs";
 import { AccountPool, DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS } from "./pool.mjs";
 import {
   AdmissionQueue,
@@ -344,7 +345,6 @@ export function createGateway({
   downgradeBackoffRetries = undefined,
   downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
   downgradeBackoffJitter = 0.15,
-  pool: suppliedPool = null,
 } = {}) {
   if (!store) throw new TypeError("store required");
   if (queueWaitMs !== undefined && (!Number.isSafeInteger(queueWaitMs) || (queueWaitMs !== 0 && (queueWaitMs < 100 || queueWaitMs > 90000)))) {
@@ -399,18 +399,27 @@ export function createGateway({
     callbackHost,
     onChange: auditEvent,
   });
-  provider ??= new protocol.NativeDirectProvider(accounts, {
-    openTurn,
-    uploadImages,
-    downloadImages,
-    ...(deleteConversation ? { deleteConversation } : {}),
-    nativeToolRunner: runNativeToolTurn,
-    timeoutMs: store.settings().timeoutMs,
-    continuation: store.settings().continuation,
-    maxSessions: store.settings().maxSessions,
-    sessionTtlMs: store.settings().sessionTtlMs,
-  });
-  const pool = suppliedPool ?? new AccountPool(accounts, {
+  if (!provider) {
+    const robinProvider = new protocol.NativeDirectProvider(accounts, {
+      openTurn,
+      uploadImages,
+      downloadImages,
+      ...(deleteConversation ? { deleteConversation } : {}),
+      nativeToolRunner: runNativeToolTurn,
+      timeoutMs: store.settings().timeoutMs,
+      continuation: store.settings().continuation,
+      maxSessions: store.settings().maxSessions,
+      sessionTtlMs: store.settings().sessionTtlMs,
+    });
+    provider = new AccountProviderRouter(accounts, {
+      robinProvider,
+      webAgentProvider: new WebAgentProvider(accounts, {
+        sessionTtlMs: store.settings().sessionTtlMs,
+        maxSessions: store.settings().maxSessions,
+      }),
+    });
+  }
+  const pool = new AccountPool(accounts, {
     settings: () => store.settings(),
     allowFailover,
     allowQuotaFailover,
@@ -424,7 +433,6 @@ export function createGateway({
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
-  if (suppliedPool) pool.setOnCapacityChange?.(() => admission?.pump());
   admission = new AdmissionQueue({
     queueWaitMs: liveQueueWaitMs(),
     maxPending: liveQueueMaxPending(),
@@ -462,7 +470,7 @@ export function createGateway({
   });
   const ready = () =>
     !closing &&
-    (!pool.requiresProfile || !!store.data.profile) &&
+    !!store.data.profile &&
     (pool.available().length > 0 ||
       (admission.enabled() && admission.canAcceptMore(0) && pool.hasEligibleAccount("gemini-neon")));
   const availability = () => {
@@ -811,7 +819,7 @@ export function createGateway({
           const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
           providerFailures.push(failure);
-          if (evidence) try {
+          if (evidence && error.providerMode !== "web-agent") try {
             accounts.recordUpstreamError(acc, { at: Date.now(), status: failure.status, code: failure.code,
               model: canonical.model, nativeEvidence: evidence });
           } catch { /* Diagnostic persistence must not replace the provider error. */ }
@@ -833,7 +841,7 @@ export function createGateway({
       const result = output.result;
       nativeEvidence = safeNativeEvidence(result.nativeEvidence);
       try {
-        accounts.recordProviderSuccess(accountId, canonical.model, result);
+        if (result.providerMode !== "web-agent") accounts.recordProviderSuccess(accountId, canonical.model, result);
       } catch {
         /* A diagnostic-state write must not fabricate an inference failure. */
       }
@@ -1840,6 +1848,7 @@ export function createGateway({
       for (const c of controllers) c.abort(fault('SERVER_SHUTDOWN', 503));
       resumption.close();
       await quotaRefreshJobs.close();
+      try { provider.close?.(); } catch {}
       const accountsDrain = Promise.resolve(accounts.close());
       server.closeIdleConnections();
       await new Promise((resolve) => {

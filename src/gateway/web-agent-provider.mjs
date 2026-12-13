@@ -96,7 +96,7 @@ export class WebAgentTransport{
   async #bootstrap(account,signal,{forceCredential=false}={}){
     const credential=await this.credentials.get(account,signal,{force:forceCredential});
     const cached=this.slots.get(account.id);
-    if(cached&&!forceCredential&&cached.tokenKey===credential.tokenKey)return cached;
+    if(cached&&!forceCredential&&cached.credential===credential)return cached;
     const page=await this.credentials.fetchWithCredential(credential,ORIGIN+"/agent",{headers:{Accept:"text/html"},redirect:"manual",signal});
     if(page.status>=300&&page.status<400){await page.body?.cancel();fail("NATIVE_PERMISSION_OR_AUTH",401);}
     if(!page.ok){await page.body?.cancel();fail(page.status===401||page.status===403?"NATIVE_PERMISSION_OR_AUTH":"NATIVE_UPSTREAM_UNAVAILABLE",page.status===401||page.status===403?401:503);}
@@ -106,13 +106,19 @@ export class WebAgentTransport{
     const rpc=normalizeRpc(w.eptZe||w.Im6cmf||RPC),bl=String(w.cfb2h||BL),authuser=String(w.QrtxK||"0");
     const xr=await this.credentials.fetchWithCredential(credential,ORIGIN+rpc+"/graphql/xsrfToken",{headers:{Accept:"text/plain"},signal});
     const xsrf=(await readText(xr,2048)).trim();if(!xr.ok||!xsrf||xsrf.startsWith("<"))fail(xr.status===401||xr.status===403?"NATIVE_PERMISSION_OR_AUTH":"WEB_AGENT_XSRF_FAILED",xr.status===401||xr.status===403?401:502);
-    const cfg={credential,tokenKey:credential.tokenKey,rpc,bl,authuser,email,subject,xsrf,routingVariantId:""};
+    const cfg={credential,rpc,bl,authuser,email,subject,xsrf,routingVariantId:""};
     this.slots.set(account.id,cfg);return cfg;
   }
   invalidateAccount(accountId){this.slots.delete(accountId);this.credentials.invalidate(accountId);}
   close(){this.slots.clear();this.credentials.close?.();}
   async runTurn({account,prompt,model,thinkingLevel,identifiers={},signal}){
-    let cfg=await this.#bootstrap(account,signal);
+    let cfg;
+    try{cfg=await this.#bootstrap(account,signal);}
+    catch(error){
+      if(!["NATIVE_PERMISSION_OR_AUTH","WEB_AGENT_XSRF_FAILED"].includes(error?.code))throw error;
+      this.invalidateAccount(account.id);
+      cfg=await this.#bootstrap(account,signal,{forceCredential:true});
+    }
     const canon=canonicalModel(model);if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
     const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid="",turn=crypto.randomUUID();
     const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};

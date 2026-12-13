@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import { fetchWithProxy } from './outbound-proxy.mjs';
 import { protocolError } from '../tool-protocol.mjs';
 
-// Gemini Desktop uses this scoped credential exchange to turn its saved OAuth refresh token into a browser sign-in URL.\n// The flow is mirrored from the MIT-licensed gemini-desktop-linux compatibility implementation.\nconst EXCHANGE_URL = 'https://accounts.google.com/webcredential/scopedCredentialExchange';
+// Gemini Desktop uses this scoped credential exchange to turn its saved OAuth refresh token into a browser sign-in URL.
+// The flow is mirrored from the MIT-licensed gemini-desktop-linux compatibility implementation.
+const EXCHANGE_URL = 'https://accounts.google.com/webcredential/scopedCredentialExchange';
 const EXCHANGE_UA = 'GeminiDesktop/1.150.3.1601';
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
 const MAX_REDIRECTS = 12;

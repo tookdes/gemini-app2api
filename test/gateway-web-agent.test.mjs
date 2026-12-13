@@ -210,7 +210,7 @@ test('WebAgentCredentialManager derives a Gemini Web cookie jar from the existin
     if (href === 'https://accounts.google.com/webcredential/scopedCredentialExchange') {
       assert.equal(init.method, 'POST');
       assert.match(String(init.body), /refresh_token=existing-refresh-token/);
-      return new Response(`)]}'\\n{"cookie_url":"https://accounts.google.com/cookie/redeem","expires_in":3600}`, { status: 200 });
+      return new Response(`)]}'\n{"cookie_url":"https://accounts.google.com/cookie/redeem","expires_in":3600}`, { status: 200 });
     }
     if (href === 'https://accounts.google.com/cookie/redeem') {
       const headers = new Headers({ Location: 'https://gemini.google.com/' });
@@ -239,7 +239,7 @@ test('WebAgentCredentialManager re-exchanges when the saved refresh token change
     const href = String(url);
     if (href.includes('scopedCredentialExchange')) {
       exchanges++;
-      return new Response(`)]}'\\n{"cookie_url":"https://accounts.google.com/cookie/redeem","expires_in":3600}`, { status: 200 });
+      return new Response(`)]}'\n{"cookie_url":"https://accounts.google.com/cookie/redeem","expires_in":3600}`, { status: 200 });
     }
     if (href === 'https://accounts.google.com/cookie/redeem') {
       const headers = new Headers({ Location: 'https://gemini.google.com/' });

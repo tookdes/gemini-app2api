@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+import { AccountProviderRouter, buildWebAgentExtensionHeader, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
 import { WebAgentCredentialManager, WebCookieJar, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
 
@@ -43,6 +43,40 @@ const base = (messages, extra = {}) => ({
   stream: false,
   store: false,
   ...extra,
+});
+
+test('Web Agent Temporary Chat sets extension header field 8 to 1', () => {
+  const raw = Buffer.from(buildWebAgentExtensionHeader({ temporaryChat: true }), 'base64');
+  let offset = 0;
+  let temporary = null;
+  const readVarint = () => {
+    let value = 0;
+    let shift = 0;
+    while (offset < raw.length) {
+      const byte = raw[offset++];
+      value |= (byte & 0x7f) << shift;
+      if (!(byte & 0x80)) return value;
+      shift += 7;
+    }
+    throw new Error('truncated varint');
+  };
+  while (offset < raw.length) {
+    const tag = readVarint();
+    const field = tag >>> 3;
+    const wire = tag & 7;
+    if (wire === 0) {
+      const value = readVarint();
+      if (field === 8) temporary = value;
+      continue;
+    }
+    if (wire === 2) {
+      const size = readVarint();
+      offset += size;
+      continue;
+    }
+    throw new Error('unexpected wire type ' + wire);
+  }
+  assert.equal(temporary, 1);
 });
 
 test('flash-lite accepts Hydrogen fallback while Neon and Carbon remain strict', () => {

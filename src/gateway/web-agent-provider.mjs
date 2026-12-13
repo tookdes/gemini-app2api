@@ -54,7 +54,9 @@ function packed(f,a){ return by(f,Buffer.concat(a.map(varint))); }
 export function buildWebAgentExtensionHeader(o={}){
   const a=[vi(1,1)];
   if(o.modeId)a.push(st(5,o.modeId));
-  a.push(st(7,"en-US"),packed(9,CAPS));
+  a.push(st(7,"en-US"));
+  if(o.temporaryChat)a.push(vi(8,1));
+  a.push(packed(9,CAPS));
   if(o.modeCategory)a.push(vi(15,o.modeCategory));
   if(o.thinkingLevel)a.push(vi(16,o.thinkingLevel));
   a.push(st(17,crypto.randomUUID()),by(18,st(1,o.bl||BL)));
@@ -97,7 +99,7 @@ function normalizeRpc(raw){
   return i>=0?s.slice(0,i)+"/_/BardChatUi":RPC;
 }
 export class WebAgentTransport{
-  constructor({credentialManager=new WebAgentCredentialManager()}={}){this.credentials=credentialManager;this.slots=new Map();}
+  constructor({credentialManager=new WebAgentCredentialManager(),temporaryChat=process.env.GATEWAY_WEB_AGENT_TEMPORARY!=="0"}={}){this.credentials=credentialManager;this.slots=new Map();this.temporaryChat=temporaryChat;}
   async #bootstrap(account,signal,{forceCredential=false}={}){
     const credential=await this.credentials.get(account,signal,{force:forceCredential});
     const cached=this.slots.get(account.id);
@@ -128,10 +130,10 @@ export class WebAgentTransport{
     }
     const canon=canonicalModel(model);if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
     const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid="",turn=crypto.randomUUID();
-    const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
+    const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,...(this.temporaryChat?{isTemporaryChat:true}:{}),userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
     if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
     const body=JSON.stringify({querySignature:SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
-    const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC"})},body,signal});
+    const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",temporaryChat:this.temporaryChat})},body,signal});
     let r=await send();
     if(r.status===400){await r.body?.cancel();this.slots.delete(account.id);cfg=await this.#bootstrap(account,signal);r=await send();}
     if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);cfg=await this.#bootstrap(account,signal,{forceCredential:true});r=await send();}

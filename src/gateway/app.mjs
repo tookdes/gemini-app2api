@@ -344,6 +344,7 @@ export function createGateway({
   downgradeBackoffRetries = undefined,
   downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
   downgradeBackoffJitter = 0.15,
+  pool: suppliedPool = null,
 } = {}) {
   if (!store) throw new TypeError("store required");
   if (queueWaitMs !== undefined && (!Number.isSafeInteger(queueWaitMs) || (queueWaitMs !== 0 && (queueWaitMs < 100 || queueWaitMs > 90000)))) {
@@ -409,7 +410,7 @@ export function createGateway({
     maxSessions: store.settings().maxSessions,
     sessionTtlMs: store.settings().sessionTtlMs,
   });
-  const pool = new AccountPool(accounts, {
+  const pool = suppliedPool ?? new AccountPool(accounts, {
     settings: () => store.settings(),
     allowFailover,
     allowQuotaFailover,
@@ -423,6 +424,7 @@ export function createGateway({
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
+  if (suppliedPool) pool.setOnCapacityChange?.(() => admission?.pump());
   admission = new AdmissionQueue({
     queueWaitMs: liveQueueWaitMs(),
     maxPending: liveQueueMaxPending(),

@@ -1,6 +1,8 @@
 <div align="center">
 
 # Gemini App2API
+> **实验性 Web Agent 上游**：设置 `GATEWAY_UPSTREAM=web-agent` 后，网关会把文本 Chat/Responses 请求发送到 `gemini.google.com/agent`，并按 Harness session 维护真实的 Gemini Web `conversationId/requestId/responseId`。默认直接复用 agx 的 `~/.config/agx/cookie.txt` 与 `session_state.json`；历史前缀严格一致时只发送增量轮次，分叉时自动新建 Web 会话。首版不支持图片、`native_search` 或 `native_youtube`。
+
 
 **你的编码 Agent、你的 Gemini 订阅账户、零依赖原生 HTTP/2。**
 

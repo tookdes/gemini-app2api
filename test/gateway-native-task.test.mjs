@@ -490,3 +490,25 @@ test("ineligible histories fall back before registration and pre-aborted request
   assert.equal(stats.opened, 0);
   assert.equal(stats.registered, 0);
 });
+
+test("ordered mode retains native quota downgrade evidence without replaying prompt tools", async t => {
+  for (const [reason, code] of [[2, "NATIVE_QUOTA_EXHAUSTED"], [8, "NATIVE_QUOTA_INSUFFICIENT"]]) {
+    const { bridge, accounts } = testTasks(t, {
+      openTurn() {
+        return {
+          events: (async function* () {
+            yield { type: "frame", bytes: m(1003, m(1, cat(v(11, 1), v(31, reason), v(41, 6)))) };
+          })(),
+          cancel() {},
+        };
+      },
+    });
+    const provider = new NativeDirectProvider(accounts, {
+      nativeTaskBridge: bridge,
+      openTurn() { throw Error("unexpected prompt fallback"); },
+    });
+    await assert.rejects(provider.runTurn("acct", normalizeChatRequest(request), undefined,
+      { owner: "owner", preNormalized: true, strictAccountOrder: true }),
+      error => error.status === 429 && error.code === code && error.nativeEvidence?.downgradeReason === reason);
+  }
+});

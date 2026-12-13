@@ -13,7 +13,7 @@ import {
 } from "./gateway/state.mjs";
 import { createGateway, parseProbeHosts } from "./gateway/app.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
-import { parseRoutingAccountIds } from './gateway/routing-policy.mjs';
+import { parseRoutingAccountIds, parseAccountOrder } from './gateway/routing-policy.mjs';
 
 async function closeBounded(instance, timeoutMs = 7000) {
   if (!instance) return { ok: true, timedOut: false };
@@ -44,7 +44,8 @@ try {
   loadLocalEnvironment();
   const nativeYoutubeDefault = parseNativeYoutubeEnv(process.env.GATEWAY_NATIVE_YOUTUBE);
   const prefixCacheDefault = parsePrefixCacheEnv(process.env.GATEWAY_PREFIX_CACHE);
-  const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
+  const accountOrder = parseAccountOrder(process.env.GATEWAY_ACCOUNT_ORDER);
+  const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS) ?? (accountOrder ? 60000 : undefined);
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
   store = new StateStore({
@@ -130,6 +131,7 @@ try {
     allowEmptyResponseFailover: emptyFailover === "1",
     allowAutomaticRecovery: automaticRecovery === '1',
     routingAccountIds,
+    accountOrder,
     probeHosts,
     callbackPort,
     callbackHost,

@@ -19,3 +19,20 @@ export function parseRoutingAccountIds(value) {
   if (!Array.isArray(parsed)) throw fault('INVALID_ROUTING_ACCOUNT_IDS', 400);
   return normalizeRoutingAccountIds(parsed);
 }
+
+// Order is an independent opt-in. The deployment allowlist always remains a
+// hard upper bound; changing the order of that list alone never selects a mode.
+export function normalizeAccountOrder(value = null) {
+  if (value === null) return null;
+  if (Array.isArray(value) && value.length > 0) {
+    try { return normalizeRoutingAccountIds(value); } catch { /* use the setting-specific error */ }
+  }
+  throw fault('INVALID_ACCOUNT_ORDER', 400);
+}
+
+export function parseAccountOrder(value) {
+  if (value === undefined || value === 'round_robin') return null;
+  let parsed;
+  try { parsed = parseRoutingAccountIds(value); } catch { throw fault('INVALID_ACCOUNT_ORDER', 400); }
+  return normalizeAccountOrder(parsed);
+}

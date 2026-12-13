@@ -338,6 +338,7 @@ export function createGateway({
   allowEmptyResponseFailover = false,
   allowAutomaticRecovery = false,
   routingAccountIds = null,
+  accountOrder = null,
   probeHosts = null,
   secureCookies = false,
   publicOrigin = null,
@@ -443,6 +444,7 @@ export function createGateway({
     downgradeBackoffScheduleMs,
     downgradeBackoffJitter,
     routingAccountIds,
+    accountOrder,
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
@@ -463,7 +465,7 @@ export function createGateway({
       }
     },
     getMaxConcurrent: () => store.settings().maxConcurrent,
-    hasEligibleAccount: (model, autoRoute) => pool.hasEligibleAccount(model, autoRoute),
+    getUnavailableError: (model, hint) => pool.unavailableError(model, hint),
     tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint),
   });
   const quotaRefreshJobs = new QuotaRefreshJobs(accounts, {
@@ -507,6 +509,13 @@ export function createGateway({
     transports: ["robin", "web-agent"],
     callerToolProtocols: process.env.GATEWAY_NATIVE_CALLER_TOOLS === "0" ? ["prompt"] : ["native-task", "prompt"],
   };
+  const recoveryFlags = {
+    generalFailoverDisabled: pool.strictOrder || !allowFailover,
+    quotaFailoverEnabled: pool.strictOrder
+      ? (allowFailover || pool.allowQuotaFailover || pool.allowAutomaticRecovery) : pool.allowQuotaFailover,
+    emptyResponseFailoverEnabled: !pool.strictOrder && pool.allowEmptyResponseFailover,
+    automaticRecoveryEnabled: !pool.strictOrder && pool.allowAutomaticRecovery,
+  };
   const overview = () => {
     const times = requests.map((r) => r.durationMs).sort((a, b) => a - b),
       quantile = (p) =>
@@ -519,10 +528,7 @@ export function createGateway({
       mode: "native-direct",
       toolProtocol: "prompt",
       routingCapabilities,
-      generalFailoverDisabled: !allowFailover,
-      quotaFailoverEnabled: pool.allowQuotaFailover,
-      emptyResponseFailoverEnabled: pool.allowEmptyResponseFailover,
-      automaticRecoveryEnabled: pool.allowAutomaticRecovery,
+      ...recoveryFlags,
       requestResumption: { enabled: allowAutomaticRecovery, ...resumption.snapshot() },
       trafficShaping: {
         queueEnabled: admission.enabled(),
@@ -608,7 +614,7 @@ export function createGateway({
       releaseGrant();
       throw preError;
     }
-    const queueWaitMsValue = grant?.queueWaitMs ?? 0;
+    let queueWaitMsValue = grant?.queueWaitMs ?? 0;
     const deadlineMs = settings.timeoutMs + 1000;
     const deadlineAt = Date.now() + deadlineMs;
     let hardDestroyTimer = null;
@@ -699,6 +705,15 @@ export function createGateway({
       const providerSelectionHint = publicRequest
         ? (provider.selectionHintFor?.(owner, canonical, identity.sessionId) ?? null)
         : null;
+      const boundAccountId = providerSelectionHint?.preferredAccountId ??
+        (pool.strictOrder && continuationPlan?.canHit
+          ? continuationCache.peekAccountId(owner, cachePartition, continuationPlan.prefixHash)
+          : null);
+      if (grant?.reservation?.boundAccountId && grant.reservation.boundAccountId !== boundAccountId) {
+        // A queued one-shot task expired or was consumed before dispatch.
+        // Do not silently replay it through a different provider/account.
+        throw fault("SESSION_ACCOUNT_UNAVAILABLE", 503);
+      }
       let winningUsedDelta = false;
       let winningSavedWireBytes = 0;
       let winningSeedGuard = null;
@@ -710,7 +725,7 @@ export function createGateway({
         } else if (continuationPlan.canHit) {
           const availableAccountIds = grant?.reservation?.accountId
             ? new Set([grant.reservation.accountId])
-            : new Set(pool.available(canonical.model, autoRoute).map((a) => a.id));
+            : new Set(pool.available(canonical.model, autoRoute, { boundAccountId }).map((a) => a.id));
           lease = continuationCache.acquireLease({
             owner,
             partition: cachePartition,
@@ -876,7 +891,19 @@ export function createGateway({
             reservation: grant?.reservation ?? null,
             deadlineAt,
             autoRoute,
-            preferredAccountId: providerSelectionHint?.preferredAccountId ?? lease?.accountId ?? null,
+            preferredAccountId: boundAccountId ?? lease?.accountId ?? null,
+            acquireOrderedSlot: pool.strictOrder && admission.enabled() ? async selectionHint => {
+              if (!admission.enabled()) return null;
+              const remaining = deadlineAt - Date.now();
+              if (remaining <= 0) throw fault("REQUEST_DEADLINE", 504);
+              const next = await admission.acquire({
+                model: canonical.model, selectionHint, accountOnly: true,
+                rawBytes: body.__promptBytes ?? 0, signal: controller.signal, maxWaitMs: remaining,
+              });
+              queueWaitMsValue += next.queueWaitMs;
+              if (queueWaitMsValue > 0 && !res.headersSent) res.setHeader("X-Gemini-Queue-Wait-Ms", String(queueWaitMsValue));
+              return next.reservation;
+            } : null,
           }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
@@ -1161,10 +1188,7 @@ export function createGateway({
           toolProtocol: "prompt",
           routingCapabilities,
           liveValidation: !allowFailover && !pool.allowQuotaFailover && !pool.allowEmptyResponseFailover && !pool.allowAutomaticRecovery,
-          generalFailoverDisabled: !allowFailover,
-          quotaFailoverEnabled: pool.allowQuotaFailover,
-          emptyResponseFailoverEnabled: pool.allowEmptyResponseFailover,
-          automaticRecoveryEnabled: pool.allowAutomaticRecovery,
+          ...recoveryFlags,
         });
       if (req.method === "GET" && p === "/ready")
         return json(
@@ -1590,6 +1614,7 @@ export function createGateway({
               null;
             const selectionHint = {
               ...baseHint, preferredAccountId, autoRoute: provider.autoRouteFor?.(canonical),
+              boundAccountId: providerHint?.preferredAccountId ?? cachedAccountId,
             };
             admissionGrant = await admission.acquire({
               model: canonical.model,

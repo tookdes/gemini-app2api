@@ -35,6 +35,7 @@ export const productTests = Object.freeze([
   'test/gateway-native-youtube.test.mjs',
   'test/gateway-onboarding.test.mjs',
   'test/gateway-optional-admin.test.mjs',
+  'test/gateway-ordered-routing.test.mjs',
   'test/gateway-output-recovery.test.mjs',
   'test/gateway-package-scripts.test.mjs',
   'test/gateway-pi-compat.test.mjs',

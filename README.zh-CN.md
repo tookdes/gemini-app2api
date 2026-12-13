@@ -154,6 +154,8 @@ curl -fsS http://127.0.0.1:18989/v1/chat/completions \
 <a id="quota-consumption"></a>
 ## 模型与配额
 
+**网关按账号顺序使用**：在私有 `.env` 中设置 `GATEWAY_ACCOUNT_ORDER='["acc_A","acc_B","acc_C"]'`，换成管理接口 `GET /admin/api/accounts` 返回的实际 ID，重启网关或重建 Compose 容器。新请求优先 A；A 并发满时排队（默认 60 秒，管理台已保存的设置优先），只有 Robin 确认该模型配额耗尽才轮到 B。普通 429、临时限速和 502 不切号；Web Agent 没有已验证的耗尽信号。取消此配置恢复原轮询策略。[续轮、复查与限制](docs/OPERATIONS.md#strict-account-order)
+
 | 模型别名 | 定位 | 原生模式 | 建议 `context_window` |
 |---|---|---:|---|
 | **`gemini-neon`** | Gemini 4 Neon 旗舰 Pro 深度推理与开发（`gemini-argon` 自动别名为此） | `PRO` (`3`) | `512,000` |

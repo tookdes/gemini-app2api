@@ -3,6 +3,7 @@ import http2 from "node:http2";
 import { TextDecoder } from "node:util";
 
 import { connectHttp2 } from "./outbound-proxy.mjs";
+import { quotaDowngradeCode } from "./quota-failover.mjs";
 import { safeNativeEvidence } from "./native-evidence.mjs";
 import {
   buildContinuationPlan,
@@ -620,7 +621,8 @@ function taskPhase(context, phase) {
 }
 
 class NativeTaskSession {
-  constructor(bridge, { accountId, owner, token, deviceId, desktopInfo, body, policy }) {
+  constructor(bridge, { accountId, owner, token, deviceId, desktopInfo, body, policy, strictAccountOrder }) {
+    this.strictAccountOrder = strictAccountOrder;
     this.bridge = bridge; this.accountId = accountId; this.owner = owner; this.token = token;
     this.deviceId = deviceId; this.desktopInfo = desktopInfo; this.body = body; this.policy = policy;
     this.turn = null; this.processNext = null; this.remote = null; this.remoteReady = null; this.remoteNext = null;
@@ -874,6 +876,7 @@ class NativeTaskSession {
       const status = this.turn?.getSafeStatus?.() ?? {};
       error.nativeEvidence ??= safeNativeEvidence({
         phase: this.completed || this.wireEnded ? "end" : "read",
+        downgradeReason: this.quotaReason,
         upstreamHttpStatus: this.endEvent?.httpStatus ?? status.httpStatus,
         grpcStatus: this.endEvent?.grpcStatus ?? status.grpcStatus,
         upstreamMessage: status.grpcMessage,
@@ -916,6 +919,10 @@ class NativeTaskSession {
           this.receivedBytes += event.bytes?.length ?? 0;
           const info = parseTaskProcessFrame(event.bytes);
           if (!info) continue;
+          if (this.strictAccountOrder && quotaDowngradeCode(info.downgradeReason)) {
+            this.quotaReason = info.downgradeReason;
+            throw taskError(quotaDowngradeCode(this.quotaReason), 429);
+          }
           if (info.conversationId) {
             if (this.conversationId && info.conversationId !== this.conversationId) throw taskError("NATIVE_TASK_CONVERSATION_CHANGED", 502, !this.handedOff);
             this.conversationId = info.conversationId;
@@ -1175,7 +1182,7 @@ export class NativeTaskBridge {
 
     const session = new NativeTaskSession(this, {
       accountId, owner: context.owner, token, deviceId: device.deviceId, desktopInfo: device.desktopInfo,
-      body, policy,
+      body, policy, strictAccountOrder: context.strictAccountOrder === true,
     });
     const abort = () => session.close();
     context.signal?.addEventListener("abort", abort, { once: true });
@@ -1189,7 +1196,7 @@ export class NativeTaskBridge {
     } catch (error) {
       session.close();
       if (!session.handedOff) {
-        error.nativeTaskFallbackSafe = !session.completed && !session.wireEnded && !context.signal?.aborted;
+        error.nativeTaskFallbackSafe = !session.quotaReason && !session.completed && !session.wireEnded && !context.signal?.aborted;
       }
       throw error;
     } finally {

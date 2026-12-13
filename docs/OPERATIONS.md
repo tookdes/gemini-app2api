@@ -123,6 +123,7 @@ Open `/admin/` → sign in → **Accounts** → **Google sign-in**, and complete
 | `GATEWAY_ALLOW_REMOTE=1` | Explicit opt-in required when binding non-loopback interfaces (`GATEWAY_PUBLIC_ORIGIN` also required) |
 | `GATEWAY_ALLOWED_PROBE_HOSTS` | Optional comma-separated `host[:port]` allowlist forwarded by `compose.yaml` for `/health` and `/ready` probes using unsupported hosts/IPs (e.g. cross-namespace `gateway.default`, custom cluster domains, or globally routed Pod IPs; omitted ports match any port) |
 | `GATEWAY_CALLBACK_HOST` / `GATEWAY_CALLBACK_PORT` | `127.0.0.1` / `18765` (OAuth loopback callback always redirects to `localhost:18765`) |
+| `GATEWAY_ACCOUNT_ORDER` | Optional JSON array of account IDs in [strict priority order](#strict-account-order); forwarded by Compose |
 | `GATEWAY_QUOTA_FAILOVER=1` | Traverse remaining eligible accounts (at most once each under the request deadline) on explicit `429` quota refusals; default off |
 | `GATEWAY_EMPTY_RESPONSE_FAILOVER=1` | Switch once to another eligible account on a verified empty upstream response; default off |
 | `GATEWAY_AUTOMATIC_RECOVERY=1` | Integrated quota + transport + verified-empty + tool-format recovery (up to `4` non-quota attempts across eligible accounts, plus `1` bounded same-account retry for single-account pools on non-quota/non-auth failures, within the original deadline); default off |
@@ -250,6 +251,21 @@ The **Accept Gemini ToS / 接受 Gemini 條款** switch next to **Google sign-in
 ## Deployment account routing allowlist
 
 `GATEWAY_ROUTING_ACCOUNT_IDS` accepts an optional JSON array of stored account IDs to restrict which accounts may serve `/v1/*` model traffic (omitted = all eligible accounts; `[]` = deny all model routing; invalid JSON/duplicates/empty strings fail closed at startup with `INVALID_ROUTING_ACCOUNT_IDS`). Excluded accounts remain visible in `/admin/` with a deployment-policy badge and still support manual admin inspection and read-only quota refresh without ever being borrowed for model routing.
+
+## Strict account order
+
+The normal Node gateway and Compose support an opt-in order. Find IDs in authenticated `GET /admin/api/accounts` (`accounts[].id`, not labels or email addresses). Replace the example IDs in the deployment's private `.env` and restart the process or recreate the container with the updated build:
+
+```dotenv
+GATEWAY_ACCOUNT_ORDER='["acc_A","acc_B","acc_C"]'
+GATEWAY_QUEUE_WAIT_MS=60000
+```
+
+- Omit `GATEWAY_ACCOUNT_ORDER` or use `round_robin` to restore the default policy. Empty, malformed, duplicate or invalid entries fail startup. Only listed IDs participate, intersected with `GATEWAY_ROUTING_ACCOUNT_IDS` if supplied to the process. Explicitly disabled accounts and accounts incompatible with the requested model/transport are skipped. A missing ID or broken login blocks at that rank instead of silently spending the next account.
+- For new requests, A remains first even with B and C idle. At two active turns on A, wait for A. The server defaults to a 60-second bounded wait in this mode; check **Settings → queueWaitMs** because stored overrides, even `0`, win. Disabled queue, full queue or timeout returns `429 GATEWAY_BUSY` rather than borrowing B. If A rejects a turn for confirmed quota exhaustion before output, that same request can try B under its existing deadline; when B is busy it waits for B, not C. No extra failover flag is needed. Live-validation mode without recovery disables in-request switching.
+- Only a verified Robin downgrade reason **2, 3 or 6** marks that account's canonical model exhausted on Robin (including Native Tasks). A bare HTTP 429, gRPC 8, low budget (8), transient failure, or 502 does not. **Web Agent has no verified hard-exhaustion signal here**: a Web 429 is returned, not used to switch. Account-level usage percentages and window timestamps cannot establish the affected model or transport. Strict order supersedes broad cross-account recovery and retry settings.
+- Confirmed holds are in memory, cleared on restart. A verified successful Robin account test started after a hold can clear it early. Otherwise after five minutes the next real request can try that rank again; this is a recheck, **not** a predicted reset or background probe. If all candidates are held, return 429. Valid existing session affinity is retained. A bound Web, pending tool or prefix-cache continuation stays with its original account or fails; committed output is never replayed across accounts.
+- `GET /ready` shows `routingPolicy.mode: "strict_order"` and a count, not IDs. Authenticated account data adds one-based `routingPriority` and `quotaHolds[]` with `model`, `transport` and `recheckAt` (Unix milliseconds).
 
 ## Compact daily console and real usage refresh
 

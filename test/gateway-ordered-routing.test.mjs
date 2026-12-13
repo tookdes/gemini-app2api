@@ -1,0 +1,218 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
+import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.mjs";
+import { AccountPool } from "../src/gateway/pool.mjs";
+import { ORDERED_QUOTA_RECHECK_MS } from "../src/gateway/ordered-routing.mjs";
+import { parseAccountOrder } from "../src/gateway/routing-policy.mjs";
+import { fixture, textFrame } from "./gateway-fixture.mjs";
+
+const order = ["acc-2", "acc-0", "acc-1"];
+const [A, B, C] = order;
+const model = "gemini-neon";
+const req = { owner: "owner", model };
+const exhausted = (reason = 6) => Object.assign(Error("fixture quota"), {
+  code: "NATIVE_QUOTA_EXHAUSTED", status: 429, nativeEvidence: { downgradeReason: reason },
+});
+function poolFor(t, options = {}) {
+  const accounts = [...order].sort().map(id => ({
+    id, enabled: true, status: "ready", authenticationStatus: "signed_in", providerMode: "robin",
+  }));
+  const pool = new AccountPool({ list: () => accounts }, { accountOrder: order, ...options });
+  t.after(() => pool.close());
+  return { pool, accounts };
+}
+const chosen = async id => id;
+const downgrade = reason => m(1003, m(1, Buffer.concat([v(9, 1), v(11, 1), v(31, reason), v(41, 6)])));
+const send = f => f.api("/v1/responses", { method: "POST", body: { model, input: "Fixture" } });
+async function until(fn) {
+  const end = Date.now() + 2000;
+  while (!fn() && Date.now() < end) await sleep(5);
+  assert.ok(fn());
+}
+
+test("order is explicitly enabled, copied and distinct from the old allowlist", async t => {
+  assert.equal(parseAccountOrder(), null);
+  assert.equal(parseAccountOrder("round_robin"), null);
+  assert.deepEqual(parseAccountOrder(JSON.stringify(order)), order);
+  for (const bad of ["", "[]", "null", "{}", '["A","A"]', '["a",1]', '[" "]']) {
+    assert.throws(() => parseAccountOrder(bad), { code: "INVALID_ACCOUNT_ORDER" });
+  }
+  const list = [...order];
+  const { pool } = poolFor(t, { accountOrder: list, routingAccountIds: [C, B] });
+  list.reverse();
+  assert.equal(pool.routingAllowed(A), false);
+  assert.deepEqual(pool.routingPolicy(), { mode: "strict_order", configuredAccountCount: 2 });
+  for (let n = 0; n < 5; n++) assert.equal((await pool.run(req, chosen)).accountId, B);
+  const plain = poolFor(t, { accountOrder: null, routingAccountIds: [C, B] }).pool;
+  assert.deepEqual((await Promise.all([plain.run(req, chosen), plain.run(req, chosen)])).map(x => x.accountId), [B, C]);
+});
+
+test("missing or broken accounts block routing; explicit disable and incompatible provider may skip", async t => {
+  const { pool, accounts } = poolFor(t);
+  const a = accounts.find(x => x.id === A);
+  a.status = "auth_error";
+  await assert.rejects(pool.run(req, chosen), { code: "ORDERED_ACCOUNT_NOT_READY" });
+  a.enabled = false;
+  assert.equal((await pool.run(req, chosen)).accountId, B);
+  a.enabled = true; a.status = "ready"; a.providerMode = "web-agent";
+  assert.equal((await pool.run({ ...req, autoRoute: "robin-only" }, chosen)).accountId, B);
+  accounts.splice(accounts.indexOf(a), 1);
+  await assert.rejects(pool.run(req, chosen), { code: "ORDERED_ACCOUNT_MISSING" });
+});
+
+test("one request traverses A/B/C on proven exhaustion, skips held accounts, then rechecks without rotating sticky sessions", async t => {
+  let now = 1700000000000;
+  const { pool } = poolFor(t, { now: () => now });
+  const seen = [];
+  const session = { ...req, sessionId: "sticky" };
+  const answer = await pool.run(session, async id => {
+    seen.push(id);
+    if (id !== C) throw exhausted(id === A ? 2 : 3);
+    return id;
+  });
+  assert.equal(answer.accountId, C);
+  assert.deepEqual(seen, order);
+  assert.equal((await pool.run(req, chosen)).accountId, C);
+  assert.equal((await pool.run({ ...req, model: "gemini-hydrogen" }, chosen)).accountId, A);
+  now += ORDERED_QUOTA_RECHECK_MS;
+  assert.equal((await pool.run(req, chosen)).accountId, A);
+  assert.equal((await pool.run(session, chosen)).accountId, C);
+  await assert.rejects(pool.run(req, async () => { throw exhausted(); }), { code: "NATIVE_QUOTA_EXHAUSTED" });
+  await assert.rejects(pool.run(req, chosen), { code: "NATIVE_QUOTA_EXHAUSTED", status: 429 });
+  assert.ok(pool.snapshotAccounts().every(a => a.inFlight === 0 && a.quotaHolds.length === 1));
+  await pool.runTest(A, { model }, () => ({ model, resolvedModeCategory: 3, attribution: "Used 4 Neon High model" }));
+  assert.equal((await pool.run(req, chosen)).accountId, A);
+});
+
+test("no spill on throttle, HTTP/gRPC rate codes, low budget, auth, empty and upstream failures despite recovery flags", async t => {
+  const { pool } = poolFor(t, { allowAutomaticRecovery: true, allowQuotaFailover: true, allowEmptyResponseFailover: true });
+  for (const failure of [
+    { code: "NATIVE_QUOTA_EXHAUSTED", status: 429, grpcStatus: 8 },
+    { code: "NATIVE_RATE_LIMITED", status: 429 },
+    { code: "NATIVE_QUOTA_INSUFFICIENT", status: 429, nativeEvidence: { downgradeReason: 8 } },
+    { code: "NATIVE_PERMISSION_OR_AUTH", status: 401 },
+    { code: "NATIVE_CONNECTION_FAILED", status: 502, shortOutput: true },
+    { code: "EMPTY_NATIVE_RESPONSE", status: 502 },
+    { ...exhausted(), providerMode: "web-agent" },
+  ]) {
+    const seen = [];
+    await assert.rejects(pool.run(req, async id => { seen.push(id); throw failure; }), { code: failure.code });
+    assert.deepEqual(seen, [A]);
+    assert.equal((await pool.run(req, chosen)).accountId, A);
+  }
+});
+
+test("bound turns or published output cannot be replayed across accounts; stale reservation is released", async t => {
+  for (const bound of [true, false]) {
+    const { pool } = poolFor(t);
+    const reservation = pool.reserveSlot(model);
+    const seen = [];
+    await assert.rejects(pool.run({ ...req, preferredAccountId: bound ? A : null }, async id => {
+      seen.push(id); throw Object.assign(exhausted(), { responseStarted: !bound });
+    }), { code: "NATIVE_QUOTA_EXHAUSTED" });
+    assert.deepEqual(seen, [A]);
+    await assert.rejects(pool.run({ ...req, preferredAccountId: A }, chosen), { status: 429 });
+    assert.equal((await pool.run({ ...req, reservation }, chosen)).accountId, B);
+    assert.equal(pool.stats(A).inFlight, 0);
+    assert.equal(pool.stats(B).inFlight, 0);
+    assert.equal((await pool.run({ ...req, preferredAccountId: C }, chosen)).accountId, C);
+  }
+});
+
+test("strict mode without a queue returns busy instead of using the next account", async t => {
+  const { pool } = poolFor(t);
+  const slots = [pool.reserveSlot(model), pool.reserveSlot(model)];
+  assert.equal(pool.reserveSlot(model), null);
+  await assert.rejects(pool.run(req, chosen), { status: 429, code: "GATEWAY_BUSY" });
+  for (const slot of slots) slot.release();
+  assert.equal((await pool.run(req, chosen)).accountId, A);
+});
+
+test("HTTP: busy primary queues; an exhausted A waits for busy B under maxConcurrent=1 without spilling to C", async t => {
+  const f = await fixture({ accountCount: 3, accountOrder: order, queueWaitMs: 3000 });
+  t.after(f.close);
+  f.store.data.settings.maxConcurrent = 1;
+  const pool = f.app.pool;
+  const slots = [pool.reserveSlot(model), pool.reserveSlot(model)];
+  const bSlots = [0, 1].map(() => pool.reserveSlot(model, { boundAccountId: B }));
+  const attempts = [];
+  const original = f.app.provider.runTurn.bind(f.app.provider);
+  f.app.provider.runTurn = (id, ...args) => { attempts.push(id); return original(id, ...args); };
+  let i = 0;
+  f.robin.openTurn = () => ({
+    events: (async function* () {
+      yield { type: "frame", bytes: ++i === 1 ? downgrade(6) : textFrame("recovered") };
+      yield { type: "end", grpcStatus: 0, httpStatus: 200 };
+    })(), cancel() {},
+  });
+  const response = send(f);
+  await until(() => f.app.overview().metrics.queued === 1);
+  assert.deepEqual(attempts, []);
+  slots[0].release();
+  await until(() => attempts.length === 1 && f.app.overview().metrics.queued === 1);
+  assert.deepEqual(attempts, [A]);
+  assert.equal(f.app.overview().metrics.active, 1);
+  bSlots[0].release();
+  const r = await response;
+  const result = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(result));
+  assert.equal(r.headers.get("x-gemini-failover-reason"), "quota");
+  assert.deepEqual(attempts, [A, B]);
+  slots[1].release(); bSlots[1].release();
+  const next = await send(f); await next.text();
+  assert.equal(next.status, 200);
+  assert.deepEqual(attempts, [A, B, B]);
+  assert.equal(f.app.overview().metrics.active, 0);
+  assert.equal(f.app.overview().trafficShaping.queuedBytes, 0);
+  const data = (await (await f.admin("accounts")).json()).accounts;
+  assert.equal(data.find(a => a.id === A).quotaHolds[0].model, model);
+  assert.equal(data.find(a => a.id === B).routingPriority, 2);
+  assert.ok(data.every(a => !a.inFlight));
+});
+
+test("HTTP: provider continuation waits for its account, and queue timeout never spills", async t => {
+  const f = await fixture({ accountCount: 3, accountOrder: order, queueWaitMs: 150 });
+  t.after(f.close);
+  f.app.provider.selectionHintFor = () => ({ preferredAccountId: B });
+  const slots = [0, 1].map(() => f.app.pool.reserveSlot(model, { boundAccountId: B }));
+  const timeout = await send(f);
+  assert.equal(timeout.status, 429);
+  assert.equal((await timeout.json()).error.code, "GATEWAY_BUSY");
+  assert.equal(f.seen.length, 0);
+  for (const slot of slots) slot.release();
+  const next = await send(f); await next.text();
+  assert.equal(next.status, 200);
+  assert.equal(f.app.overview().requests[0].accountId, B);
+});
+
+test("Auto keeps the same model's Web and Robin quota scopes separate", async t => {
+  const { pool, accounts } = poolFor(t);
+  for (const a of accounts) a.providerMode = "auto";
+  const turn = { ...req, autoRoute: "robin" };
+  assert.equal((await pool.run(turn, async id => {
+    if (id === A) throw exhausted();
+    return id;
+  })).accountId, B);
+  assert.equal((await pool.run({ ...req, autoRoute: "web-agent" }, chosen)).accountId, A);
+  assert.equal((await pool.run(turn, chosen)).accountId, B);
+});
+
+test("HTTP: a provider binding lost in the queue is not silently replayed on another account", async t => {
+  const f = await fixture({ accountCount: 3, accountOrder: order, queueWaitMs: 2000 });
+  t.after(f.close);
+  const pool = f.app.pool;
+  f.app.provider.selectionHintFor = () => ({ preferredAccountId: B });
+  const slots = [0, 1].map(() => pool.reserveSlot(model, { boundAccountId: B }));
+  const pending = send(f);
+  await until(() => f.app.overview().metrics.queued === 1);
+  f.app.provider.selectionHintFor = () => null;
+  slots[0].release();
+  const result = await pending;
+  assert.equal(result.status, 503);
+  assert.equal((await result.json()).error.code, "SESSION_ACCOUNT_UNAVAILABLE");
+  assert.equal(f.seen.length, 0);
+  slots[1].release();
+  assert.equal(pool.stats(B).inFlight, 0);
+  assert.equal(f.app.overview().metrics.active, 0);
+});

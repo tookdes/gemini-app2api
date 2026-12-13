@@ -500,3 +500,34 @@ test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even
   assert.equal(failSignal, null);
   assert.equal(fs.existsSync(path.join(badDir, 'runtime.lock')), false);
 });
+
+test("strict account order is opt-in at startup and uses a bounded queue unless overridden", async t => {
+  const directory = state(t);
+  const store = new StateStore({ directory, adminPassword: password });
+  store.data.accounts = ["acc-0", "acc-1"].map(id => ({
+    id, label: "Fixture", enabled: true, status: "ready", refreshToken: "synthetic-refresh",
+  }));
+  store.save();
+  const before = fs.readFileSync(path.join(directory, "state.json"));
+  for (const [override, wait] of [[{}, 60000], [{ GATEWAY_QUEUE_WAIT_MS: "0" }, 0]]) {
+    const running = await launch(t, directory, { GATEWAY_ACCOUNT_ORDER: '["acc-1","acc-0"]', ...override });
+    const { origin } = running.event;
+    const ready = await (await fetch(origin + "/ready")).json();
+    assert.deepEqual(ready.routingPolicy, { mode: "strict_order", configuredAccountCount: 2 });
+    assert.equal(ready.eligibleAccounts, 1);
+    assert.ok(!JSON.stringify(ready).includes("acc-1"));
+    const login = await fetch(origin + "/admin/api/login", {
+      method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify({ password }),
+    });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    await login.text();
+    const settings = await (await fetch(origin + "/admin/api/settings", { headers: { Cookie: cookie } })).json();
+    assert.equal(settings.queueWaitMs, wait);
+    running.child.kill("SIGTERM");
+    await running.exited;
+  }
+  const bad = await launch(t, directory, { GATEWAY_ACCOUNT_ORDER: '["acc-1","acc-1"]' });
+  assert.equal((await bad.exited)[0], 1);
+  assert.equal(JSON.parse(bad.errors.trim()).code, "INVALID_ACCOUNT_ORDER");
+  assert.deepEqual(fs.readFileSync(path.join(directory, "state.json")), before);
+});

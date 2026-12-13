@@ -63,23 +63,24 @@ try {
   if (process.env.PORT !== undefined) settings.port = Number(process.env.PORT);
   validateSettings(settings);
   const external = !["127.0.0.1", "::1"].includes(settings.host);
+  function parseConfiguredOrigin(value, code) {
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      throw fault(code);
+    }
+    if (!["http:", "https:"].includes(url.protocol) ||
+        url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+      throw fault(code);
+    return url;
+  }
+  const adminOrigin = process.env.GATEWAY_ADMIN_ORIGIN
+    ? parseConfiguredOrigin(process.env.GATEWAY_ADMIN_ORIGIN, "INVALID_ADMIN_ORIGIN")
+    : null;
   let publicOrigin = process.env.GATEWAY_PUBLIC_ORIGIN ?? null;
   if (publicOrigin) {
-    let u;
-    try {
-      u = new URL(publicOrigin);
-    } catch {
-      throw fault("INVALID_PUBLIC_ORIGIN");
-    }
-    if (
-      !["http:", "https:"].includes(u.protocol) ||
-      u.username ||
-      u.password ||
-      u.pathname !== "/" ||
-      u.search ||
-      u.hash
-    )
-      throw fault("INVALID_PUBLIC_ORIGIN");
+    const u = parseConfiguredOrigin(publicOrigin, "INVALID_PUBLIC_ORIGIN");
     if (
       u.protocol === "http:" &&
       !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)
@@ -91,7 +92,7 @@ try {
     throw fault("EXPLICIT_REMOTE_CONFIGURATION_REQUIRED");
   if (
     !process.env.GATEWAY_ADMIN_PASSWORD &&
-    (external ||
+    (external || adminOrigin ||
       (publicOrigin &&
         !["127.0.0.1", "localhost", "[::1]"].includes(
           new URL(publicOrigin).hostname,
@@ -122,7 +123,8 @@ try {
   app = createGateway({
     store,
     publicOrigin,
-    secureCookies: publicOrigin?.startsWith("https:") ?? false,
+    adminOrigin: adminOrigin?.origin,
+    secureCookies: (adminOrigin?.origin ?? publicOrigin)?.startsWith("https:") ?? false,
     allowFailover: process.env.GATEWAY_LIVE_VALIDATION !== "1",
     allowQuotaFailover: quotaFailover === "1",
     allowEmptyResponseFailover: emptyFailover === "1",

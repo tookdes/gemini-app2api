@@ -339,6 +339,7 @@ export function createGateway({
   probeHosts = null,
   secureCookies = false,
   publicOrigin = null,
+  adminOrigin = null,
   callbackPort = 18765,
   callbackHost = "127.0.0.1",
   keepaliveHeadersDelayMs = 45000,
@@ -462,6 +463,7 @@ export function createGateway({
   const quotaRefreshJobs = new QuotaRefreshJobs(accounts, {
     onComplete: job => auditEvent('quota.batch.' + job.status, job.id),
   });
+  const configuredAdminOrigin = adminOrigin ? new URL(adminOrigin) : null;
   const security = new Security(store, { secureCookies });
   const resumption = new RequestResumption({ maxEntries: Math.min(64, store.settings().maxSessions) });
   const nativeDiagnostic = new NativeDiagnostic(store.directory);
@@ -1087,23 +1089,31 @@ export function createGateway({
       const adminAllowedHostnames = new Set(
         expectedIsLoopbackHttp ? loopbackHosts : [expectedHostname],
       );
-      const isAdminHost =
+      const isPublicHost =
         adminAllowedHostnames.has(parsedHost.hostname) &&
         (parsedHost.port || defaultPort) === expectedPort;
       const originPortSuffix =
         expectedPort === defaultPort ? "" : `:${expectedPort}`;
-      const adminAllowedOrigins = new Set(
+      const publicAllowedOrigins = new Set(
         expectedIsLoopbackHttp
           ? loopbackHosts.map((h) => `http://${h}${originPortSuffix}`)
           : [expected.origin],
       );
+      const adminDefaultPort = configuredAdminOrigin?.protocol === "https:" ? "443" : "80";
+      const isAdminHost = configuredAdminOrigin
+        ? parsedHost.hostname === configuredAdminOrigin.hostname &&
+          (parsedHost.port || adminDefaultPort) === (configuredAdminOrigin.port || adminDefaultPort)
+        : isPublicHost;
+      const adminAllowedOrigins = configuredAdminOrigin
+        ? new Set([configuredAdminOrigin.origin])
+        : publicAllowedOrigins;
       const p = url.pathname;
       const isApiRoute = p.startsWith("/v1/") || p === "/mcp";
       const isProbeRoute =
         req.method === "GET" && (p === "/health" || p === "/ready");
       if (isProbeRoute) {
         if (
-          !isAdminHost &&
+          !isPublicHost &&
           !isInternalProbeHost(parsedHost, normalizedProbeHosts)
         )
           throw fault("HOST_REJECTED", 403);
@@ -1587,7 +1597,7 @@ export function createGateway({
         // DNS-rebinding defense per MCP Streamable HTTP spec: allow absent Origin
         // (native CLI/HTTP clients), reject untrusted browser Origins.
         const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-        if (originHeader && !adminAllowedOrigins.has(originHeader)) {
+        if (originHeader && !publicAllowedOrigins.has(originHeader)) {
           throw fault("ORIGIN_REJECTED", 403);
         }
         const owner = security.apiOwner(req);
@@ -1844,7 +1854,7 @@ export function createGateway({
         const loopbacks = ["127.0.0.1", "::1", "localhost"];
         let originUrl = null;
         try { originUrl = publicOrigin ? new URL(publicOrigin) : null; } catch { throw fault("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503); }
-        if (!loopbacks.includes(host) || (originUrl && (!["http:", "https:"].includes(originUrl.protocol) || ![...loopbacks, "[::1]"].includes(originUrl.hostname))))
+        if (configuredAdminOrigin || !loopbacks.includes(host) || (originUrl && (!["http:", "https:"].includes(originUrl.protocol) || ![...loopbacks, "[::1]"].includes(originUrl.hostname))))
           throw fault("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503);
       }
       await new Promise((resolve, reject) => {

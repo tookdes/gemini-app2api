@@ -4,10 +4,7 @@ services:
     init: true
     restart: unless-stopped
     ports:
-      - target: 18989
-        published: "${GATEWAY_PUBLISHED_PORT:-18989}"
-        host_ip: "${GATEWAY_PUBLISHED_HOST:-127.0.0.1}"
-        protocol: tcp
+      - "127.0.0.1:${GATEWAY_PUBLISHED_PORT:-18989}:18989"
       - "127.0.0.1:18765:18765"
     environment:
       GATEWAY_HOST: "0.0.0.0"
@@ -15,6 +12,7 @@ services:
       GATEWAY_ALLOW_REMOTE: "1"
       GATEWAY_ADMIN_PASSWORD: ${GATEWAY_ADMIN_PASSWORD:?Set GATEWAY_ADMIN_PASSWORD in untracked .env for the non-loopback container bind}
       GATEWAY_PUBLIC_ORIGIN: "${GATEWAY_PUBLIC_ORIGIN:-http://127.0.0.1:${GATEWAY_PUBLISHED_PORT:-18989}}"
+      GATEWAY_ADMIN_ORIGIN: "${GATEWAY_ADMIN_ORIGIN:-}"
       GATEWAY_ALLOWED_PROBE_HOSTS: "${GATEWAY_ALLOWED_PROBE_HOSTS:-}"
       GATEWAY_NATIVE_YOUTUBE: "${GATEWAY_NATIVE_YOUTUBE:-}"
       GATEWAY_PREFIX_CACHE: "${GATEWAY_PREFIX_CACHE:-}"

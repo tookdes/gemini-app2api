@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import http from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
@@ -97,6 +98,8 @@ test("real product entry starts on loopback, readiness fails without accounts, p
 test("invalid port, public HTTP, short password and passwordless remote bind fail safely", async (t) => {
   for (const [overrides, expected] of [
     [{ PORT: "invalid" }, "INVALID_SETTINGS"],
+    [{ GATEWAY_ADMIN_ORIGIN: "http://100.64.0.10:50123/admin/" }, "INVALID_ADMIN_ORIGIN"],
+    [{ GATEWAY_ADMIN_ORIGIN: "http://100.64.0.10:50123", GATEWAY_ADMIN_PASSWORD: "" }, "ADMIN_PASSWORD_REQUIRED_FOR_REMOTE"],
     [
       {
         GATEWAY_HOST: "0.0.0.0",
@@ -122,6 +125,62 @@ test("invalid port, public HTTP, short password and passwordless remote bind fai
     assert.equal(JSON.parse(running.errors.trim()).code, expected);
     assert.equal(running.event, null);
   }
+});
+test("real entry accepts an exact remote HTTP Admin origin without changing API, MCP or probe access", async (t) => {
+  const reservation = net.createServer();
+  reservation.listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const port = reservation.address().port;
+  await new Promise((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+  const adminHost = "100.64.0.10:" + port;
+  const adminOrigin = "http://" + adminHost;
+  const publicHost = "127.0.0.1:" + port;
+  const running = await launch(t, state(t), {
+    PORT: String(port),
+    GATEWAY_PUBLIC_ORIGIN: "http://" + publicHost,
+    GATEWAY_ADMIN_ORIGIN: adminOrigin,
+  });
+  assert.equal(running.event?.event, "gateway.started");
+  const request = (path, {host = adminHost, method = "GET", headers = {}, payload} = {}) =>
+    new Promise((resolve, reject) => {
+      const req = http.request({host: "127.0.0.1", port, path, method, headers: {Host: host, ...headers}}, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => body += chunk);
+        res.on("end", () => resolve({status: res.statusCode, headers: res.headers, body}));
+        res.on("error", reject);
+      });
+      req.setTimeout(2000, () => req.destroy(new Error("request timeout")));
+      req.on("error", reject);
+      req.end(payload);
+    });
+  assert.equal((await request("/admin/")).status, 200);
+  assert.equal((await request("/admin/", {host: publicHost})).status, 403);
+  assert.equal((await request("/admin/", {host: "100.64.0.10:1"})).status, 403);
+  assert.equal((await request("/admin/api/session")).status, 401);
+  assert.equal((await request("/health", {host: publicHost})).status, 200);
+  assert.equal((await request("/v1/models", {host: "api.other.test"})).status, 401);
+  const mcp = await request("/mcp", {headers: {Origin: adminOrigin}, method: "POST"});
+  assert.equal(mcp.status, 403);
+  assert.equal(JSON.parse(mcp.body).error.code, "ORIGIN_REJECTED");
+  const login = (origin) => request("/admin/api/login", {
+    method: "POST",
+    headers: {Origin: origin, "Content-Type": "application/json"},
+    payload: JSON.stringify({password}),
+  });
+  assert.equal((await login("http://evil.invalid")).status, 403);
+  const signedIn = await login(adminOrigin);
+  assert.equal(signedIn.status, 200);
+  const cookie = signedIn.headers["set-cookie"][0];
+  assert.match(cookie, /HttpOnly; SameSite=Strict/);
+  assert.doesNotMatch(cookie, /; Secure/);
+  const headers = {Cookie: cookie.split(";")[0], Origin: adminOrigin};
+  assert.equal((await request("/admin/api/session", {headers})).status, 200);
+  assert.equal((await request("/admin/api/logout", {method: "POST", headers})).status, 403);
+  headers["X-CSRF-Token"] = JSON.parse(signedIn.body).csrf;
+  assert.equal((await request("/admin/api/logout", {method: "POST", headers})).status, 200);
+  running.child.kill("SIGTERM");
+  assert.deepEqual(await running.exited, [0, null]);
 });
 test("occupied port exits nonzero and removes only its own state lock", async (t) => {
   const server = net.createServer();

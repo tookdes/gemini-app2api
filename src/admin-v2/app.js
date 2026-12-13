@@ -1444,7 +1444,7 @@ function renderAccountDrawer() {
       definition([
         [L('Account ID', '帳戶識別碼'), mono(a.id)],
         [L('Authentication', '登入驗證'), t(a.authenticationStatus || 'unknown')],
-        [L('Provider mode', '供應商模式', 'Provider 模式'), badge(a.providerMode === 'web-agent' ? 'Web Agent' : 'Robin', a.providerMode === 'web-agent' ? 'violet' : 'teal')],
+        [L('Provider mode', '供應商模式', 'Provider 模式'), badge(a.providerMode === 'robin' ? 'Robin' : a.providerMode === 'web-agent' ? 'Web Agent' : 'Auto', a.providerMode === 'robin' ? 'teal' : 'violet')],
         [t('status'), accountStatus(a)],
         [L('Request routing', '請求路由'), routingLabel],
         [L('Requests / failures / in flight', '請求／失敗／執行中'), `${a.requests ?? '—'} / ${a.failures ?? '—'} / ${a.inFlight ?? '—'}`],
@@ -1453,11 +1453,8 @@ function renderAccountDrawer() {
       el('div', { id: `drawer-raw-paths-${a.id}` }, accountRawRowIdentities(a))),
     el('section', { class: 'drawer-section', 'data-provider-settings': a.id },
       el('h3', { class: 'drawer-section-title' }, L('Provider Transport', '供應商傳輸', 'Provider 传输')),
-      el('p', { class: 'help' }, L('Robin uses the existing OAuth native transport. Web Agent uses this same account identity with the matching Gemini Web /u/N login slot.', 'Robin 使用現有 OAuth 原生傳輸；Web Agent 會沿用同一帳戶身份，對應 Gemini Web 的 /u/N 登入槽位。', 'Robin 使用现有 OAuth 原生传输；Web Agent 沿用同一账号身份，对应 Gemini Web 的 /u/N 登录槽位。')),
-      el('label', {}, L('Mode', '模式'), select(`account-provider-${a.id}`, [['robin', 'Robin'], ['web-agent', 'Web Agent']], a.providerMode || 'robin', value => setAccountProviderMode(a, value))),
-      a.providerMode === 'web-agent' && el('label', {}, L('Web authuser slot', 'Web authuser 槽位', 'Web authuser 槽位'),
-        el('input', { id: `account-web-authuser-${a.id}`, inputmode: 'numeric', pattern: '[0-9]{1,3}', placeholder: L('Auto match', '自動配對', '自动匹配'), value: a.webAgentAuthuser ?? '', onChange: event => setAccountWebAuthuser(a, event.target.value) }),
-        el('small', { class: 'help' }, L('Leave blank to match the OAuth account to Gemini Web by Google subject / email. Set 0, 1, 2… only when auto-match is ambiguous.', '留空會用 Google subject／電郵自動配對；只有自動配對不明確時才指定 0、1、2…', '留空会用 Google subject / 邮箱自动匹配；只有自动匹配不明确时才指定 0、1、2…')))),
+      el('p', { class: 'help' }, L('Auto uses Web Agent for text and caller tools, while media and native search/YouTube stay on Robin. Web Agent derives its web session directly from this account\'s saved Gemini Desktop refresh token; no second sign-in or agx cookie is needed.', 'Auto 會把文字與呼叫端工具送到 Web Agent，媒體與原生搜尋／YouTube 仍走 Robin。Web Agent 直接由此帳戶已儲存的 Gemini Desktop refresh token 派生網頁登入態，不需要第二次登入或 agx Cookie。', 'Auto 会把文本与调用端工具送到 Web Agent，媒体与原生搜索 / YouTube 仍走 Robin。Web Agent 直接由此账号已保存的 Gemini Desktop refresh token 派生网页登录态，不需要第二次登录或 agx Cookie。')),
+      el('label', {}, L('Mode', '模式'), select(`account-provider-${a.id}`, [['auto', L('Auto (Web Agent first)', 'Auto（優先 Web Agent）', 'Auto（优先 Web Agent）')], ['web-agent', 'Web Agent'], ['robin', 'Robin']], a.providerMode || 'auto', value => setAccountProviderMode(a, value)))),
     accountQuotaView(a),
     accountSubscriptionView(a),
     el('section', { class: 'account-models', id: `account-models-${a.id}`, tabindex: '-1' }, el('h3', {}, L('Model Access & Verification', '模型存取與驗證')), accountModelStates(a)),
@@ -1896,15 +1893,8 @@ async function patchAccountProvider(a, patch) {
   }
 }
 function setAccountProviderMode(a, providerMode) {
-  if (!['robin', 'web-agent'].includes(providerMode) || providerMode === (a.providerMode || 'robin')) return;
+  if (!['auto', 'robin', 'web-agent'].includes(providerMode) || providerMode === (a.providerMode || 'auto')) return;
   return patchAccountProvider(a, { providerMode });
-}
-function setAccountWebAuthuser(a, raw) {
-  const value = String(raw ?? '').trim();
-  if (value && !/^\d{1,3}$/.test(value)) { toast(L('authuser must be 0-999 or blank.', 'authuser 必須為 0-999 或留空。', 'authuser 必须为 0-999 或留空。')); return; }
-  const next = value || null;
-  if ((a.webAgentAuthuser ?? null) === next) return;
-  return patchAccountProvider(a, { webAgentAuthuser: next });
 }
 function toggleAccount(a) {
   if (S.actionBusy) return;

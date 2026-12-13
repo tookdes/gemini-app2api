@@ -1,9 +1,6 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import {
-  CANONICAL_BUILT, NATIVE_MODELS, buildCanonicalPrompt,
+  CANONICAL_BUILT, CANONICAL_IMAGE_COUNT, NATIVE_MODELS, buildCanonicalPrompt,
   canonicalModel, normalizeChatRequest,
 } from "../openai-contract.mjs";
 import {
@@ -14,6 +11,7 @@ import { buildContinuationPlan } from "./continuation-cache.mjs";
 import { validateStructuredOutputText } from "./structured-output.mjs";
 import { softErrorReason } from "./soft-error.mjs";
 import { safeNativeEvidence } from "./native-evidence.mjs";
+import { WebAgentCredentialManager } from "./web-agent-auth.mjs";
 
 /*
  * Gemini Web Agent transport. The request shape and x-goog extension header are
@@ -59,48 +57,6 @@ export function buildWebAgentExtensionHeader(o={}){
   a.push(st(28,o.timezone||"UTC"));
   return Buffer.concat(a).toString("base64");
 }
-function normalizeCookie(raw){
-  const m=new Map();
-  for(const p of String(raw||"").split(";")){
-    const i=p.indexOf("="); if(i<=0)continue;
-    const k=p.slice(0,i).trim(),v=p.slice(i+1).trim();
-    if(/^[A-Za-z0-9_.-]+$/.test(k))m.set(k,v);
-  }
-  return [...m].map(([k,v])=>k+"="+v).join("; ");
-}
-function readSafe(file){
-  try{
-    const s=fs.lstatSync(file);
-    if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>4*1024*1024)fail("WEB_AGENT_CREDENTIAL_UNSAFE",503);
-    return fs.readFileSync(file,"utf8");
-  }catch(e){
-    if(e?.code==="ENOENT")return "";
-    if(e?.code)fail("WEB_AGENT_CREDENTIAL_UNREADABLE",503);
-    throw e;
-  }
-}
-function agxHome(){
-  if(process.env.AGX_HOME)return path.resolve(process.env.AGX_HOME);
-  return path.join(process.env.XDG_CONFIG_HOME||path.join(os.homedir(),".config"),"agx");
-}
-export class WebAgentCredentialSource{
-  snapshot(){
-    const home=agxHome();
-    const cf=process.env.GATEWAY_WEB_AGENT_COOKIE_FILE||path.join(home,"cookie.txt");
-    const sf=process.env.GATEWAY_WEB_AGENT_STATE_FILE||path.join(home,"session_state.json");
-    let state={};
-    const txt=readSafe(sf);
-    if(txt){ try{ state=JSON.parse(txt); }catch{ fail("WEB_AGENT_STATE_INVALID",503); } }
-    return {
-      cookie:normalizeCookie(process.env.GATEWAY_WEB_AGENT_COOKIE||process.env.GEMINI_WEB_COOKIE||readSafe(cf)),
-      rpc:String(state.rpc_prefix||RPC), bl:String(state.bl||BL),
-      authuser:String(state.authuser||"0"),
-      availableModels:Array.isArray(state.available_models)?state.available_models:[],
-      routingVariantId:String(state.routing_variant_id||""),
-    };
-  }
-  configured(){ try{return Boolean(this.snapshot().cookie);}catch{return false;} }
-}
 function xssi(s){ s=String(s||"").trimStart(); if(!s.startsWith(")]}'"))return s; const i=s.indexOf("\n"); return i<0?"":s.slice(i+1); }
 export class GraphQLArrayStreamParser{
   constructor(){this.buf="";}
@@ -130,83 +86,49 @@ function parseWiz(html){
   return null;
 }
 async function readText(r,limit=8*1024*1024){ const v=await r.text(); if(Buffer.byteLength(v)>limit)fail("RESPONSE_TOO_LARGE"); return v; }
-function modeId(models,name){
-  const en=MODE[name]?.[0],a=(models||[]).filter(x=>x?.mode_category===en&&typeof x.id==="string");
-  return a.length===1?a[0].id:"";
-}
-function accountEmailHint(account){
-  const label=typeof account?.label==="string"?account.label.trim().toLowerCase():"";
-  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(label)?label:"";
-}
 function normalizeRpc(raw){
   const s=String(raw||"").trim().replace(/\/+$/,"");
   const i=s.indexOf("/_/BardChatUi");
   return i>=0?s.slice(0,i)+"/_/BardChatUi":RPC;
 }
 export class WebAgentTransport{
-  constructor({credentialSource=new WebAgentCredentialSource(),fetchImpl=globalThis.fetch,maxAuthuser=15}={}){this.c=credentialSource;this.fetch=fetchImpl;this.maxAuthuser=maxAuthuser;this.ck="";this.slots=new Map();}
-  isConfigured(){return this.c.configured();}
-  #resetIfCookieChanged(cookie){ if(this.ck===cookie)return;this.ck=cookie;this.slots.clear(); }
-  async #page(base,authuser,signal){
-    const au=String(authuser||"0");
-    const prefix=au!=="0"?"/u/"+au:"";
-    let r;
-    try{r=await this.fetch(ORIGIN+prefix+"/agent",{headers:{Cookie:base.cookie,Accept:"text/html"},redirect:"follow",signal});}catch(e){if(signal?.aborted)throw e;return null;}
-    if(!r.ok)return null;
-    const w=parseWiz(await readText(r)); if(!w)return null;
-    return {
-      ...base,
-      rpc:normalizeRpc(w.eptZe||w.Im6cmf||base.rpc),
-      bl:String(w.cfb2h||base.bl||BL),
-      authuser:String(w.QrtxK||au),
-      email:String(w.oPEP7c||"").trim().toLowerCase(),
-      subject:String(w.S06Grb||"").trim(),
-    };
-  }
-  async #activate(cfg,signal){
-    const r=await this.fetch(ORIGIN+cfg.rpc+"/graphql/xsrfToken",{headers:{Cookie:cfg.cookie,Accept:"text/plain"},signal});
-    const xsrf=(await readText(r,2048)).trim(); if(!r.ok||!xsrf||xsrf.startsWith("<"))fail("WEB_AGENT_XSRF_FAILED");
-    return {...cfg,xsrf};
-  }
-  async #resolveAccount(account,base,signal){
-    this.#resetIfCookieChanged(base.cookie);
+  constructor({credentialManager=new WebAgentCredentialManager()}={}){this.credentials=credentialManager;this.slots=new Map();}
+  async #bootstrap(account,signal,{forceCredential=false}={}){
+    const credential=await this.credentials.get(account,signal,{force:forceCredential});
     const cached=this.slots.get(account.id);
-    if(cached)return cached;
-    const explicit=account.webAgentAuthuser===undefined||account.webAgentAuthuser===null?"":String(account.webAgentAuthuser);
-    const candidates=[];
-    if(explicit)candidates.push(explicit);
-    if(base.authuser)candidates.push(String(base.authuser));
-    for(let i=0;i<=this.maxAuthuser;i++)candidates.push(String(i));
-    const seen=new Set(),subject=String(account.googleSubject||""),email=accountEmailHint(account);
-    for(const au of candidates){
-      if(!/^\d{1,3}$/.test(au)||seen.has(au))continue;seen.add(au);
-      const cfg=await this.#page(base,au,signal); if(!cfg)continue;
-      const match=explicit?cfg.authuser===explicit:(Boolean(subject)&&cfg.subject===subject)||(Boolean(email)&&cfg.email===email);
-      if(!match)continue;
-      const active=await this.#activate(cfg,signal);this.slots.set(account.id,active);return active;
-    }
-    fail("WEB_AGENT_ACCOUNT_SLOT_NOT_FOUND",409);
+    if(cached&&!forceCredential&&cached.tokenKey===credential.tokenKey)return cached;
+    const page=await this.credentials.fetchWithCredential(credential,ORIGIN+"/agent",{headers:{Accept:"text/html"},redirect:"manual",signal});
+    if(page.status>=300&&page.status<400){await page.body?.cancel();fail("NATIVE_PERMISSION_OR_AUTH",401);}
+    if(!page.ok){await page.body?.cancel();fail(page.status===401||page.status===403?"NATIVE_PERMISSION_OR_AUTH":"NATIVE_UPSTREAM_UNAVAILABLE",page.status===401||page.status===403?401:503);}
+    const w=parseWiz(await readText(page));if(!w)fail("WEB_AGENT_BOOTSTRAP_INVALID");
+    const subject=String(w.S06Grb||"").trim(),email=String(w.oPEP7c||"").trim().toLowerCase();
+    if(account.googleSubject&&subject&&subject!==String(account.googleSubject))fail("WEB_AGENT_ACCOUNT_MISMATCH",409);
+    const rpc=normalizeRpc(w.eptZe||w.Im6cmf||RPC),bl=String(w.cfb2h||BL),authuser=String(w.QrtxK||"0");
+    const xr=await this.credentials.fetchWithCredential(credential,ORIGIN+rpc+"/graphql/xsrfToken",{headers:{Accept:"text/plain"},signal});
+    const xsrf=(await readText(xr,2048)).trim();if(!xr.ok||!xsrf||xsrf.startsWith("<"))fail(xr.status===401||xr.status===403?"NATIVE_PERMISSION_OR_AUTH":"WEB_AGENT_XSRF_FAILED",xr.status===401||xr.status===403?401:502);
+    const cfg={credential,tokenKey:credential.tokenKey,rpc,bl,authuser,email,subject,xsrf,routingVariantId:""};
+    this.slots.set(account.id,cfg);return cfg;
   }
-  invalidateAccount(accountId){this.slots.delete(accountId);}
+  invalidateAccount(accountId){this.slots.delete(accountId);this.credentials.invalidate(accountId);}
+  close(){this.slots.clear();this.credentials.close?.();}
   async runTurn({account,prompt,model,thinkingLevel,identifiers={},signal}){
-    const base=this.c.snapshot(); if(!base.cookie)fail("WEB_AGENT_CREDENTIAL_REQUIRED",503);
-    let cfg=await this.#resolveAccount(account,base,signal);
-    const canon=canonicalModel(model); if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
-    // requestedModeId is account-specific; until model discovery is done per /u/N slot,
-    // route by the verified ModeCategory instead of reusing another slot's cached id.
+    let cfg=await this.#bootstrap(account,signal);
+    const canon=canonicalModel(model);if(!NATIVE_MODELS.includes(canon))fail("UNSUPPORTED_MODEL",400);
     const mm=MODE[canon],th=THINK[thinkingLevel]||THINK[2],mid="",turn=crypto.randomUUID();
     const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
-    if(mid)request.requestedModeId=mid;if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
+    if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
     const body=JSON.stringify({querySignature:SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
-    const send=()=>this.fetch(ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/",Cookie:cfg.cookie,"Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC"})},body,signal});
+    const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC"})},body,signal});
     let r=await send();
-    if(r.status===400){this.invalidateAccount(account.id);cfg=await this.#resolveAccount(account,base,signal);r=await send();}
-    if(r.status===401||r.status===403){this.invalidateAccount(account.id);fail("NATIVE_PERMISSION_OR_AUTH",403);}
-    if(r.status===429)fail("NATIVE_QUOTA_EXHAUSTED",429); if(!r.ok)fail("NATIVE_UPSTREAM_UNAVAILABLE",503);
-    const raw=await readText(r,32*1024*1024); const parser=new GraphQLArrayStreamParser(),items=parser.push(raw);
+    if(r.status===400){await r.body?.cancel();this.slots.delete(account.id);cfg=await this.#bootstrap(account,signal);r=await send();}
+    if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);cfg=await this.#bootstrap(account,signal,{forceCredential:true});r=await send();}
+    if(r.status===401||r.status===403){await r.body?.cancel();this.invalidateAccount(account.id);fail("NATIVE_PERMISSION_OR_AUTH",401);}
+    if(r.status===429){await r.body?.cancel();fail("NATIVE_QUOTA_EXHAUSTED",429);}
+    if(!r.ok){await r.body?.cancel();fail("NATIVE_UPSTREAM_UNAVAILABLE",503);}
+    const raw=await readText(r,32*1024*1024),parser=new GraphQLArrayStreamParser(),items=parser.push(raw);
     let out={phase:"",errors:[],conversationId:"",requestId:"",responseId:"",text:"",resolvedModeCategory:"",modelAttributionName:""},frames=0;
     for(const it of items){frames++;const q=extractWebAgentSnapshot(it);out.errors.push(...q.errors);for(const k of ["phase","conversationId","requestId","responseId","resolvedModeCategory","modelAttributionName"])if(q[k])out[k]=q[k];if(q.text)out.text=q.text;}
-    if(out.errors.length)fail("NATIVE_TURN_FAILED"); if(!TERMINAL.has(out.phase))fail("INCOMPLETE_NATIVE_RESPONSE"); if(out.phase!=="COMPLETED"&&out.phase!=="STOPPED")fail("NATIVE_ASYNC_RESPONSE_UNSUPPORTED",422); if(!out.text.trim())fail("EMPTY_NATIVE_RESPONSE");
+    if(out.errors.length)fail("NATIVE_TURN_FAILED");if(!TERMINAL.has(out.phase))fail("INCOMPLETE_NATIVE_RESPONSE");if(out.phase!=="COMPLETED"&&out.phase!=="STOPPED")fail("NATIVE_ASYNC_RESPONSE_UNSUPPORTED",422);if(!out.text.trim())fail("EMPTY_NATIVE_RESPONSE");
     const observed=MODE_NUM[out.resolvedModeCategory]??null;if(observed!==null&&observed!==mm[1])fail("MODEL_DOWNGRADE_REJECTED");
     return {...out,frames,observedMode:observed,thinkingLevel:th[1],receivedBytes:Buffer.byteLength(raw),upstreamHttpStatus:r.status,authuser:cfg.authuser};
   }
@@ -214,7 +136,7 @@ export class WebAgentTransport{
 function continuationBody(body){return body.store===false?{...body,store:null}:body;}
 export class WebAgentProvider{
   constructor(accounts,{transport=new WebAgentTransport(),sessionTtlMs=3600000,maxSessions=256}={}){this.accounts=accounts;this.t=transport;this.ttl=sessionTtlMs;this.max=maxSessions;this.sessions=new Map();this.inFlightKeys=new Set();}
-  isConfigured(){return this.t.isConfigured();} close(){this.sessions.clear();this.inFlightKeys.clear();}
+  close(){this.sessions.clear();this.inFlightKeys.clear();this.t.close?.();}
   invalidateAccount(id){this.t.invalidateAccount?.(id);for(const k of this.sessions.keys())if(k.startsWith(id+"\0"))this.sessions.delete(k);}
   prune(){const n=Date.now();for(const [k,v] of this.sessions)if(n-v.at>this.ttl)this.sessions.delete(k);while(this.sessions.size>this.max)this.sessions.delete(this.sessions.keys().next().value);}
   async runTurn(accountId,raw,onDelta=()=>{},ctx={}){
@@ -248,9 +170,14 @@ export class AccountProviderRouter{
     this.accounts=accounts;this.robin=robinProvider;this.web=webAgentProvider;
     this.sessions={clear:()=>{this.robin.sessions?.clear?.();this.web.sessions?.clear?.();}};
   }
-  modeFor(accountId){return this.accounts.record(accountId).providerMode==="web-agent"?"web-agent":"robin";}
+  modeFor(accountId,body={}){
+    const configured=this.accounts.record(accountId).providerMode;
+    if(configured==="robin"||configured==="web-agent")return configured;
+    if(body?.native_search||body?.native_youtube||Number(body?.[CANONICAL_IMAGE_COUNT]||0)>0||body?.[CANONICAL_BUILT]?.images?.length)return "robin";
+    return "web-agent";
+  }
   async runTurn(accountId,body,onDelta,context){
-    if(this.modeFor(accountId)!=="web-agent")return this.robin.runTurn(accountId,body,onDelta,context);
+    if(this.modeFor(accountId,body)==="robin")return this.robin.runTurn(accountId,body,onDelta,context);
     try{return await this.web.runTurn(accountId,body,onDelta,context);}catch(error){error.providerMode="web-agent";throw error;}
   }
   invalidateAccount(accountId){this.web.invalidateAccount(accountId);}

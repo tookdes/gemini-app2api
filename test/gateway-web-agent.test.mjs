@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
+import { WebAgentCredentialManager } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
 
 class FakeAccounts {
@@ -29,7 +30,7 @@ class FakeTransport {
       upstreamHttpStatus: 200,
       receivedBytes: Buffer.byteLength(reply.text),
       modelAttributionName: 'synthetic web agent',
-      authuser: input.account?.webAgentAuthuser ?? '0',
+      authuser: '0',
       ...reply,
     };
   }
@@ -144,38 +145,115 @@ test('WebAgentProvider separates upstream cursors by the existing account id', a
   assert.equal(transport.seen[1].account.id, 'acc-b');
 });
 
-test('AccountProviderRouter chooses Robin or Web Agent independently per existing account', async () => {
+test('AccountProviderRouter defaults existing accounts to Web Agent text and keeps unsupported paths on Robin', async () => {
   const accounts = new FakeAccounts([
-    { id: 'acc-r', providerMode: 'robin' },
-    { id: 'acc-w', providerMode: 'web-agent' },
+    { id: 'acc-auto', refreshToken: 'rt-auto' },
+    { id: 'acc-r', providerMode: 'robin', refreshToken: 'rt-r' },
+    { id: 'acc-w', providerMode: 'web-agent', refreshToken: 'rt-w' },
   ]);
   const seen = [];
   const robinProvider = { sessions: new Map(), async runTurn(id) { seen.push(['robin', id]); return { content: 'r', calls: [] }; } };
   const webAgentProvider = { sessions: new Map(), async runTurn(id) { seen.push(['web-agent', id]); return { providerMode: 'web-agent', content: 'w', calls: [] }; }, close() {}, invalidateAccount() {} };
   const router = new AccountProviderRouter(accounts, { robinProvider, webAgentProvider });
+  await router.runTurn('acc-auto', {}, () => {}, {});
+  await router.runTurn('acc-auto', { native_search: true }, () => {}, {});
   await router.runTurn('acc-r', {}, () => {}, {});
   await router.runTurn('acc-w', {}, () => {}, {});
-  assert.deepEqual(seen, [['robin', 'acc-r'], ['web-agent', 'acc-w']]);
+  assert.deepEqual(seen, [
+    ['web-agent', 'acc-auto'],
+    ['robin', 'acc-auto'],
+    ['robin', 'acc-r'],
+    ['web-agent', 'acc-w'],
+  ]);
 });
 
 
-test('admin can switch an existing account between Robin and Web Agent without creating a new account', async () => {
-  const f = await fixture({ accountCount: 1 });
+test('existing accounts default to auto and can be overridden without creating another account', async () => {
+  const f = await fixture({ accountCount: 1, accountProviderMode: null });
   try {
     const id = f.store.data.accounts[0].id;
+    let listed = await f.admin('accounts');
+    let body = await listed.json();
+    assert.equal(body.accounts.length, 1);
+    assert.equal(body.accounts[0].providerMode, 'auto');
+
     const changed = await f.admin(`accounts/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      body: { providerMode: 'web-agent', webAgentAuthuser: '2' },
+      body: { providerMode: 'web-agent' },
     });
     assert.equal(changed.status, 200);
-    const listed = await f.admin('accounts');
-    assert.equal(listed.status, 200);
-    const body = await listed.json();
+    listed = await f.admin('accounts');
+    body = await listed.json();
     assert.equal(body.accounts.length, 1);
     assert.equal(body.accounts[0].id, id);
     assert.equal(body.accounts[0].providerMode, 'web-agent');
-    assert.equal(body.accounts[0].webAgentAuthuser, '2');
+
+    const reset = await f.admin(`accounts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: { providerMode: 'auto' },
+    });
+    assert.equal(reset.status, 200);
+    listed = await f.admin('accounts');
+    body = await listed.json();
+    assert.equal(body.accounts[0].providerMode, 'auto');
   } finally {
     await f.close();
   }
+});
+
+
+test('WebAgentCredentialManager derives a Gemini Web cookie jar from the existing refresh token and caches it per account', async () => {
+  const calls = [];
+  const fakeFetch = async (url, init = {}) => {
+    const href = String(url);
+    calls.push({ href, method: init.method || 'GET', body: init.body || '', cookie: new Headers(init.headers || {}).get('cookie') || '' });
+    if (href === 'https://accounts.google.com/webcredential/scopedCredentialExchange') {
+      assert.equal(init.method, 'POST');
+      assert.match(String(init.body), /refresh_token=existing-refresh-token/);
+      return new Response(`)]}'\\n{"cookie_url":"https://accounts.google.com/cookie/redeem","expires_in":3600}`, { status: 200 });
+    }
+    if (href === 'https://accounts.google.com/cookie/redeem') {
+      const headers = new Headers({ Location: 'https://gemini.google.com/' });
+      headers.append('Set-Cookie', '__Secure-1PSID=web-session; Domain=.google.com; Path=/; Secure; HttpOnly; Max-Age=3600');
+      return new Response(null, { status: 302, headers });
+    }
+    if (href === 'https://gemini.google.com/') {
+      assert.match(new Headers(init.headers || {}).get('cookie') || '', /__Secure-1PSID=web-session/);
+      return new Response('<html>ok</html>', { status: 200 });
+    }
+    throw new Error('unexpected URL ' + href);
+  };
+
+  const manager = new WebAgentCredentialManager({ fetchImpl: fakeFetch });
+  const account = { id: 'acc-existing', refreshToken: 'existing-refresh-token' };
+  const first = await manager.get(account);
+  assert.match(first.jar.header('https://gemini.google.com/agent'), /__Secure-1PSID=web-session/);
+  const second = await manager.get(account);
+  assert.equal(second, first);
+  assert.equal(calls.filter((call) => call.href.includes('scopedCredentialExchange')).length, 1);
+});
+
+test('WebAgentCredentialManager re-exchanges when the saved refresh token changes', async () => {
+  let exchanges = 0;
+  const fakeFetch = async (url, init = {}) => {
+    const href = String(url);
+    if (href.includes('scopedCredentialExchange')) {
+      exchanges++;
+      return new Response(`)]}'\\n{"cookie_url":"https://accounts.google.com/cookie/redeem","expires_in":3600}`, { status: 200 });
+    }
+    if (href === 'https://accounts.google.com/cookie/redeem') {
+      const headers = new Headers({ Location: 'https://gemini.google.com/' });
+      headers.append('Set-Cookie', '__Secure-1PSID=session-' + exchanges + '; Domain=.google.com; Path=/; Secure; Max-Age=3600');
+      return new Response(null, { status: 302, headers });
+    }
+    if (href === 'https://gemini.google.com/') return new Response('ok', { status: 200 });
+    throw new Error('unexpected URL ' + href);
+  };
+  const manager = new WebAgentCredentialManager({ fetchImpl: fakeFetch });
+  const account = { id: 'acc-existing', refreshToken: 'first-token' };
+  const first = await manager.get(account);
+  account.refreshToken = 'second-token';
+  const second = await manager.get(account);
+  assert.equal(exchanges, 2);
+  assert.notEqual(second.tokenKey, first.tokenKey);
 });

@@ -63,6 +63,7 @@ export const textFrame = (
 export async function fixture({
   turns = [],
   accountCount = 2,
+  accountProviderMode = "robin",
   allowFailover = true,
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
@@ -105,6 +106,7 @@ export async function fixture({
       enabled: true,
       status: "ready",
       refreshToken: `synthetic-refresh-${i}`,
+      ...(accountProviderMode ? { providerMode: accountProviderMode } : {}),
       createdAt: Date.now(),
     });
   store.save();

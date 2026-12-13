@@ -1,7 +1,7 @@
 <div align="center">
 
 # Gemini App2API
-> **实验性 Web Agent 模式**：每个现有网关账号都可独立选择 `Robin` 或 `Web Agent`，不会创建额外的虚拟账号。Web Agent 默认复用 agx 的 `~/.config/agx/cookie.txt` 与 `session_state.json`，按账号的 Google subject／邮箱自动匹配 Gemini Web `/u/N` 登录槽位，也可在账号详情里手工指定 `authuser`。Harness session 会继续映射到真实 Gemini Web `conversationId/requestId/responseId`；历史前缀严格一致时只发送增量轮次，分叉时自动新建 Web 会话。首版不支持图片、`native_search` 或 `native_youtube`。
+> **实验性 Web Agent 模式**：现有账号默认使用 `Auto`：文本 Chat/Responses 与调用端工具优先走 `gemini.google.com/agent`，图片、`native_search`、`native_youtube` 继续走 Robin。Web Agent **直接复用该账号已经保存的 Gemini Desktop OAuth refresh token**，通过 Google 的 `scopedCredentialExchange` 动态换取网页登录 Cookie，并只保存在内存中；不需要 agx、不需要浏览器 Cookie、不需要再次登录。Harness session 会映射到真实 Gemini Web `conversationId/requestId/responseId`，严格前缀续聊只发送新增轮次。
 
 
 **你的编码 Agent、你的 Gemini 订阅账户、零依赖原生 HTTP/2。**

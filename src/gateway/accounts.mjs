@@ -158,37 +158,27 @@ export class Accounts {
     };
   }
   list() {
-    return this.store.data.accounts.map((a) => {
-      const webAgent = a.providerMode === "web-agent";
-      return ({
+    return this.store.data.accounts.map((a) => ({
       id: a.id,
       label: a.label,
       enabled: a.enabled,
       status: !a.enabled
         ? "disabled"
-        : webAgent
-          ? "ready"
-          : (a.status ?? (a.refreshToken ? "ready" : "login_required")),
+        : (a.status ?? (a.refreshToken ? "ready" : "login_required")),
       authenticationStatus:
-        webAgent
-          ? "signed_in"
-          : a.status === "auth_error"
-            ? "auth_error"
-            : a.refreshToken
-              ? "signed_in"
-              : "login_required",
-      providerMode: webAgent ? "web-agent" : "robin",
-      webAgentAuthuser: a.webAgentAuthuser ?? null,
-      modelStates: webAgent
-        ? Object.fromEntries(Object.keys(modelStates(a)).map((model) => [model, { state: "unverified", checkedAt: null, mode: null, errorCode: null }]))
-        : modelStates(a),
+        a.status === "auth_error"
+          ? "auth_error"
+          : a.refreshToken
+            ? "signed_in"
+            : "login_required",
+      providerMode: ["auto", "robin", "web-agent"].includes(a.providerMode) ? a.providerMode : "auto",
+      modelStates: modelStates(a),
       createdAt: a.createdAt,
       quota: safeQuota(a.quota),
       subscription: safeSubscription(a.subscription),
       terms: safeTerms(a.terms),
-      ...(a.lastError && !webAgent ? { lastError: safeAccountError(a.lastError) } : {}),
-    });
-    });
+      ...(a.lastError ? { lastError: safeAccountError(a.lastError) } : {}),
+    }));
   }
   record(id) {
     const r = this.store.data.accounts.find((a) => a.id === id);
@@ -595,18 +585,12 @@ export class Accounts {
       !input ||
       typeof input !== "object" ||
       Array.isArray(input) ||
-      Object.keys(input).some((k) => !["label", "enabled", "providerMode", "webAgentAuthuser"].includes(k))
+      Object.keys(input).some((k) => !["label", "enabled", "providerMode"].includes(k))
     )
       throw fault("INVALID_ACCOUNT_UPDATE");
     if (input.enabled !== undefined && typeof input.enabled !== "boolean")
       throw fault("INVALID_ACCOUNT_UPDATE");
-    if (input.providerMode !== undefined && !["robin", "web-agent"].includes(input.providerMode))
-      throw fault("INVALID_ACCOUNT_UPDATE");
-    if (
-      input.webAgentAuthuser !== undefined &&
-      input.webAgentAuthuser !== null &&
-      (typeof input.webAgentAuthuser !== "string" || !/^\d{1,3}$/.test(input.webAgentAuthuser))
-    )
+    if (input.providerMode !== undefined && !["auto", "robin", "web-agent"].includes(input.providerMode))
       throw fault("INVALID_ACCOUNT_UPDATE");
     if (
       input.label !== undefined &&
@@ -617,10 +601,9 @@ export class Accounts {
       throw fault("INVALID_ACCOUNT_LABEL");
     if (input.enabled !== undefined) a.enabled = input.enabled;
     if (input.label !== undefined) a.label = input.label.trim();
-    if (input.providerMode !== undefined) a.providerMode = input.providerMode;
-    if (input.webAgentAuthuser !== undefined) {
-      if (input.webAgentAuthuser === null) delete a.webAgentAuthuser;
-      else a.webAgentAuthuser = input.webAgentAuthuser;
+    if (input.providerMode !== undefined) {
+      if (input.providerMode === "auto") delete a.providerMode;
+      else a.providerMode = input.providerMode;
     }
     this.store.save();
   }

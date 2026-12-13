@@ -192,7 +192,7 @@ try {
   console.log(
     JSON.stringify({
       event: "gateway.started",
-      mode: "native-direct",
+      mode: upstream === 'web-agent' ? 'web-agent' : 'native-direct',
       origin,
       ready: app.overview().ready,
       toolProtocol: "prompt",

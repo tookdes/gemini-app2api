@@ -227,6 +227,10 @@ export class WebAgentPool {
     const responseSessionId = sessionId ?? crypto.randomUUID();
     const key = sessionId === undefined ? null : `${owner}\0${sessionId}`;
     let session = key ? this.sessions.get(key) : null;
+    if (session?.inFlight) {
+      if (claimed) this.#releaseSlot();
+      throw fault('SESSION_BUSY', 409);
+    }
     if (session && !session.inFlight && this.now() - session.lastUsedAt > this.#sessionTtlMs()) {
       this.sessions.delete(key);
       session = null;

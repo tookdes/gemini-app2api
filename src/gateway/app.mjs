@@ -462,7 +462,7 @@ export function createGateway({
   });
   const ready = () =>
     !closing &&
-    !!store.data.profile &&
+    (!pool.requiresProfile || !!store.data.profile) &&
     (pool.available().length > 0 ||
       (admission.enabled() && admission.canAcceptMore(0) && pool.hasEligibleAccount("gemini-neon")));
   const availability = () => {
@@ -488,7 +488,7 @@ export function createGateway({
     return {
       version: PACKAGE_VERSION,
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-      mode: "native-direct",
+      mode: pool.requiresProfile ? "native-direct" : "web-agent",
       toolProtocol: "prompt",
       generalFailoverDisabled: !allowFailover,
       quotaFailoverEnabled: pool.allowQuotaFailover,

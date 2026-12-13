@@ -918,7 +918,9 @@ export function createGateway({
       // Internal attempts have finished. Do not turn an empty failed operation into
       // a retryable 5xx, empty success, fabricated token limit, or model-written reply.
       if (!playground && !accountTestId && !canonical.native_search && !canonical.native_youtube && providerAttempts > 0 &&
-          NO_OUTPUT_FAILURES.has(error.code) && !delivery.hasContent &&
+          NO_OUTPUT_FAILURES.has(error.code) &&
+          !(error.providerMode === 'web-agent' && error.code === 'NATIVE_CONNECTION_FAILED') &&
+          !delivery.hasContent &&
           !error.partialResult?.content?.length && !error.partialResult?.calls?.length &&
           !res.destroyed && !res.writableEnded &&
           controller.signal.reason?.code !== 'CLIENT_DISCONNECTED') {

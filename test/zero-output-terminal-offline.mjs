@@ -20,7 +20,10 @@ const provider = { sessions: new Map(), async runTurn(account, body, onDelta) {
   if (spec.headers) await onDelta({ start: true, response: identity });
   if (spec.text !== undefined) await onDelta({ content: spec.text, response: identity });
   if (!spec.code) return { ...identity, content: spec.text ?? 'SYNTHETIC_OK', calls: [] };
-  const error = Object.assign(fault(spec.code, spec.status), { nativeEvidence: { phase: 'read', upstreamHttpStatus: 200, grpcStatus: null, observedMode: 3, ...(spec.evidence ?? {}) } });
+  const error = Object.assign(fault(spec.code, spec.status), {
+    ...(spec.providerMode ? { providerMode: spec.providerMode } : {}),
+    nativeEvidence: { phase: 'read', upstreamHttpStatus: 200, grpcStatus: null, observedMode: 3, ...(spec.evidence ?? {}) },
+  });
   if (spec.partial) error.partialResult = { ...identity, content: spec.partial, calls: [] };
   throw error;
 } };
@@ -48,6 +51,28 @@ try {
     assert.equal(log.errorCode, 'GENERATION_FAILED'); assert.equal(log.status, route === 'responses' ? 400 : 422); assert.equal(log.outputIncomplete, true);
     cases++;
   }
+  // Web Agent outbound transport failure has already exhausted the provider pool.
+  // Keep it a truthful retryable 503 instead of disguising it as client-side GENERATION_FAILED.
+  spec = {
+    code: 'NATIVE_CONNECTION_FAILED',
+    status: 503,
+    providerMode: 'web-agent',
+    headers: false,
+    evidence: { upstreamMessage: 'PROXY_CONNECT_TIMEOUT' },
+  };
+  {
+    const res = await request('responses', false), body = await res.json();
+    assert.equal(res.status, 503);
+    assert.equal(body.error.code, 'NATIVE_CONNECTION_FAILED');
+    assert.match(body.error.message, /PROXY_CONNECT_TIMEOUT/);
+    assert.equal(body.error.terminal, undefined);
+    assert.notEqual(res.headers.get('x-should-retry'), 'false');
+    const log = app.overview().requests[0];
+    assert.equal(log.errorCode, 'NATIVE_CONNECTION_FAILED');
+    assert.equal(log.status, 503);
+    cases++;
+  }
+
   // Exclusions: client validation, quota, caller cancellation and unrelated defects.
   for (const [code, status, evidenceExtra] of [
     ['NATIVE_QUOTA_EXHAUSTED', 429, {}],

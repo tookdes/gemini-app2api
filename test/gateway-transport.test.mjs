@@ -804,6 +804,14 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
       res.write("chunk1-");
       return;
     }
+    if (req.url === "/large-headers") {
+      res.writeHead(200, {
+        "content-type": "text/plain",
+        "x-gemini-large-header": "x".repeat(28 * 1024),
+      });
+      res.end("large-headers-ok");
+      return;
+    }
     res.writeHead(200, { "content-type": "text/plain", connection: "keep-alive" });
     res.end("via-connect-only");
   });
@@ -865,7 +873,19 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
     new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after 205")), 2000)),
   ]);
 
-  // 3. Mid-body abort rejects body read and destroys tunnel socket promptly.
+  // 3. Google/Gemini pages can exceed Node's default 16 KiB response-header limit.
+  // The proxy transport raises only this client request to a bounded 64 KiB ceiling.
+  const largeHeaderRes = await fetchWithProxy("https://proxy-only.invalid/large-headers", {}, { env, tlsOptions });
+  assert.equal(largeHeaderRes.status, 200);
+  assert.equal(largeHeaderRes.headers.get("x-gemini-large-header")?.length, 28 * 1024);
+  assert.equal(await largeHeaderRes.text(), "large-headers-ok");
+  await Promise.race([
+    tunnelClosedEvents[2],
+    new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after large-header response")), 2000)),
+  ]);
+
+  // 4. Mid-body abort rejects body read and destroys tunnel socket promptly.
+
   const ac = new AbortController();
   const slowResp = await fetchWithProxy("https://proxy-only.invalid/slow", { signal: ac.signal }, { env, tlsOptions });
   assert.equal(slowResp.status, 200);
@@ -875,7 +895,7 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
   ac.abort(new DOMException("aborted-mid-body", "AbortError"));
   await assert.rejects(() => reader.read());
   await Promise.race([
-    tunnelClosedEvents[2],
+    tunnelClosedEvents[3],
     new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after mid-body abort")), 2000)),
   ]);
 });

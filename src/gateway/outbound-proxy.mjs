@@ -9,6 +9,7 @@ import tls from 'node:tls';
 import { Duplex, Readable } from 'node:stream';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const MAX_PROXY_RESPONSE_HEADER_BYTES = 64 * 1024;
 
 function proxyError(code) {
   const error = new Error(code);
@@ -305,6 +306,10 @@ export async function fetchWithProxy(url, init = {}, { env = process.env, fetchI
       path: target.pathname + target.search,
       method: init.method || 'GET',
       headers,
+      // Gemini web responses can legitimately exceed Node's default 16 KiB
+      // response-header parser limit because of Set-Cookie and security headers.
+      // Keep this request-scoped and bounded instead of raising the whole process.
+      maxHeaderSize: MAX_PROXY_RESPONSE_HEADER_BYTES,
       createConnection: () => socket,
     }, (res) => {
       responseStream = res;

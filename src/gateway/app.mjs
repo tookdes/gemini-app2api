@@ -496,7 +496,7 @@ export function createGateway({
     return {
       version: PACKAGE_VERSION,
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
-      mode: pool.requiresProfile ? "native-direct" : "web-agent",
+      mode: "native-direct",
       toolProtocol: "prompt",
       generalFailoverDisabled: !allowFailover,
       quotaFailoverEnabled: pool.allowQuotaFailover,
@@ -1328,6 +1328,7 @@ export function createGateway({
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
           accounts.update(acc[1], body);
+          provider.invalidateAccount?.(acc[1]);
           if (active) settingsInvalidationPending = true;
           else provider.sessions?.clear();
           auditEvent("account.updated", acc[1]);
@@ -1335,6 +1336,7 @@ export function createGateway({
         }
         if (acc && req.method === "DELETE") {
           accounts.remove(acc[1]);
+          provider.invalidateAccount?.(acc[1]);
           pool.forgetAccount(acc[1]);
           if (active) settingsInvalidationPending = true;
           else provider.sessions?.clear();

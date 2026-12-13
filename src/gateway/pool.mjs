@@ -389,7 +389,7 @@ export class AccountPool {
       stat.failures++;
       this.#telemetry.fail(accountId, model, error);
       // A generation error is not proof that the stored OAuth grant is invalid.
-      if (classifyFailure(error) === "auth") this.accounts.invalidate?.(accountId);
+      if (classifyFailure(error) === "auth" && error?.providerMode !== "web-agent") this.accounts.invalidate?.(accountId);
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
@@ -559,7 +559,7 @@ export class AccountPool {
             session.turns++;
           }
           const kind = classifyFailure(error);
-          if (kind === "auth") this.accounts.invalidate?.(account.id);
+          if (kind === "auth" && error?.providerMode !== "web-agent") this.accounts.invalidate?.(account.id);
           const rawAutomaticKind = this.allowAutomaticRecovery ? automaticRecoveryKind(error, model) : null;
           const recoveryKind = rawAutomaticKind ?? kind;
           // Verified post_tool / post_output idle stalls delivered usable output; do not poison

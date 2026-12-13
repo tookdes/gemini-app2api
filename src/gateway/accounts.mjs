@@ -177,7 +177,11 @@ export class Accounts {
             : a.refreshToken
               ? "signed_in"
               : "login_required",
-      modelStates: modelStates(a),
+      providerMode: webAgent ? "web-agent" : "robin",
+      webAgentAuthuser: a.webAgentAuthuser ?? null,
+      modelStates: webAgent
+        ? Object.fromEntries(Object.keys(modelStates(a)).map((model) => [model, { state: "unverified", checkedAt: null, mode: null, errorCode: null }]))
+        : modelStates(a),
       createdAt: a.createdAt,
       quota: safeQuota(a.quota),
       subscription: safeSubscription(a.subscription),
@@ -591,10 +595,18 @@ export class Accounts {
       !input ||
       typeof input !== "object" ||
       Array.isArray(input) ||
-      Object.keys(input).some((k) => !["label", "enabled"].includes(k))
+      Object.keys(input).some((k) => !["label", "enabled", "providerMode", "webAgentAuthuser"].includes(k))
     )
       throw fault("INVALID_ACCOUNT_UPDATE");
     if (input.enabled !== undefined && typeof input.enabled !== "boolean")
+      throw fault("INVALID_ACCOUNT_UPDATE");
+    if (input.providerMode !== undefined && !["robin", "web-agent"].includes(input.providerMode))
+      throw fault("INVALID_ACCOUNT_UPDATE");
+    if (
+      input.webAgentAuthuser !== undefined &&
+      input.webAgentAuthuser !== null &&
+      (typeof input.webAgentAuthuser !== "string" || !/^\d{1,3}$/.test(input.webAgentAuthuser))
+    )
       throw fault("INVALID_ACCOUNT_UPDATE");
     if (
       input.label !== undefined &&
@@ -605,6 +617,11 @@ export class Accounts {
       throw fault("INVALID_ACCOUNT_LABEL");
     if (input.enabled !== undefined) a.enabled = input.enabled;
     if (input.label !== undefined) a.label = input.label.trim();
+    if (input.providerMode !== undefined) a.providerMode = input.providerMode;
+    if (input.webAgentAuthuser !== undefined) {
+      if (input.webAgentAuthuser === null) delete a.webAgentAuthuser;
+      else a.webAgentAuthuser = input.webAgentAuthuser;
+    }
     this.store.save();
   }
   remove(id) {

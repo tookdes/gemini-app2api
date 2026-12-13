@@ -79,7 +79,7 @@ export async function fixture({
   accountOrder = null,
   keepaliveHeadersDelayMs = 45000,
   maxInFlightBodyBytes = null,
-  queueWaitMs = 0,
+  queueWaitMs = undefined,
   queueMaxPending = undefined,
   maxQueuedRawBytes = undefined,
   maxTotalSockets = undefined,

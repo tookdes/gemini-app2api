@@ -18,6 +18,7 @@ const S = {
   route: 'accounts', auto: pref('gemini_quota_auto') !== 'false', timer: null, nextAuto: 0, bulkJob: null, bulkBusy: false, bulkError: '', bulkPoll: null, accountQuery: '', accountStatus: '', accountAttention: false, sessionQuery: '',
   filters: { query: '', status: '', model: '', account: '', page: 1, size: 10 },
   clientModel: '', testModel: '', snippet: 'curl', prompt: '', output: '', testBusy: false, testError: '', testResult: null,
+  order: {},
   settingsBusy: false, settingsError: '', settingsSaved: false, loginError: '',
   configCopied: false, lastInspectedRequestId: '', accountNotice: '', loginAcceptTerms: false,
   enterRoute: true, pendingRouteFocus: false, deepLink: {}, diagnosticsOpen: false, capabilitiesOpen: false, folds: {}, accountCategory: '',
@@ -306,6 +307,7 @@ async function api(path, { method = 'GET', data, signal, onResponse } = {}) {
 function expireSession() {
   modelTests.clear(); revealedKeys.clear();
   quotaRefreshErrors.clear(); subscriptionRefreshErrors.clear(); accountDisclosures.clear();
+  S.order = {};
   S.epoch++; S.routeEpoch++; S.authenticated = false; S.csrf = ''; S.overview = null; S.accounts = null; S.keys = null; S.settings = null; S.draft = null; S.diagnostics = null; S.configCopied = false; S.lastInspectedRequestId = ''; S.folds = {}; S.deepLink = {}; S.accountNotice = '';
   S.accountQuery = ''; S.accountStatus = ''; S.accountAttention = false; S.accountCategory = ''; S.accountQuickFilter = ''; S.selectedAccountId = ''; S.pendingAccountLookup = ''; closeAccountDrawer(false);
   S.loginAcceptTerms = false;
@@ -681,7 +683,14 @@ async function refresh() {
     if (epoch !== S.epoch || !S.authenticated) return;
     S.overview = overview; S.accounts = overview.accounts; S.lastLoaded = new Date().toISOString();
     if (!S.settings) S.settings = overview.settings;
-    if (route === 'accounts') { const result = await api('/accounts'); if (!Array.isArray(result.accounts)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.accounts = result.accounts; }
+    if (route === 'accounts') {
+      const result = await api('/accounts');
+      if (!Array.isArray(result.accounts)) throw { code: 'INVALID_RESPONSE' };
+      if (epoch !== S.epoch) return;
+      S.accounts = result.accounts;
+      if (S.order.open && !S.order.busy) await loadOrder();
+      else if (!S.order.open && !S.order.draft) S.order.current = null;
+    }
     if (route === 'keys') { const result = await api('/keys'); if (!Array.isArray(result.keys)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.keys = result.keys; }
     if (route === 'settings') { const result = await api('/settings'); if (!editableSettings.every(key => key in result)) throw { code: 'INVALID_RESPONSE' }; if (epoch === S.epoch) S.settings = result; }
   } catch (error) { if (epoch === S.epoch && S.authenticated) S.error = safeError(error); }
@@ -1493,6 +1502,215 @@ function quickFilterPills() {
     btn(`${L('Ready', '就緒')} (${readyCount})`, () => setQuickFilter('ready'), { id: 'quick-filter-ready', class: `filter-pill${activePill === 'ready' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'ready') }),
     btn(`${L('Attention', '需關注')} (${attnCount})`, () => setQuickFilter('attention'), { id: 'quick-filter-attention', class: `filter-pill${activePill === 'attention' ? ' active' : ''}`, 'aria-pressed': String(activePill === 'attention') }));
 }
+// Keep a routing draft independent of filters, quota refreshes and settings edits.
+const orderModeName = mode => mode === 'strict_order' ? L('Strict order', '嚴格順序', '严格顺序') : L('Round robin', '輪詢', '轮询');
+function orderPayload(draft) {
+  return { mode: draft.mode, accountIds: draft.mode === 'strict_order' ? [...draft.accountIds] : [] };
+}
+const sameOrder = (a, b) => a.mode === b.mode && (a.mode === 'round_robin' || (a.accountIds.length === b.accountIds.length && a.accountIds.every((id, i) => id === b.accountIds[i])));
+function acceptOrder(current, reset = false) {
+  if (!['strict_order', 'round_robin'].includes(current?.mode) ||
+      ![current.accountIds, current.allowedAccountIds, current.missingAccountIds].every(list => Array.isArray(list) && list.every(id => typeof id === 'string') && new Set(list).size === list.length))
+    throw { code: 'INVALID_RESPONSE' };
+  const order = S.order;
+  if (reset || !order.draft) {
+    order.draft = null;
+    order.conflict = false;
+  } else if (!sameOrder(order.current, current)) {
+    order.conflict = true;
+  }
+  order.current = current;
+  order.error = '';
+}
+function orderProblem(error) {
+  if (error.code === 'ORDERED_ACCOUNT_MISSING') return L('An account was removed. Refresh the list and remove its entry.', '帳戶已移除。請更新清單並移除該項。', '账户已删除。请刷新列表并移除该项。');
+  if (error.code === 'ORDERED_ACCOUNT_NOT_ALLOWED') return L('An account is no longer allowed by the deployment.', '部署政策已不再允許某個帳戶。', '部署策略已不再允许某个账户。');
+  if (error.code === 'INVALID_ACCOUNT_ORDER') return L('Check the selected accounts and order.', '請檢查所選帳戶及順序。', '请检查所选账户及顺序。');
+  return safeError(error);
+}
+function repaintOrder(focusId) {
+  const target = $('account-order');
+  if (S.route !== 'accounts' || !target) return;
+  const saved = captureFocus();
+  target.replaceChildren(...orderControls());
+  if (focusId && $(focusId) && !$(focusId).disabled) $(focusId).focus();
+  else restoreFocus(saved);
+}
+async function loadOrder(reset = false) {
+  const order = S.order;
+  if (order.busy) return;
+  order.busy = true;
+  try {
+    const current = await api('/account-order');
+    if (order === S.order) acceptOrder(current, reset);
+  } catch (error) { if (order === S.order) order.error = orderProblem(error); }
+  finally { order.busy = false; }
+}
+async function toggleOrder() {
+  const order = S.order;
+  order.open = !order.open;
+  if (order.open) {
+    order.saved = false;
+    const pending = loadOrder();
+    repaintOrder('order-toggle');
+    await pending;
+  }
+  if (order === S.order) repaintOrder('order-toggle');
+}
+function editOrder(mode, accountIds, focusId) {
+  const order = S.order;
+  if (order.busy || order.conflict) return;
+  order.draft = { mode, accountIds };
+  order.saved = false;
+  order.error = '';
+  repaintOrder(focusId);
+}
+async function saveOrder() {
+  const order = S.order;
+  if (order.busy || order.conflict || !order.draft || sameOrder(order.draft, order.current)) return;
+  const data = orderPayload(order.draft);
+  order.busy = true;
+  order.error = '';
+  repaintOrder();
+  try {
+    // Avoid silently overwriting another admin's changes since the editor opened.
+    const latest = await api('/account-order');
+    if (order !== S.order) return;
+    acceptOrder(latest);
+    if (order.conflict) return;
+    const result = await api('/account-order', { method: 'PATCH', data });
+    if (order !== S.order) return;
+    acceptOrder(result, true);
+    order.saved = true;
+    await refresh();
+  } catch (error) { if (order === S.order) order.error = orderProblem(error); }
+  finally {
+    order.busy = false;
+    if (order === S.order) repaintOrder();
+  }
+}
+function orderControls() {
+  const order = S.order, current = order.current;
+  const reported = S.overview?.availability?.routingPolicy?.mode;
+  const mode = current?.mode || (reported === 'strict_order' ? reported : ['round_robin', 'all_eligible_accounts', 'account_allowlist'].includes(reported) ? 'round_robin' : null);
+  const dirty = Boolean(order.draft && !sameOrder(order.draft, current));
+  const title = el('div', { class: 'row order-header' },
+    el('div', { class: 'actions' }, el('strong', {}, L('Account routing', '帳戶路由', '账户路由')),
+      mode && badge(orderModeName(mode), 'teal', true, { id: 'order-live-mode' }),
+      dirty && badge(L('Unsaved', '未儲存', '未保存'), 'amber')),
+    btn(order.open ? L('Collapse', '收起') : L('Edit order', '編輯順序', '编辑顺序'), toggleOrder,
+      { id: 'order-toggle', class: 'compact', 'aria-controls': 'order-editor', 'aria-expanded': String(!!order.open) }));
+  const editor = el('div', { id: 'order-editor', class: 'form-stack', hidden: !order.open });
+  if (!order.open) return [title, editor];
+  if (order.error) editor.append(notice(order.error, 'rose', { role: 'alert' }));
+  if (!current) {
+    editor.append(order.busy ? el('p', { role: 'status' }, L('Loading…', '載入中…', '加载中…'))
+      : btn(L('Retry', '重試', '重试'), async () => { await loadOrder(); repaintOrder(); }));
+    return [title, editor];
+  }
+  const draft = order.draft || current;
+  const accounts = S.accounts || [];
+  const byId = new Map(accounts.map(a => [a.id, a]));
+  const allowed = new Set(current.allowedAccountIds);
+  const missing = new Set(current.missingAccountIds);
+  const unavailable = id => missing.has(id) || !byId.has(id) || !allowed.has(id);
+  const strict = draft.mode === 'strict_order', locked = order.busy || order.conflict;
+  const choose = mode => {
+    if (mode === draft.mode) return;
+    // Seed a new list visibly, only on explicit switch from Round robin. Never
+    // insert new or previously excluded accounts into an existing strict order.
+    const ids = mode === 'strict_order' && !draft.accountIds.length && !order.draft
+      ? accounts.filter(a => a.enabled && a.status === 'ready' && allowed.has(a.id)).map(a => a.id)
+      : draft.accountIds;
+    editOrder(mode, ids, 'order-' + mode);
+  };
+  editor.append(el('div', { class: 'row' },
+    el('div', { class: 'segmented', role: 'group', 'aria-label': L('Routing mode', '路由模式') },
+      ['round_robin', 'strict_order'].map(mode => btn(orderModeName(mode), () => choose(mode),
+        { id: 'order-' + mode, 'aria-pressed': String(mode === draft.mode), disabled: locked }))),
+    el('span', { class: 'help' }, current.source === 'admin' ? L('Saved in Admin', '管理介面設定', '管理页设置') : L('Deployment default', '部署預設值', '部署默认值'))));
+  if (order.conflict) editor.append(notice(L('The live order changed elsewhere. Reload before editing.', '順序已在其他地方更新。請重新載入。', '顺序已在其他地方更新。请重新加载。'), 'amber', { role: 'alert' }));
+  const ids = draft.accountIds;
+  if (strict) {
+    editor.append(el('p', { class: 'help' }, L('Drag or use the arrows. New requests use the first compatible, enabled account. Busy accounts wait or return 429; only confirmed quota exhaustion advances to the next account. A broken sign-in blocks its turn.', '拖曳或用箭頭排序。新請求優先使用首個相容且已啟用的帳戶。忙碌時等待或回傳 429；只有確認額度耗盡才會遞補。登入失效會阻擋該順位。', '拖动或用箭头排序。新请求优先使用第一个兼容且已启用的账户。繁忙时等待或返回 429；只在确认额度耗尽后才切到下一个账户。登录失效会阻塞该顺位。')));
+    editor.append(orderRows(ids, byId, allowed, missing, locked, dirty));
+    if (!ids.length || ids.some(unavailable)) editor.append(notice(!ids.length
+      ? L('Add at least one account.', '請加入至少一個帳戶。', '请至少添加一个账户。')
+      : L('Remove missing or disallowed entries before saving.', '儲存前請移除失效或不允許的項目。', '保存前请移除缺失或未获允许的条目。'), 'amber', { role: 'alert' }));
+    else if (!ids.some(id => byId.get(id)?.enabled)) editor.append(notice(L('Every selected account is disabled. This order cannot serve requests.', '所選帳戶均已停用，無法處理請求。', '所选账户均已停用，无法处理请求。'), 'amber'));
+  } else editor.append(el('p', { class: 'help' }, L('Rotate among all eligible accounts allowed by the deployment, including newly added accounts. Saving clears the strict list.', '在部署政策允許的所有可用帳戶間輪詢，包含新增帳戶。儲存後會清除嚴格順序清單。', '在部署策略允许的所有可用账户间轮询，包括新账户。保存后会清空严格顺序列表。')));
+  const others = accounts.filter(a => (strict && !ids.includes(a.id)) || (!strict && !allowed.has(a.id)));
+  if (others.length) {
+    const excluded = el('div', { class: 'order-other' },
+      el('strong', {}, strict ? L('Outside this order', '未納入順序', '不在此顺序中') : L('Excluded by deployment', '部署政策排除', '部署策略排除')),
+      strict && el('p', { class: 'help' }, L('New accounts stay out until you add them.', '新增帳戶不會自動加入。', '新账户不会自动加入。')));
+    for (const a of others) excluded.append(el('div', { class: 'order-row', 'data-order-outside': a.id },
+      el('div', { class: 'order-copy' }, el('strong', {}, orderDisplayName(a)), !a.enabled && badge(t('disabled'))),
+      allowed.has(a.id) ? btn(L('Add', '加入', '添加'), () => editOrder(draft.mode, [...ids, a.id], 'order-remove-' + a.id),
+        { class: 'compact', disabled: locked || ids.length >= 128, 'aria-label': L('Add ', '加入 ', '添加 ') + orderDisplayName(a) })
+        : badge(L('Not allowed by deployment', '部署政策不允許', '部署策略不允许'))));
+    editor.append(excluded);
+  }
+  const invalid = strict && (!ids.length || ids.some(unavailable) || ids.length > 128);
+  editor.append(el('div', { class: 'row order-footer' },
+    el('span', { class: 'help', role: 'status', id: 'order-feedback', 'aria-live': 'polite' }, order.busy
+      ? L('Updating…', '更新中…') : order.saved
+        ? (DEMO ? t('demo') : L('Saved and in effect', '已儲存並生效', '已保存并生效'))
+        : L('Applies immediately and persists after restart.', '儲存後立即生效，重新啟動後仍保留。', '保存后立即生效，重启后仍保留。')),
+    el('div', { class: 'actions' },
+      btn(order.conflict ? L('Reload live order', '重新載入現行順序', '重新加载生效顺序') : L('Discard', '捨棄變更', '放弃更改'), async () => {
+        await loadOrder(true); order.saved = false; repaintOrder('order-toggle');
+      }, { id: 'order-reset', class: 'quiet', disabled: order.busy || (!dirty && !order.error && !order.conflict) }),
+      btn(L('Save and apply', '儲存並套用', '保存并应用'), saveOrder, { id: 'order-save', class: 'primary', disabled: locked || !dirty || invalid }))));
+  return [title, editor];
+}
+function orderDisplayName(a) {
+  const name = a.label || L('Unnamed account', '未命名帳戶', '未命名账户');
+  return !a.label || S.accounts.some(other => other.id !== a.id && other.label === a.label) ? name + ' · ' + a.id.slice(-6) : name;
+}
+function orderRows(ids, byId, allowed, missing, locked, dirty) {
+  let dragging = -1;
+  const list = el('ol', { class: 'order-list', id: 'order-list', 'aria-label': L('Account priority', '帳戶優先順序', '账户优先级') });
+  const move = (from, to) => {
+    if (from < 0 || to < 0 || from === to || to >= ids.length || locked) return;
+    const next = [...ids];
+    next.splice(to, 0, ...next.splice(from, 1));
+    const direction = (to === 0 || (to > from && to < ids.length - 1)) ? 'down' : 'up';
+    editOrder('strict_order', next, 'order-' + direction + '-' + ids[from]);
+  };
+  ids.forEach((id, i) => {
+    const a = byId.get(id), gone = missing.has(id) || !a;
+    const label = gone ? L('Missing account', '帳戶已移除', '账户已删除') : orderDisplayName(a);
+    const live = S.order.current.accountIds.indexOf(id);
+    const control = (symbol, action, text, fn, disabled) => btn(symbol, fn, { id: 'order-' + action + '-' + id,
+      'aria-label': text + ' ' + label, title: text, class: 'compact order-step', 'data-move': action, disabled: locked || disabled });
+    const row = el('li', { class: 'order-row', 'data-order-row': id, draggable: locked ? 'false' : 'true',
+      onDragstart: e => {
+        if (locked) return;
+        dragging = i;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(i + 1));
+      },
+      onDragover: e => { if (dragging >= 0 && dragging !== i) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; row.classList.add('drop-target'); } },
+      onDragleave: e => { if (!row.contains(e.relatedTarget)) row.classList.remove('drop-target'); },
+      onDragend: () => { dragging = -1; list.querySelectorAll('.drop-target').forEach(n => n.classList.remove('drop-target')); },
+      onDrop: e => { e.preventDefault(); move(dragging, i); dragging = -1; },
+    },
+    el('span', { class: 'order-rank', 'aria-hidden': true }, '⠿ ', num(i + 1)),
+    el('div', { class: 'order-copy' }, el('strong', {}, label),
+      dirty && live >= 0 && badge(L('Live #', '生效中 #', '当前 #') + (live + 1)),
+      gone ? badge(L('Remove to unblock', '移除以解除阻擋', '移除以解除阻塞'), 'rose')
+        : !allowed.has(id) ? badge(L('Not allowed', '不允許', '未获允许'), 'rose')
+        : !a.enabled ? badge(L('Disabled · skipped', '已停用 · 跳過', '已停用 · 跳过'))
+        : a.status !== 'ready' ? badge(L('Not ready · blocks', '未就緒 · 阻擋', '未就绪 · 阻塞'), 'amber') : null),
+    el('div', { class: 'order-buttons' },
+      control('↑', 'up', L('Move up', '上移'), () => move(i, i - 1), i === 0),
+      control('↓', 'down', L('Move down', '下移'), () => move(i, i + 1), i === ids.length - 1),
+      control('×', 'remove', L('Remove from order', '移出順序', '移出顺序'), () => editOrder('strict_order', ids.filter(other => other !== id), ids.length > 1 ? 'order-remove-' + ids[i + 1 < ids.length ? i + 1 : i - 1] : 'order-strict_order'))));
+    list.append(row);
+  });
+  return list;
+}
 function accountsPage() {
   const models = S.overview?.models || [];
   if (!models.includes(S.testModel)) S.testModel = models.includes('gemini-hydrogen') ? 'gemini-hydrogen' : (models[0] || '');
@@ -1500,6 +1718,7 @@ function accountsPage() {
     poolPulseGrid(),
     el('section', { class: 'accounts-command', 'aria-label': L('Account controls', '帳戶控制項') },
       el('div', { class: 'refresh-strip' }, el('p', { id: 'bulk-status', class: 'help', role: 'status', 'aria-live': 'polite', 'data-state': S.bulkError || S.bulkJob?.failed ? 'error' : S.bulkBusy ? 'running' : 'idle' }, bulkStatusText()), autoRefreshControl()),
+      el('div', { id: 'account-order' }, orderControls()),
       el('div', { class: 'daily-filters' },
         el('label', { class: 'search' }, L('Search accounts', '搜尋帳戶'), el('span', { class: 'search-input-wrap' }, icon('search'), el('input', { id: 'account-search', type: 'search', value: S.accountQuery, placeholder: L('Name or email', '名稱或電郵'), onInput: event => { S.accountQuery = event.target.value; $('accounts-results').replaceChildren(accountResults()); } }))),
         quickFilterPills(),
@@ -1524,7 +1743,7 @@ function accountResults() {
               el('span', { class: 'avatar', 'aria-hidden': true }, accountInitials(a)),
               el('div', { class: 'identity-copy' },
                 el('button', { type: 'button', class: 'identity-title-btn', 'data-action': 'open-drawer-title', 'data-id': a.id, onClick: () => openAccountDrawer(a.id) }, el('h2', {}, accountDisplayName(a))),
-                el('div', { class: 'daily-identity-meta' }, plan && el('span', { class: 'plan-pill' }, plan), accountNeedsSignIn(a) && el('small', { class: 'identity-flag amber' }, L('Sign-in needed', '需要重新登入')), a.routingAllowed === false && el('small', { class: 'identity-flag muted', 'data-routing-excluded': '' }, L('Not used for requests', '不會用於請求')), accountModelChips(a))))),
+                el('div', { class: 'daily-identity-meta' }, Number.isSafeInteger(a.routingPriority) && badge(L('Priority #', '順位 #', '优先级 #') + a.routingPriority, 'teal', false, { 'data-order-priority': a.routingPriority }), plan && el('span', { class: 'plan-pill' }, plan), accountNeedsSignIn(a) && el('small', { class: 'identity-flag amber' }, L('Sign-in needed', '需要重新登入')), a.routingAllowed === false && el('small', { class: 'identity-flag muted', 'data-routing-excluded': '' }, a.routingExclusionReason === 'ACCOUNT_ORDER' ? L('Outside strict order', '未納入嚴格順序', '未纳入严格顺序') : L('Not used for requests', '不會用於請求')), accountModelChips(a))))),
           btn(t(a.enabled ? 'disable' : 'enable'), () => toggleAccount(a), { class: 'enabled-switch', role: 'switch', 'aria-checked': String(a.enabled), 'data-action': 'toggle-account', 'data-id': a.id, 'aria-label': `${t(a.enabled ? 'disable' : 'enable')} ${accountDisplayName(a)}` }),
           dailyQuota(a),
           el('div', { class: 'daily-test' },
@@ -2363,6 +2582,19 @@ async function demoApi(path, method, data) {
   await new Promise(resolve => setTimeout(resolve, 180));
   const clone = value => JSON.parse(JSON.stringify(value));
   if (S.demoFault && path !== '/logout') throw { code: 'DEMO_SIMULATED_FAILURE', status: 503 };
+  if (path === '/account-order') {
+    if (method === 'PATCH') {
+      demo.order = clone(data);
+      for (const a of demo.accounts) {
+        const index = data.accountIds.indexOf(a.id);
+        a.routingPriority = index >= 0 ? index + 1 : null;
+        a.routingAllowed = data.mode === 'round_robin' || index >= 0;
+        a.routingExclusionReason = a.routingAllowed ? null : 'ACCOUNT_ORDER';
+      }
+      syncDemoState();
+    }
+    return { ...clone(demo.order || { mode: 'round_robin', accountIds: [] }), allowedAccountIds: demo.accounts.map(a => a.id), missingAccountIds: [], source: demo.order ? 'admin' : 'deployment' };
+  }
   if (path === '/accounts/quota-refresh' && method === 'POST') {
     const results = demo.accounts.map(a => ({ accountId: a.id, status: a.enabled && a.authenticationStatus === 'signed_in' ? 'queued' : 'skipped', reason: a.enabled ? 'ACCOUNT_LOGIN_REQUIRED' : 'ACCOUNT_DISABLED' }));
     const skipped = results.filter(r => r.status === 'skipped').length;

@@ -216,3 +216,197 @@ test("HTTP: a provider binding lost in the queue is not silently replayed on ano
   assert.equal(pool.stats(B).inFlight, 0);
   assert.equal(f.app.overview().metrics.active, 0);
 });
+
+const strict = (accountIds = order) => ({ mode: "strict_order", accountIds });
+const roundRobin = { mode: "round_robin", accountIds: [] };
+const readOrder = async f => (await f.admin("account-order")).json();
+const patchOrder = (f, body, headers) => f.admin("account-order", { method: "PATCH", body, headers });
+async function saveOrder(f, body) {
+  const response = await patchOrder(f, body);
+  const saved = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(saved));
+  assert.equal(saved.source, "admin");
+  assert.equal(saved.mode, body.mode);
+  assert.deepEqual(saved.accountIds, body.accountIds);
+  return saved;
+}
+
+test("Admin order: legacy defaults, live strict subset, health, effective queue and explicit round-robin", async t => {
+  const f = await fixture({ accountCount: 3, allowAutomaticRecovery: true });
+  t.after(f.close);
+  const allowedAccountIds = [B, C, A];
+  assert.deepEqual(await readOrder(f), {
+    ...roundRobin, allowedAccountIds, missingAccountIds: [], source: "deployment", queueWaitMs: 0,
+  });
+  assert.equal(Object.hasOwn(f.store.data, "accountOrder"), false);
+  const saved = await saveOrder(f, strict([A, C]));
+  assert.equal(saved.queueWaitMs, 60000);
+  assert.deepEqual(saved.allowedAccountIds, allowedAccountIds);
+  assert.deepEqual(saved, await readOrder(f));
+  assert.equal(f.app.overview().trafficShaping.queueEnabled, true);
+  assert.equal(f.app.overview().automaticRecoveryEnabled, false);
+  assert.equal((await (await f.request("/health")).json()).automaticRecoveryEnabled, false);
+  const ready = await (await f.request("/ready")).json();
+  assert.deepEqual(ready.routingPolicy, { mode: "strict_order", configuredAccountCount: 2 });
+  assert.ok(!JSON.stringify(ready).includes(A));
+  assert.equal(f.app.overview().accounts.find(a => a.id === B).routingExclusionReason, "ACCOUNT_ORDER");
+  const settings = await (await f.admin("settings", { method: "PATCH", body: { maxConcurrent: 4 } })).json();
+  assert.equal(settings.queueWaitMs, 60000);
+  assert.equal(Object.hasOwn(f.store.data.settings, "queueWaitMs"), false);
+  assert.ok(!JSON.stringify(settings).includes(A));
+  for (let i = 0; i < 3; i++) {
+    const r = await send(f); await r.text(); assert.equal(r.status, 200);
+    assert.equal(f.app.overview().requests[0].accountId, A);
+  }
+  assert.equal((await saveOrder(f, roundRobin)).queueWaitMs, 0);
+  assert.equal(f.app.overview().automaticRecoveryEnabled, true);
+  assert.equal(f.app.overview().trafficShaping.queueEnabled, false);
+  assert.equal(f.app.pool.routingAllowed(B), true);
+  assert.deepEqual((await Promise.all([f.app.pool.run(req, chosen), f.app.pool.run(req, chosen)])).map(x => x.accountId), [B, C]);
+  await f.admin("settings", { method: "PATCH", body: { queueWaitMs: 0 } });
+  assert.equal((await saveOrder(f, strict())).queueWaitMs, 0);
+  assert.equal(f.app.overview().audit.filter(a => a.action === "account-order.updated").length, 3);
+});
+
+test("Admin order: authorization, invalid and excluded IDs fail without changing deployment policy", async t => {
+  const f = await fixture({ accountCount: 3, routingAccountIds: [A, B], accountOrder: [B, C] });
+  t.after(f.close);
+  f.store.data.accounts.find(a => a.id === A).enabled = false;
+  assert.equal((await f.api("/admin/api/account-order")).status, 401);
+  assert.equal((await f.request("/admin/api/account-order", { method: "PATCH", body: roundRobin,
+    headers: { Origin: f.base } })).status, 401);
+  for (const headers of [{ Origin: "https://wrong.invalid" }, { "X-CSRF-Token": "wrong" }])
+    assert.equal((await patchOrder(f, roundRobin, headers)).status, 403);
+  for (const bad of [{}, { mode: "round_robin" }, { mode: "other", accountIds: [] },
+    { ...roundRobin, accountIds: [B] }, { ...strict(), source: "admin" }, strict(null), strict([]),
+    strict([B, B]), strict([0]), strict(["*"]), strict(Array.from({ length: 129 }, (_, i) => "acc-" + i))]) {
+    const r = await patchOrder(f, bad);
+    assert.equal(r.status, 400);
+    assert.equal((await r.json()).error.code, "INVALID_ACCOUNT_ORDER");
+  }
+  const excluded = await patchOrder(f, strict([C]));
+  assert.equal(excluded.status, 403);
+  assert.equal((await excluded.json()).error.code, "ORDERED_ACCOUNT_NOT_ALLOWED");
+  const missing = await patchOrder(f, strict(["missing"]));
+  assert.equal(missing.status, 409);
+  assert.equal((await missing.json()).error.code, "ORDERED_ACCOUNT_MISSING");
+  assert.equal((await f.admin("settings", { method: "PATCH", body: { accountOrder: strict() } })).status, 400);
+  assert.deepEqual(await readOrder(f), {
+    ...strict([B]), allowedAccountIds: [B, A], missingAccountIds: [], source: "deployment", queueWaitMs: 60000,
+  });
+  assert.equal(f.store.data.accountOrder, undefined);
+  await saveOrder(f, strict([A, B]));
+  assert.equal((await f.app.pool.run(req, chosen)).accountId, B);
+  await saveOrder(f, roundRobin);
+  assert.equal(f.app.pool.routingAllowed(C), false);
+});
+
+test("Admin order: removing a primary blocks its rank until explicitly repaired, never appends unselected accounts", async t => {
+  const f = await fixture({ accountCount: 3 });
+  t.after(f.close);
+  await saveOrder(f, strict([A, C]));
+  assert.equal((await f.admin("accounts/" + A, { method: "DELETE" })).status, 200);
+  const blocked = await readOrder(f);
+  assert.deepEqual(blocked.accountIds, [A, C]);
+  assert.deepEqual(blocked.allowedAccountIds, [B, C]);
+  assert.deepEqual(blocked.missingAccountIds, [A]);
+  const r = await send(f);
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).error.code, "ORDERED_ACCOUNT_MISSING");
+  assert.equal(f.seen.length, 0);
+  assert.equal((await patchOrder(f, strict([A, C]))).status, 409);
+  await saveOrder(f, strict([C]));
+  assert.equal((await f.app.pool.run(req, chosen)).accountId, C);
+  assert.equal(f.app.pool.routingAllowed(B), false);
+});
+
+test("Admin order: reordering preserves sessions, holds and the policy already queued; only new work changes", async t => {
+  const f = await fixture({ accountCount: 3 });
+  t.after(f.close);
+  const pool = f.app.pool;
+  await saveOrder(f, strict());
+  const sticky = { ...req, sessionId: "admin-sticky" };
+  assert.equal((await pool.run(sticky, chosen)).accountId, A);
+  const busy = [pool.reserveSlot(model), pool.reserveSlot(model)];
+  const pending = send(f);
+  await until(() => f.app.overview().metrics.queued === 1);
+  await saveOrder(f, strict([B, A, C]));
+  assert.equal(f.app.overview().metrics.queued, 1);
+  assert.equal((await pool.run(req, chosen)).accountId, B);
+  busy[0].release();
+  const result = await pending;
+  assert.equal(result.status, 200);
+  await result.text();
+  assert.equal(f.app.overview().requests[0].accountId, A);
+  busy[1].release();
+  assert.equal((await pool.run(sticky, chosen)).accountId, A);
+  const confirmed = await pool.run(req, async id => { if (id === B) throw exhausted(); return id; });
+  assert.equal(confirmed.accountId, A);
+  const holds = pool.snapshotAccounts().find(a => a.id === B).quotaHolds;
+  assert.equal(holds.length, 1);
+  await saveOrder(f, strict([B, C, A]));
+  assert.deepEqual(pool.snapshotAccounts().find(a => a.id === B).quotaHolds, holds);
+  assert.equal((await pool.run(req, chosen)).accountId, C);
+  await saveOrder(f, roundRobin);
+  await saveOrder(f, strict([B, A]));
+  assert.equal((await pool.run(req, chosen)).accountId, A);
+  await assert.rejects(pool.run({ ...req, preferredAccountId: C }, chosen), { code: "SESSION_ACCOUNT_UNAVAILABLE" });
+});
+
+test("Admin order: switching to round-robin mid-generation preserves admitted strict retry and shared capacity", async t => {
+  const f = await fixture({ accountCount: 3 });
+  t.after(f.close);
+  await saveOrder(f, strict());
+  const pool = f.app.pool;
+  const slots = [0, 1].map(() => pool.reserveSlot(model, { boundAccountId: B }));
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  f.robin.openTurn = () => ({
+    events: (async function* () {
+      if (++calls === 1) {
+        await gate;
+        yield { type: "frame", bytes: downgrade(6) };
+      } else {
+        yield { type: "frame", bytes: textFrame("recovered") };
+      }
+      yield { type: "end", grpcStatus: 0, httpStatus: 200 };
+    })(), cancel() { release(); },
+  });
+  const pending = send(f);
+  await until(() => calls === 1);
+  assert.equal(pool.stats(A).inFlight, 1);
+  assert.equal((await saveOrder(f, roundRobin)).queueWaitMs, 0);
+  release();
+  await until(() => f.app.overview().metrics.queued === 1);
+  assert.equal(calls, 1);
+  assert.equal(pool.stats(B).inFlight, 2);
+  slots[0].release();
+  const response = await pending; await response.text();
+  assert.equal(response.status, 200);
+  assert.equal(f.app.overview().requests[0].accountId, B);
+  assert.equal(calls, 2);
+  slots[1].release();
+  assert.ok(pool.snapshotAccounts().every(a => a.inFlight === 0));
+  await saveOrder(f, strict());
+  assert.equal((await pool.run(req, chosen)).accountId, B);
+});
+
+test("Admin order: a failed persistence attempt never publishes an uncommitted policy", async t => {
+  const f = await fixture({ accountCount: 3, accountOrder: order });
+  t.after(f.close);
+  const original = f.store.save.bind(f.store);
+  const before = await readOrder(f);
+  f.store.save = () => { throw Error("synthetic write error"); };
+  assert.equal((await patchOrder(f, roundRobin)).status, 500);
+  assert.deepEqual(await readOrder(f), before);
+  f.store.save = original;
+  const saved = await saveOrder(f, strict([B, A]));
+  f.store.save = () => { throw Error("synthetic write error"); };
+  assert.equal((await patchOrder(f, roundRobin)).status, 500);
+  assert.deepEqual(await readOrder(f), saved);
+  f.store.save = () => { original(); throw Object.assign(Error("synthetic directory fsync"), { stateCommitted: true }); };
+  assert.equal((await patchOrder(f, roundRobin)).status, 500);
+  assert.equal((await readOrder(f)).mode, "round_robin");
+  f.store.save = original;
+});

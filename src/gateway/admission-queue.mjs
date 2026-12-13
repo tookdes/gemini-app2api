@@ -118,8 +118,8 @@ export class AdmissionQueue {
     };
   }
 
-  canAcceptMore(rawBytes = 0) {
-    if (this.#closed || !this.enabled()) return false;
+  canAcceptMore(rawBytes = 0, waitMs = this.queueWaitMs) {
+    if (this.#closed || !Number.isSafeInteger(waitMs) || waitMs < MIN_QUEUE_WAIT_MS || waitMs > MAX_QUEUE_WAIT_MS) return false;
     const bytes = Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : 0;
     if (this.#waiters.size >= this.maxPending) return false;
     if (this.getActive() + this.#waiters.size >= this.maxTotalSockets) return false;
@@ -164,6 +164,9 @@ export class AdmissionQueue {
     // An already admitted generation may have to wait for the next ordered
     // account. It retains its global slot, but must release the old account.
     accountOnly = false,
+    // A strict retry keeps its mode's default even if Admin just switched
+    // new traffic to round-robin with a different implicit wait.
+    waitMs = this.queueWaitMs,
   }) {
     if (this.#closed) {
       return Promise.reject(Object.assign(fault("SERVER_SHUTDOWN", 503), { retryAfterSeconds: 2 }));
@@ -184,13 +187,13 @@ export class AdmissionQueue {
       return Promise.resolve(this.#createGrant(immediate, 0, accountOnly));
     }
     const bytes = Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : 0;
-    if (!this.canAcceptMore(bytes)) {
+    if (!this.canAcceptMore(bytes, waitMs)) {
       this.#totalRejectedFull++;
       return Promise.reject(fault("GATEWAY_BUSY", 429));
     }
     const effectiveWaitMs = Number.isFinite(maxWaitMs) && maxWaitMs > 0
-      ? Math.min(this.queueWaitMs, Math.floor(maxWaitMs))
-      : this.queueWaitMs;
+      ? Math.min(waitMs, Math.floor(maxWaitMs))
+      : waitMs;
     if (effectiveWaitMs <= 0) {
       this.#totalTimedOut++;
       return Promise.reject(fault("GATEWAY_BUSY", 429));

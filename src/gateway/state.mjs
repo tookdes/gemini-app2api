@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 // Default desktop OAuth 2.0 loopback client configuration for out-of-the-box sign-in.
 // Fill in clientId, clientSecret, and scopes below before publishing.
 import { DEFAULT_OAUTH_PROFILE, fault } from './oauth-client-defaults.mjs';
+import { normalizeAdminAccountOrder } from './routing-policy.mjs';
 export { DEFAULT_OAUTH_PROFILE, fault };
 function normalizeOAuthProfile(input) {
   const p = (Array.isArray(input) ? input : [input]).find(
@@ -605,6 +606,8 @@ export class StateStore {
     )
       throw fault("INVALID_STATE", 503);
     validateSettings(currentStoredSettings(loaded.settings));
+    if (Object.hasOwn(loaded, "accountOrder"))
+      loaded.accountOrder = normalizeAdminAccountOrder(loaded.accountOrder);
     if (
       (loaded.profile === null || loaded.profile === undefined) &&
       loaded.accounts.length === 0 &&
@@ -899,6 +902,22 @@ export class StateStore {
       }
     }
     return this.settings();
+  }
+  // Routing is an Admin-only top-level override, not a general setting. Never
+  // expose account IDs in public health, diagnostics or ordinary settings.
+  updateAccountOrder(value) {
+    const previous = this.data.accountOrder;
+    this.data.accountOrder = normalizeAdminAccountOrder(value);
+    try {
+      this.save();
+    } catch (err) {
+      if (!err?.stateCommitted) {
+        if (previous === undefined) delete this.data.accountOrder;
+        else this.data.accountOrder = previous;
+      }
+      throw err;
+    }
+    return this.data.accountOrder;
   }
   updateSettings(value) {
     validateSettings(value, { partial: true });

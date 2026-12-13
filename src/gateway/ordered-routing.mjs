@@ -15,12 +15,18 @@ const isRobin = (account, autoRoute) =>
   (account.providerMode !== 'web-agent' && (autoRoute ?? (account.providerMode === 'auto' ? 'web-agent' : 'robin')) !== 'web-agent');
 
 export class OrderedRouting {
-  #holds = new Map();
-  constructor(ids, { now, onCapacityChange, allowlist }) {
-    this.ids = normalizeAccountOrder(ids).filter(id => !allowlist || allowlist.has(id));
+  #holds;
+  constructor(ids, { now, onCapacityChange, allowlist, previous }) {
+    // Each queued or running turn keeps its immutable policy while all policy
+    // versions share live exhaustion evidence and the same pool counters.
+    this.#holds = previous ? previous.#holds : new Map();
+    this.ids = ids === null ? null
+      : Object.freeze(normalizeAccountOrder(ids).filter(id => !allowlist || allowlist.has(id)));
     this.now = now;
     this.onCapacityChange = onCapacityChange;
+    Object.freeze(this);
   }
+  get strict() { return this.ids !== null; }
   hold(id, model) {
     const entry = this.#holds.get(id)?.get(model);
     if (entry && entry.recheckAt <= this.now()) {

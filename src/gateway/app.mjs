@@ -22,6 +22,7 @@ import {
 import { ContinuationCache, buildContinuationPlan } from "./continuation-cache.mjs";
 import { QUOTA_DOWNGRADE_REASONS, quotaDowngradeCode, isExplicitQuotaFailure } from "./quota-failover.mjs";
 import { fault } from "./state.mjs";
+import { normalizeAdminAccountOrder } from "./routing-policy.mjs";
 import { resolveSessionIdentity, describeRequest } from "./request-identity.mjs";
 import { extractSafeUpstreamMessage, safeNativeEvidence } from "./native-evidence.mjs";
 import { RequestResumption } from './request-resumption.mjs';
@@ -367,7 +368,15 @@ export function createGateway({
     throw fault("INVALID_DOWNGRADE_BACKOFF_RETRIES");
   }
   const hasStoredSetting = (key) => Object.hasOwn(store.data?.settings || {}, key);
-  const liveQueueWaitMs = () => (queueWaitMs !== undefined && !hasStoredSetting("queueWaitMs") ? queueWaitMs : store.settings().queueWaitMs);
+  const configuredOrder = () => {
+    const saved = store.data.accountOrder;
+    if (saved === undefined) return accountOrder;
+    return saved.mode === "strict_order" ? saved.accountIds : null;
+  };
+  const liveQueueWaitMs = (routing = pool.routing) => {
+    if (hasStoredSetting("queueWaitMs")) return store.settings().queueWaitMs;
+    return queueWaitMs ?? store.queueWaitMsDefault ?? (routing.strict ? 60000 : 0);
+  };
   const liveQueueMaxPending = () => (queueMaxPending !== undefined && !hasStoredSetting("queueMaxPending") ? queueMaxPending : store.settings().queueMaxPending);
   const liveDowngradeBackoffRetries = () => (downgradeBackoffRetries !== undefined && !hasStoredSetting("downgradeBackoffRetries") ? downgradeBackoffRetries : store.settings().downgradeBackoffRetries);
   const normalizedProbeHosts = parseProbeHosts(probeHosts);
@@ -444,7 +453,7 @@ export function createGateway({
     downgradeBackoffScheduleMs,
     downgradeBackoffJitter,
     routingAccountIds,
-    accountOrder,
+    accountOrder: configuredOrder(),
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
@@ -509,13 +518,24 @@ export function createGateway({
     transports: ["robin", "web-agent"],
     callerToolProtocols: process.env.GATEWAY_NATIVE_CALLER_TOOLS === "0" ? ["prompt"] : ["native-task", "prompt"],
   };
-  const recoveryFlags = {
+  const accountOrderView = () => {
+    const allowedAccountIds = accounts.list().map(a => a.id).filter(id => pool.deploymentAllows(id));
+    const accountIds = pool.routing.ids ?? [];
+    return {
+      mode: pool.strictOrder ? "strict_order" : "round_robin",
+      accountIds, allowedAccountIds,
+      missingAccountIds: accountIds.filter(id => !allowedAccountIds.includes(id)),
+      source: store.data.accountOrder === undefined ? "deployment" : "admin",
+      queueWaitMs: liveQueueWaitMs(),
+    };
+  };
+  const recoveryFlags = () => ({
     generalFailoverDisabled: pool.strictOrder || !allowFailover,
     quotaFailoverEnabled: pool.strictOrder
       ? (allowFailover || pool.allowQuotaFailover || pool.allowAutomaticRecovery) : pool.allowQuotaFailover,
     emptyResponseFailoverEnabled: !pool.strictOrder && pool.allowEmptyResponseFailover,
     automaticRecoveryEnabled: !pool.strictOrder && pool.allowAutomaticRecovery,
-  };
+  });
   const overview = () => {
     const times = requests.map((r) => r.durationMs).sort((a, b) => a - b),
       quantile = (p) =>
@@ -528,7 +548,7 @@ export function createGateway({
       mode: "native-direct",
       toolProtocol: "prompt",
       routingCapabilities,
-      ...recoveryFlags,
+      ...recoveryFlags(),
       requestResumption: { enabled: allowAutomaticRecovery, ...resumption.snapshot() },
       trafficShaping: {
         queueEnabled: admission.enabled(),
@@ -579,6 +599,7 @@ export function createGateway({
     { owner, route, playground = false, mcp = false, accountTestId = null, canonical: preNormalized = null, identity: preIdentity = null, admissionGrant = null, continuationPlan: preContinuationPlan = null } = {},
   ) {
     let grant = admissionGrant;
+    const routing = grant?.reservation?.routing ?? pool.routing;
     const releaseGrant = () => {
       if (!grant) return;
       const g = grant;
@@ -706,7 +727,7 @@ export function createGateway({
         ? (provider.selectionHintFor?.(owner, canonical, identity.sessionId) ?? null)
         : null;
       const boundAccountId = providerSelectionHint?.preferredAccountId ??
-        (pool.strictOrder && continuationPlan?.canHit
+        (routing.strict && continuationPlan?.canHit
           ? continuationCache.peekAccountId(owner, cachePartition, continuationPlan.prefixHash)
           : null);
       if (grant?.reservation?.boundAccountId && grant.reservation.boundAccountId !== boundAccountId) {
@@ -725,7 +746,7 @@ export function createGateway({
         } else if (continuationPlan.canHit) {
           const availableAccountIds = grant?.reservation?.accountId
             ? new Set([grant.reservation.accountId])
-            : new Set(pool.available(canonical.model, autoRoute, { boundAccountId }).map((a) => a.id));
+            : new Set(pool.available(canonical.model, autoRoute, { boundAccountId, routing }).map((a) => a.id));
           lease = continuationCache.acquireLease({
             owner,
             partition: cachePartition,
@@ -892,12 +913,13 @@ export function createGateway({
             deadlineAt,
             autoRoute,
             preferredAccountId: boundAccountId ?? lease?.accountId ?? null,
-            acquireOrderedSlot: pool.strictOrder && admission.enabled() ? async selectionHint => {
-              if (!admission.enabled()) return null;
+            acquireOrderedSlot: routing.strict && liveQueueWaitMs(routing) > 0 ? async selectionHint => {
+              const waitMs = liveQueueWaitMs(routing);
+              if (waitMs === 0) return null;
               const remaining = deadlineAt - Date.now();
               if (remaining <= 0) throw fault("REQUEST_DEADLINE", 504);
               const next = await admission.acquire({
-                model: canonical.model, selectionHint, accountOnly: true,
+                model: canonical.model, selectionHint, accountOnly: true, waitMs,
                 rawBytes: body.__promptBytes ?? 0, signal: controller.signal, maxWaitMs: remaining,
               });
               queueWaitMsValue += next.queueWaitMs;
@@ -1188,7 +1210,7 @@ export function createGateway({
           toolProtocol: "prompt",
           routingCapabilities,
           liveValidation: !allowFailover && !pool.allowQuotaFailover && !pool.allowEmptyResponseFailover && !pool.allowAutomaticRecovery,
-          ...recoveryFlags,
+          ...recoveryFlags(),
         });
       if (req.method === "GET" && p === "/ready")
         return json(
@@ -1275,6 +1297,30 @@ export function createGateway({
           return json(res, overview());
         if (req.method === "GET" && p === "/admin/api/accounts")
           return json(res, { accounts: pool.snapshotAccounts() });
+        if (p === "/admin/api/account-order" && req.method === "GET")
+          return json(res, accountOrderView());
+        if (p === "/admin/api/account-order" && req.method === "PATCH") {
+          const input = await readJson(req, 32 * 1024);
+          if (req.aborted || res.destroyed) return;
+          const value = normalizeAdminAccountOrder(input);
+          const existing = new Set(accounts.list().map(a => a.id));
+          for (const id of value.accountIds) {
+            if (!existing.has(id)) throw fault("ORDERED_ACCOUNT_MISSING", 409);
+            if (!pool.deploymentAllows(id)) throw fault("ORDERED_ACCOUNT_NOT_ALLOWED", 403);
+          }
+          const before = store.data.accountOrder;
+          try {
+            store.updateAccountOrder(value);
+          } finally {
+            // A post-rename durability error can still leave the new state
+            // committed. Reflect exactly the state that survived the write.
+            if (store.data.accountOrder !== before) {
+              pool.setAccountOrder(configuredOrder());
+              auditEvent("account-order.updated");
+            }
+          }
+          return json(res, accountOrderView());
+        }
         if (req.method === 'POST' && p === '/admin/api/accounts/quota-refresh') {
           const input = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
@@ -1463,7 +1509,7 @@ export function createGateway({
             provider.sessions?.clear();
           }
           auditEvent("settings.updated");
-          return json(res, { ...effectiveSettings(), ...value, port: effectiveSettings().port });
+          return json(res, effectiveSettings());
         }
         if (p === "/admin/api/diagnostics" && req.method === "GET") {
           const o = overview();
@@ -1613,7 +1659,7 @@ export function createGateway({
               baseHint?.preferredAccountId ??
               null;
             const selectionHint = {
-              ...baseHint, preferredAccountId, autoRoute: provider.autoRouteFor?.(canonical),
+              ...baseHint, preferredAccountId, routing: pool.routing, autoRoute: provider.autoRouteFor?.(canonical),
               boundAccountId: providerHint?.preferredAccountId ?? cachedAccountId,
             };
             admissionGrant = await admission.acquire({
@@ -1718,7 +1764,7 @@ export function createGateway({
             if (canonical) {
               admissionGrant = await admission.acquire({
                 model: canonical.model,
-                selectionHint: { autoRoute: provider.autoRouteFor?.(canonical) },
+                selectionHint: { routing: pool.routing, autoRoute: provider.autoRouteFor?.(canonical) },
                 rawBytes: payloadBytes,
                 req,
                 res,

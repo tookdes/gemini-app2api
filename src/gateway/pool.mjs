@@ -153,7 +153,7 @@ export function planRetry(failure, ledger, policy, availability) {
 }
 export class AccountPool {
   #routingAccountIds;
-  #order;
+  #routing;
   #telemetry;
   #pacing = new Map();
   constructor(accounts, {
@@ -193,9 +193,7 @@ export class AccountPool {
     this.onCapacityChange = onCapacityChange;
     const ids = normalizeRoutingAccountIds(routingAccountIds);
     this.#routingAccountIds = ids === null ? null : new Set(ids);
-    this.#order = accountOrder === null ? null : new OrderedRouting(accountOrder, {
-      now, onCapacityChange, allowlist: this.#routingAccountIds,
-    });
+    this.setAccountOrder(accountOrder);
     this.#telemetry = new ModelTelemetry({ now: this.now });
     this.sessions = new Map();
     this.runtime = new Map();
@@ -208,13 +206,22 @@ export class AccountPool {
     const raw = this.#getDowngradeBackoffRetries ? this.#getDowngradeBackoffRetries() : this.#staticDowngradeBackoffRetries;
     return Number.isInteger(raw) && raw >= 0 ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, raw) : 0;
   }
-  get strictOrder() { return this.#order !== null; }
-  routingAllowed(id) {
-    if (this.#order) return this.#order.ids.includes(id);
+  setAccountOrder(accountOrder) {
+    this.#routing = new OrderedRouting(accountOrder, {
+      now: this.now, onCapacityChange: this.onCapacityChange,
+      allowlist: this.#routingAccountIds, previous: this.#routing,
+    });
+  }
+  get routing() { return this.#routing; }
+  get strictOrder() { return this.#routing.strict; }
+  deploymentAllows(id) {
     return this.#routingAccountIds === null || this.#routingAccountIds.has(id);
   }
+  routingAllowed(id) {
+    return this.strictOrder ? this.#routing.ids.includes(id) : this.deploymentAllows(id);
+  }
   routingPolicy() {
-    if (this.#order) return { mode: 'strict_order', configuredAccountCount: this.#order.ids.length };
+    if (this.strictOrder) return { mode: 'strict_order', configuredAccountCount: this.#routing.ids.length };
     return { mode: this.#routingAccountIds === null ? 'all_eligible_accounts' : 'account_allowlist', configuredAccountCount: this.#routingAccountIds?.size ?? null };
   }
   modelTelemetry() {
@@ -266,17 +273,18 @@ export class AccountPool {
     }
   }
   close() {
-    this.#order?.close();
+    this.#routing.close();
     for (const entry of this.#pacing.values()) clearTimeout(entry.timer);
     this.#pacing.clear();
   }
   #isStructurallyEligible(account, model, autoRoute) {
-    return this.routingAllowed(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model, autoRoute);
+    return this.deploymentAllows(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model, autoRoute);
   }
   unavailableError(model, hint = {}) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return fault("NO_AVAILABLE_ACCOUNTS", 503);
-    if (this.#order) return this.#order.target(this.accounts.list(), model, hint?.autoRoute, hint ?? {}).error ?? null;
+    const routing = hint?.routing ?? this.#routing;
+    if (routing.strict) return routing.target(this.accounts.list(), model, hint?.autoRoute, hint ?? {}).error ?? null;
     return this.accounts.list().some(a => this.#isStructurallyEligible(a, model, hint?.autoRoute))
       ? null : fault("NO_AVAILABLE_ACCOUNTS", 503);
   }
@@ -287,15 +295,15 @@ export class AccountPool {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return [];
     const now = this.now();
-    if (this.#order) {
-      const { account } = this.#order.target(this.accounts.list(), model, autoRoute, hint);
+    const routing = hint?.routing ?? this.#routing;
+    if (routing.strict) {
+      const { account } = routing.target(this.accounts.list(), model, autoRoute, hint);
       return account && this.stats(account.id).inFlight < 2 ? [account] : [];
     }
     return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, autoRoute) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
   }
   #selectAccount(choices, { preferredAccountId = null, avoidAccountId = null } = {}) {
     if (!choices.length) return null;
-    if (this.#order) return choices[0];
     let candidates = choices;
     if (avoidAccountId) {
       const alternatives = candidates.filter(a => a.id !== avoidAccountId);
@@ -310,7 +318,7 @@ export class AccountPool {
     if (!session) return null;
     if (!session.inFlight && this.now() - session.lastUsedAt > this.settings().sessionTtlMs) return null;
     const targetModel = canonicalModel(model);
-    if (this.#order && (!session.turns || session.model !== targetModel)) return null;
+    if (this.strictOrder && (!session.turns || session.model !== targetModel)) return null;
     const avoidAccountId = session.lastFailure?.model === targetModel ? session.lastFailure.accountId : null;
     return { preferredAccountId: session.accountId ?? null, avoidAccountId };
   }
@@ -320,7 +328,8 @@ export class AccountPool {
       ? { preferredAccountId: selectionHint, avoidAccountId: null }
       : (selectionHint ?? {});
     const choices = this.available(model, hint.autoRoute, hint);
-    const account = this.#selectAccount(choices, hint);
+    const routing = hint.routing ?? this.#routing;
+    const account = routing.strict ? choices[0] : this.#selectAccount(choices, hint);
     if (!account) return null;
     const stat = this.stats(account.id);
     stat.inFlight++;
@@ -329,7 +338,8 @@ export class AccountPool {
     return {
       accountId: account.id,
       model,
-      ...(this.#order && hint.boundAccountId ? { boundAccountId: hint.boundAccountId } : {}),
+      routing,
+      ...(routing.strict && hint.boundAccountId ? { boundAccountId: hint.boundAccountId } : {}),
       adopt: () => {
         if (adopted || released) return false;
         adopted = true;
@@ -353,9 +363,10 @@ export class AccountPool {
       const eligible = ACCOUNT_MODELS.some(model => byModel[model]);
       return {
         ...a, ...stat,
-        ...(this.#order?.details(a.id) ?? {}),
+        ...(this.strictOrder ? this.#routing.details(a.id) : {}),
         routingAllowed: this.routingAllowed(a.id),
-        routingExclusionReason: this.routingAllowed(a.id) ? null : 'DEPLOYMENT_ACCOUNT_ALLOWLIST',
+        routingExclusionReason: !this.deploymentAllows(a.id) ? 'DEPLOYMENT_ACCOUNT_ALLOWLIST'
+          : this.routingAllowed(a.id) ? null : 'ACCOUNT_ORDER',
         routingEligibilityByModel: byModel,
         planExcludedModels,
         modelStates: states, modelTelemetry: this.#telemetry.account(a.id), routingEligible: eligible,
@@ -380,7 +391,7 @@ export class AccountPool {
     // its counter until that request releases it, but remove future affinity.
     for (const session of this.sessions.values()) if (session.accountId === id) { session.accountId = null; session.lastFailure = null; }
     this.#clearPacingForAccount(id);
-    this.#order?.clear(id);
+    this.#routing.clear(id);
     if (!this.runtime.get(id)?.inFlight) this.runtime.delete(id);
     this.#telemetry.forgetAccount(id);
     this.onCapacityChange();
@@ -406,15 +417,15 @@ export class AccountPool {
     if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
     stat.inFlight++; stat.requests++; stat.lastUsedAt = this.now();
     this.#telemetry.start(accountId, model, { isRetry: false });
-    const priorHold = this.#order?.hold(accountId, model);
+    const priorHold = this.#routing.hold(accountId, model);
     try {
       const result = await execute(accountId, { owner: "admin-account-test", sessionId: null, signal, failover: false, accountTest: true });
       this.#telemetry.succeed(accountId, model, result);
       // Only a verified test started AFTER this hold can release it. A late
       // success from a previously admitted turn is not recovery evidence.
-      if (priorHold && this.#order.hold(accountId, model) === priorHold &&
+      if (priorHold && this.#routing.hold(accountId, model) === priorHold &&
           result?.providerMode !== "web-agent" && verifiedState(model, result)) {
-        this.#order.clear(accountId, model);
+        this.#routing.clear(accountId, model);
       }
       return { result, accountId, sessionId: crypto.randomUUID() };
     } catch (error) {
@@ -458,7 +469,8 @@ export class AccountPool {
     session.activeRequests++; session.inFlight = true;
     // Affinity is a per-request preference. Concurrent requests do not mutate
     // each other's route or require a single request to own the session.
-    const stickyId = this.#order && (!session.turns || session.model !== model) ? null : session.accountId;
+    const routing = reservation?.routing ?? this.#routing;
+    const stickyId = routing.strict && (!session.turns || session.model !== model) ? null : session.accountId;
     const preferredId = preferredAccountId || stickyId, previousModel = session.model, remembered = session.lastFailure;
     const tried = new Set();
     let previous = null, emptyRecoveries = 0, shortOutputRecoveries = 0, toolProtocolRecoveries = 0, sameAccountRetries = 0, downgradeBackoffRetries = 0, sameAccountRetryId = null, retryDelayMs = 0, formatRecoveryCode = null, formatRecoveryReason = null, quotaFailures = 0, outcome = null;
@@ -506,11 +518,11 @@ export class AccountPool {
         let preReserved = false;
         const carried = attempt === 0 ? boundaryRecovery : null;
 
-        if (this.#order) {
-          const hint = { autoRoute, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
+        if (routing.strict) {
+          const hint = { routing, autoRoute, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
           // Revalidate pre-admission grants: the selected account could have
           // exhausted (or recovered) while the handler waited for its turn.
-          let target = this.#order.target(this.accounts.list(), model, autoRoute, hint);
+          let target = routing.target(this.accounts.list(), model, autoRoute, hint);
           if (target.error) throw target.error.code === "NATIVE_QUOTA_EXHAUSTED" && orderedQuotaError ? orderedQuotaError : target.error;
           if (tried.has(target.account.id)) throw orderedQuotaError;
           if (reservation && reservation.accountId !== target.account.id) {
@@ -520,7 +532,7 @@ export class AccountPool {
           if (!reservation && acquireOrderedSlot) {
             reservation = await acquireOrderedSlot(hint);
             if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
-            target = this.#order.target(this.accounts.list(), model, autoRoute, hint);
+            target = routing.target(this.accounts.list(), model, autoRoute, hint);
             if (target.error) throw target.error;
             if (tried.has(target.account.id)) throw orderedQuotaError;
           }
@@ -547,7 +559,7 @@ export class AccountPool {
         }
 
         if (!account && heldSlot) {
-          const alternatives = this.available(model, autoRoute).filter(a => !tried.has(a.id));
+          const alternatives = this.available(model, autoRoute, { routing }).filter(a => !tried.has(a.id));
           if (alternatives.length > 0) {
             // Atomically claim the alternative account's slot BEFORE releasing heldSlot
             // (releasing triggers admission.pump() synchronously, which could otherwise
@@ -578,9 +590,9 @@ export class AccountPool {
         }
 
         if (!account) {
-          let choices = this.available(model, autoRoute).filter(a => !tried.has(a.id));
+          let choices = this.available(model, autoRoute, { routing }).filter(a => !tried.has(a.id));
           if (!choices.length && sameAccountRetryId) {
-            choices = this.available(model, autoRoute).filter(a => a.id === sameAccountRetryId);
+            choices = this.available(model, autoRoute, { routing }).filter(a => a.id === sameAccountRetryId);
             sameAccountRetryId = null;
           }
           account = this.#selectAccount(choices, {
@@ -606,7 +618,7 @@ export class AccountPool {
         let keepSlotForBackoff = false;
         try {
           const result = await execute(account.id, { owner, sessionId: sessionId ?? null, responseSessionId: id, signal,
-            ...(this.#order ? { strictAccountOrder: true } : {}),
+            ...(routing.strict ? { strictAccountOrder: true } : {}),
             failover: previous !== null, failoverReason: previous?.reason ?? null, recoveryCode: formatRecoveryCode, recoveryReason: formatRecoveryReason });
           this.#telemetry.succeed(account.id, model, result);
           outcome = { accountId: account.id, model, lastFailure: null };
@@ -632,10 +644,10 @@ export class AccountPool {
             model,
             lastFailure: (!benignPostIdle && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
           };
-          if (this.#order) {
+          if (routing.strict) {
             // This policy supersedes broad recovery toggles. Only a verified
             // refusal advances the rank. Never replay a bound provider turn.
-            const confirmed = this.#order.noteFailure(account, model, autoRoute, error);
+            const confirmed = routing.noteFailure(account, model, autoRoute, error);
             if (!confirmed || error.responseStarted || preferredAccountId ||
                 !(this.allowFailover || this.allowQuotaFailover || this.allowAutomaticRecovery)) throw error;
             orderedQuotaError = error;
@@ -643,7 +655,7 @@ export class AccountPool {
             quotaFailures++;
             continue;
           }
-          const hasAlternative = this.available(model, autoRoute).some(a => !tried.has(a.id));
+          const hasAlternative = this.available(model, autoRoute, { routing }).some(a => !tried.has(a.id));
           const decision = planRetry(
             {
               error,

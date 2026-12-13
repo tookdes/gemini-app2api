@@ -531,3 +531,71 @@ test("strict account order is opt-in at startup and uses a bounded queue unless 
   assert.equal(JSON.parse(bad.errors.trim()).code, "INVALID_ACCOUNT_ORDER");
   assert.deepEqual(fs.readFileSync(path.join(directory, "state.json")), before);
 });
+
+test("Admin order survives restart, overrides deployment defaults, honors the hard allowlist and rejects corrupt state", async t => {
+  const directory = state(t);
+  const store = new StateStore({ directory, adminPassword: password });
+  store.data.accounts = ["acc-0", "acc-1", "acc-2"].map(id => ({
+    id, label: "Fixture", enabled: true, status: "ready", refreshToken: "synthetic-refresh",
+  }));
+  store.save();
+  async function run(overrides, check) {
+    const running = await launch(t, directory, overrides);
+    const { origin } = running.event;
+    try {
+      const login = await fetch(origin + "/admin/api/login", {
+        method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify({ password }),
+      });
+      const headers = {
+        Cookie: login.headers.get("set-cookie").split(";")[0],
+        "X-CSRF-Token": (await login.json()).csrf,
+        Origin: origin, "Content-Type": "application/json",
+      };
+      await check(async body => {
+        const r = await fetch(origin + "/admin/api/account-order", {
+          headers, ...(body ? { method: "PATCH", body: JSON.stringify(body) } : {}),
+        });
+        assert.equal(r.status, 200);
+        return r.json();
+      });
+    } finally {
+      running.child.kill("SIGTERM");
+      await running.exited;
+    }
+  }
+  const deployment = { GATEWAY_ACCOUNT_ORDER: '["acc-1","acc-0"]' };
+  const saved = { mode: "strict_order", accountIds: ["acc-2", "acc-1"] };
+  await run(deployment, async policy => {
+    assert.deepEqual((await policy()).accountIds, ["acc-1", "acc-0"]);
+    assert.equal((await policy(saved)).source, "admin");
+  });
+  await run({}, async policy => {
+    const current = await policy();
+    assert.equal(current.source, "admin");
+    assert.deepEqual(current.accountIds, saved.accountIds);
+    assert.equal(current.queueWaitMs, 60000);
+  });
+  await run({ ...deployment, GATEWAY_ROUTING_ACCOUNT_IDS: '["acc-1"]', GATEWAY_QUEUE_WAIT_MS: "0" }, async policy => {
+    const current = await policy();
+    assert.deepEqual(current.accountIds, ["acc-1"]);
+    assert.deepEqual(current.allowedAccountIds, ["acc-1"]);
+    assert.equal(current.queueWaitMs, 0);
+  });
+  await run(deployment, async policy => {
+    assert.deepEqual((await policy()).accountIds, saved.accountIds);
+    assert.equal((await policy({ mode: "round_robin", accountIds: [] })).queueWaitMs, 0);
+  });
+  await run(deployment, async policy => {
+    const current = await policy();
+    assert.equal(current.source, "admin");
+    assert.equal(current.mode, "round_robin");
+    assert.equal(current.queueWaitMs, 0);
+    assert.deepEqual(current.accountIds, []);
+  });
+  store.reload();
+  store.data.accountOrder = { mode: "strict_order", accountIds: [] };
+  store.save();
+  const bad = await launch(t, directory);
+  assert.equal((await bad.exited)[0], 1);
+  assert.equal(JSON.parse(bad.errors.trim()).code, "INVALID_ACCOUNT_ORDER");
+});

@@ -154,7 +154,9 @@ curl -fsS http://127.0.0.1:18989/v1/chat/completions \
 <a id="quota-consumption"></a>
 ## 模型与配额
 
-**网关按账号顺序使用**：在私有 `.env` 中设置 `GATEWAY_ACCOUNT_ORDER='["acc_A","acc_B","acc_C"]'`，换成管理接口 `GET /admin/api/accounts` 返回的实际 ID，重启网关或重建 Compose 容器。新请求优先 A；A 并发满时排队（默认 60 秒，管理台已保存的设置优先），只有 Robin 确认该模型配额耗尽才轮到 B。普通 429、临时限速和 502 不切号；Web Agent 没有已验证的耗尽信号。取消此配置恢复原轮询策略。[续轮、复查与限制](docs/OPERATIONS.md#strict-account-order)
+**按账户顺序用完配额**：打开管理台的 **账户 → 账户路由 → 编辑顺序 → 严格顺序**，拖动账户或用 ↑↓ 排成 A → B → C，再点 **保存并应用**。不用填 ID，也不用重启。正在运行和已排队的请求保持原策略；新请求使用新顺序。要恢复轮询，选 **轮询** 再保存。保存的策略重启后仍有效，优先于 `GATEWAY_ACCOUNT_ORDER`，不能绕过部署白名单。
+
+A 并发满时排队（默认 60 秒，显式设置优先），不会借用 B。只有 Robin 确认该模型配额耗尽才自动切换；普通 429、临时限速和 502 都不会切号，Web Agent 也没有已验证的耗尽信号。× 只移出顺序，不删除账户。直接删掉排序中的账户会在轮到该位置时报错，请从顺序中移除缺失项并保存。[续轮、复查与管理接口](docs/OPERATIONS.md#strict-account-order)
 
 | 模型别名 | 定位 | 原生模式 | 建议 `context_window` |
 |---|---|---:|---|

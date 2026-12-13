@@ -10,6 +10,13 @@ import { Duplex, Readable } from 'node:stream';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
 
+function proxyError(code) {
+  const error = new Error(code);
+  error.code = code;
+  error.status = 503;
+  return error;
+}
+
 function stripBrackets(host) {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 }
@@ -107,7 +114,7 @@ export function createConnectTunnel(
     },
     write(chunk, encoding, callback) {
       if (connected && rawSocket) {
-        if (rawSocket.destroyed) { callback(new Error('PROXY_TUNNEL_CLOSED')); return; }
+        if (rawSocket.destroyed) { callback(proxyError('PROXY_TUNNEL_CLOSED')); return; }
         rawSocket.write(chunk, encoding, callback);
         return;
       }
@@ -125,12 +132,12 @@ export function createConnectTunnel(
       signal?.removeEventListener('abort', onAbort);
       try { req.destroy(); } catch {}
       try { rawSocket?.destroy(); } catch {}
-      failPending(err || new Error('PROXY_TUNNEL_DESTROYED'));
+      failPending(err || proxyError('PROXY_TUNNEL_DESTROYED'));
       callback(err);
     },
   });
 
-  const onAbort = () => tunnel.destroy(new Error('PROXY_CONNECT_ABORTED'));
+  const onAbort = () => tunnel.destroy(proxyError('PROXY_CONNECT_ABORTED'));
   signal?.addEventListener('abort', onAbort, { once: true });
 
   const transport = proxyUrl.protocol === 'https:' ? https : http;
@@ -152,7 +159,7 @@ export function createConnectTunnel(
     }
     if (res.statusCode !== 200) {
       try { socket.destroy(); } catch {}
-      tunnel.destroy(new Error(`PROXY_CONNECT_REJECTED_${res.statusCode || 0}`));
+      tunnel.destroy(proxyError(`PROXY_CONNECT_REJECTED_${res.statusCode || 0}`));
       return;
     }
     rawSocket = socket;
@@ -185,11 +192,11 @@ export function createConnectTunnel(
 
   req.on('response', (res) => {
     res.resume();
-    if (!tunnel.destroyed) tunnel.destroy(new Error(`PROXY_CONNECT_REJECTED_${res.statusCode || 0}`));
+    if (!tunnel.destroyed) tunnel.destroy(proxyError(`PROXY_CONNECT_REJECTED_${res.statusCode || 0}`));
   });
   req.on('timeout', () => {
     req.destroy();
-    if (!tunnel.destroyed) tunnel.destroy(new Error('PROXY_CONNECT_TIMEOUT'));
+    if (!tunnel.destroyed) tunnel.destroy(proxyError('PROXY_CONNECT_TIMEOUT'));
   });
   req.on('error', (err) => {
     if (!tunnel.destroyed) tunnel.destroy(err);

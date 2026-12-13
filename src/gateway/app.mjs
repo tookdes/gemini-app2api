@@ -221,7 +221,7 @@ export function errorPayload(error) {
   const previousCode = typeof error?.previousErrorCode === "string" && /^[A-Z0-9_]{1,80}$/.test(error.previousErrorCode) ? error.previousErrorCode : null;
   const previousRequestId = typeof error?.previousRequestId === "string" && /^req_[A-Za-z0-9_-]{1,80}$/.test(error.previousRequestId) ? error.previousRequestId : null;
   const toolReason = error?.nativeEvidence?.toolProtocolReason ?? error?.toolProtocolReason;
-  const upstreamMessage = code === 'NATIVE_TURN_FAILED'
+  const upstreamMessage = ['NATIVE_TURN_FAILED', 'NATIVE_CONNECTION_FAILED', 'WEB_AGENT_REQUEST_REJECTED'].includes(code)
     ? extractSafeUpstreamMessage(error, { singleLine: true })
     : null;
   const toolProtocolReason = (code === 'MALFORMED_TOOL_CALL' || previousCode === 'MALFORMED_TOOL_CALL') &&
@@ -240,6 +240,8 @@ export function errorPayload(error) {
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
         : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
         : code === 'NATIVE_TURN_FAILED' && upstreamMessage ? `NATIVE_TURN_FAILED: ${upstreamMessage}`
+        : code === 'NATIVE_CONNECTION_FAILED' && upstreamMessage ? `NATIVE_CONNECTION_FAILED: ${upstreamMessage}`
+        : code === 'WEB_AGENT_REQUEST_REJECTED' && upstreamMessage ? `WEB_AGENT_REQUEST_REJECTED: ${upstreamMessage}`
         : code === 'NATIVE_UPSTREAM_UNAVAILABLE' ? 'NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)'
         : code === 'SERVER_SHUTDOWN' ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
         : code === 'IMAGE_COUNT_EXCEEDED' ? 'IMAGE_COUNT_EXCEEDED: Request exceeds the context window image/media attachment limit (context_length_exceeded). Reduce attached files or compact conversation history, or raise maxRequestImages in gateway settings.'

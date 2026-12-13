@@ -14,6 +14,23 @@ function fail(code, status = 502) {
   throw protocolError(code, status);
 }
 
+function transportFailure(error, phase = 'open') {
+  if (error?.code && /^(?:NATIVE|WEB_AGENT|ACCOUNT)_[A-Z0-9_]+$/.test(String(error.code))) throw error;
+  const causeCode = error?.code ?? error?.cause?.code ?? '';
+  const message = typeof error?.message === 'string' ? error.message : '';
+  const detail = [causeCode, message].filter(Boolean).join(': ').slice(0, 2048);
+  const wrapped = protocolError('NATIVE_CONNECTION_FAILED', 503);
+  wrapped.providerMode = 'web-agent';
+  wrapped.nativeEvidence = {
+    phase,
+    upstreamHttpStatus: null,
+    wireEnded: false,
+    modelCompleted: false,
+    upstreamMessage: detail || 'Web Agent outbound request failed',
+  };
+  throw wrapped;
+}
+
 function stripXssi(raw) {
   return String(raw ?? '').trimStart().replace(/^\)\]\}'(?:\r?\n)?/, '').trim();
 }
@@ -321,7 +338,13 @@ export class WebAgentCredentialManager {
     if (!headers.has('User-Agent')) headers.set('User-Agent', credential.webUserAgent);
     const cookie = credential.jar.header(url);
     if (cookie) headers.set('Cookie', cookie);
-    const response = await this.fetch(url, { ...init, headers });
+    let response;
+    try {
+      response = await this.fetch(url, { ...init, headers });
+    } catch (error) {
+      if (init.signal?.aborted) throw error;
+      transportFailure(error, 'open');
+    }
     credential.jar.absorb(url, response.headers);
     return response;
   }

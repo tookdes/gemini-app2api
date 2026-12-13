@@ -486,6 +486,27 @@ test('WebAgentCredentialManager follows MergeSession across Google regional doma
 
 
 
+test('WebAgentCredentialManager maps proxy/fetch failures after login to transient native connection errors', async () => {
+  const manager = new WebAgentCredentialManager({
+    fetchImpl: async () => { throw new Error('PROXY_CONNECT_TIMEOUT'); },
+  });
+  const credential = {
+    jar: new WebCookieJar(),
+    webUserAgent: 'test-agent',
+  };
+  await assert.rejects(
+    manager.fetchWithCredential(credential, 'https://gemini.google.com/agent'),
+    (error) => {
+      assert.equal(error.code, 'NATIVE_CONNECTION_FAILED');
+      assert.equal(error.status, 503);
+      assert.equal(error.providerMode, 'web-agent');
+      assert.equal(error.nativeEvidence?.phase, 'open');
+      assert.match(error.nativeEvidence?.upstreamMessage || '', /PROXY_CONNECT_TIMEOUT/);
+      return true;
+    },
+  );
+});
+
 test('WebAgentCredentialManager completes Gemini ServiceLogin -> SetOSID bootstrap redirects', async () => {
   const seen = [];
   const fakeFetch = async (url, init = {}) => {

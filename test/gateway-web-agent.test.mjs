@@ -127,6 +127,67 @@ test('GraphQLArrayStreamParser handles fragmented Web Agent arrays', () => {
   assert.equal(snap.resolvedModeCategory, 'MODE_CATEGORY_PRO');
 });
 
+test('WebAgentProvider continues by strict history prefix without a client session header', async () => {
+  const transport = new FakeTransport([
+    { text: 'pong', conversationId: 'conv-prefix', requestId: 'req-1', responseId: 'resp-1' },
+    { text: 'second', conversationId: 'conv-prefix', requestId: 'req-2', responseId: 'resp-2' },
+  ]);
+  const provider = new WebAgentProvider(fakeAccounts(), { transport });
+  const context = { owner: 'owner-without-session', preNormalized: false };
+  const first = await provider.runTurn('acc-a', base([{ role: 'user', content: 'ping' }]), () => {}, context);
+  assert.equal(first.continued, false);
+  assert.deepEqual(transport.seen[0].identifiers, {});
+
+  const second = await provider.runTurn('acc-a', base([
+    { role: 'user', content: 'ping' },
+    { role: 'assistant', content: 'pong' },
+    { role: 'user', content: 'again' },
+  ]), () => {}, context);
+  assert.equal(second.continued, true);
+  assert.deepEqual(transport.seen[1].identifiers, {
+    conversationId: 'conv-prefix',
+    parentRequestId: 'req-1',
+    parentResponseId: 'resp-1',
+  });
+  assert.match(transport.seen[1].prompt, /\[User\]\nagain/);
+  assert.doesNotMatch(transport.seen[1].prompt, /\[User\]\nping/);
+});
+
+test('WebAgentProvider strict-prefix continuation carries caller tool results without replaying full tool history', async () => {
+  const transport = new FakeTransport([
+    {
+      text: '```tool_call\n{"name":"lookup","arguments":{"key":"x"}}\n```',
+      conversationId: 'conv-tool', requestId: 'req-tool-1', responseId: 'resp-tool-1',
+    },
+    { text: 'done', conversationId: 'conv-tool', requestId: 'req-tool-2', responseId: 'resp-tool-2' },
+  ]);
+  const provider = new WebAgentProvider(fakeAccounts(), { transport });
+  const tools = [{ type: 'function', function: { name: 'lookup', description: 'test', parameters: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'], additionalProperties: false } } }];
+  const context = { owner: 'owner-tool-prefix' };
+  const first = await provider.runTurn('acc-a', {
+    model: 'gemini-neon', messages: [{ role: 'user', content: 'look it up' }], tools, tool_choice: 'auto', stream: false,
+  }, () => {}, context);
+  assert.equal(first.calls.length, 1);
+  const call = first.calls[0];
+
+  const second = await provider.runTurn('acc-a', {
+    model: 'gemini-neon',
+    messages: [
+      { role: 'user', content: 'look it up' },
+      { role: 'assistant', content: null, tool_calls: [call] },
+      { role: 'tool', tool_call_id: call.id, content: '{"value":"result"}' },
+    ],
+    tools, tool_choice: 'auto', stream: false,
+  }, () => {}, context);
+  assert.equal(second.continued, true);
+  assert.deepEqual(transport.seen[1].identifiers, {
+    conversationId: 'conv-tool',
+    parentRequestId: 'req-tool-1',
+    parentResponseId: 'resp-tool-1',
+  });
+  assert.match(transport.seen[1].prompt, /Caller tool result/);
+  assert.doesNotMatch(transport.seen[1].prompt, /look it up/);
+});
 test('WebAgentProvider continues the real upstream conversation with only the safe delta', async () => {
   const transport = new FakeTransport([
     { text: 'pong', conversationId: 'conv-1', requestId: 'req-1', responseId: 'resp-1' },

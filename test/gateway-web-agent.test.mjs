@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountProviderRouter, GraphQLArrayStreamParser, extractWebAgentSnapshot, WebAgentProvider } from '../src/gateway/web-agent-provider.mjs';
-import { WebAgentCredentialManager } from '../src/gateway/web-agent-auth.mjs';
+import { WebAgentCredentialManager, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
 import { fixture } from './gateway-fixture.mjs';
 
 class FakeAccounts {
@@ -201,6 +201,80 @@ test('existing accounts default to auto and can be overridden without creating a
   }
 });
 
+
+
+
+test('Web Agent credential redirect allowlist accepts Google regional domains but rejects lookalikes', () => {
+  for (const host of [
+    'accounts.google.com',
+    'www.google.com',
+    'accounts.google.com.au',
+    'accounts.google.com.hk',
+    'accounts.google.co.jp',
+    'www.google.co.uk',
+    'google.de',
+    'www.google.cat',
+  ]) assert.equal(isGoogleCredentialHost(host), true, host);
+
+  for (const host of [
+    'google.com.evil.example',
+    'accounts.google.example.com',
+    'accounts.google.com.evil',
+    'googleusercontent.com',
+    'evilgoogle.com.au',
+  ]) assert.equal(isGoogleCredentialHost(host), false, host);
+});
+
+test('WebAgentCredentialManager follows MergeSession across Google regional domains', async () => {
+  const seen = [];
+  const fakeFetch = async (url, init = {}) => {
+    const href = String(url);
+    seen.push(href);
+    if (href === 'https://accounts.google.com/webcredential/scopedCredentialExchange') {
+      return new Response(`)]}'\n{"cookie_url":"https://accounts.google.com/MergeSession","expires_in":3600}`, { status: 200 });
+    }
+    if (href === 'https://accounts.google.com/MergeSession') {
+      const headers = new Headers({ Location: 'https://accounts.google.com/CheckCookie' });
+      headers.append('Set-Cookie', '__Secure-1PSID=web-session; Domain=.google.com; Path=/; Secure; HttpOnly; Max-Age=3600');
+      return new Response(null, { status: 302, headers });
+    }
+    if (href === 'https://accounts.google.com/CheckCookie') {
+      const headers = new Headers({ Location: 'https://accounts.google.com.au/accounts/SetSID' });
+      headers.append('Set-Cookie', 'SAPISID=sapi-session; Domain=.google.com; Path=/; Secure; Max-Age=3600');
+      return new Response(null, { status: 302, headers });
+    }
+    if (href === 'https://accounts.google.com.au/accounts/SetSID') {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'https://accounts.google.com.hk/accounts/SetSID' },
+      });
+    }
+    if (href === 'https://accounts.google.com.hk/accounts/SetSID') {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'https://www.google.com/' },
+      });
+    }
+    if (href === 'https://www.google.com/') {
+      assert.match(new Headers(init.headers || {}).get('cookie') || '', /__Secure-1PSID=web-session/);
+      assert.match(new Headers(init.headers || {}).get('cookie') || '', /SAPISID=sapi-session/);
+      return new Response('<html>ok</html>', { status: 200 });
+    }
+    throw new Error('unexpected URL ' + href);
+  };
+
+  const manager = new WebAgentCredentialManager({ fetchImpl: fakeFetch });
+  const credential = await manager.get({ id: 'regional-account', refreshToken: 'existing-refresh-token' });
+  assert.match(credential.jar.header('https://gemini.google.com/agent'), /__Secure-1PSID=web-session/);
+  assert.deepEqual(seen, [
+    'https://accounts.google.com/webcredential/scopedCredentialExchange',
+    'https://accounts.google.com/MergeSession',
+    'https://accounts.google.com/CheckCookie',
+    'https://accounts.google.com.au/accounts/SetSID',
+    'https://accounts.google.com.hk/accounts/SetSID',
+    'https://www.google.com/',
+  ]);
+});
 
 test('WebAgentCredentialManager derives a Gemini Web cookie jar from the existing refresh token and caches it per account', async () => {
   const calls = [];

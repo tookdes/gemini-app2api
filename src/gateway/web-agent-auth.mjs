@@ -18,6 +18,15 @@ function stripXssi(raw) {
   return String(raw ?? '').trimStart().replace(/^\)\]\}'(?:\r?\n)?/, '').trim();
 }
 
+export function isGoogleCredentialHost(rawHost) {
+  const host = String(rawHost ?? '').toLowerCase().replace(/\.$/, '');
+  if (host === 'google.com' || host.endsWith('.google.com')) return true;
+  // MergeSession can legally walk regional Google domains before returning to
+  // www.google.com, for example accounts.google.com.au -> accounts.google.com.hk.
+  // Accept only Google-shaped country domains, not arbitrary redirect hosts.
+  return /^(?:[a-z0-9-]+\.)*google\.(?:(?:com|co)\.[a-z]{2}|[a-z]{2}|cat)$/.test(host);
+}
+
 function googleUrl(raw, base = undefined) {
   let url;
   try {
@@ -25,8 +34,14 @@ function googleUrl(raw, base = undefined) {
   } catch {
     fail('WEB_AGENT_COOKIE_URL_INVALID');
   }
-  const host = url.hostname.toLowerCase();
-  if (url.protocol !== 'https:' || !(host === 'google.com' || host.endsWith('.google.com'))) {
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (
+    url.protocol !== 'https:' ||
+    url.username ||
+    url.password ||
+    (url.port && url.port !== '443') ||
+    !isGoogleCredentialHost(host)
+  ) {
     fail('WEB_AGENT_COOKIE_URL_INVALID');
   }
   return url;

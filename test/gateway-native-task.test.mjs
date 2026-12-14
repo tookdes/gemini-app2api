@@ -512,3 +512,25 @@ test("ordered mode retains native quota downgrade evidence without replaying pro
       error => error.status === 429 && error.code === code && error.nativeEvidence?.downgradeReason === reason);
   }
 });
+
+test("ordered Tasks: thrown ProcessQuery HTTP 429 or gRPC 8 reaches routing instead of prompt replay", async t => {
+  for (const status of [{ httpStatus: 429 }, { httpStatus: 200, grpcStatus: 8 }]) {
+    const { bridge, accounts } = testTasks(t, {
+      openTurn() {
+        return {
+          events: (async function* () { throw Object.assign(Error("synthetic"), { code: "NATIVE_QUOTA_EXHAUSTED", status: 429 }); })(),
+          getSafeStatus: () => status, cancel() {},
+        };
+      },
+    });
+    let replays = 0;
+    const provider = new NativeDirectProvider(accounts, {
+      nativeTaskBridge: bridge, openTurn() { replays++; throw Error("unexpected prompt fallback"); },
+    });
+    await assert.rejects(provider.runTurn("acct", normalizeChatRequest(request), undefined,
+      { owner: "owner", preNormalized: true, strictAccountOrder: true }),
+      error => error.status === 429 && error.code === "NATIVE_QUOTA_EXHAUSTED" &&
+        error.nativeEvidence?.upstreamHttpStatus === status.httpStatus);
+    assert.equal(replays, 0);
+  }
+});

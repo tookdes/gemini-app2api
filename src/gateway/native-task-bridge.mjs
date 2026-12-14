@@ -3,7 +3,7 @@ import http2 from "node:http2";
 import { TextDecoder } from "node:util";
 
 import { connectHttp2 } from "./outbound-proxy.mjs";
-import { quotaDowngradeCode } from "./quota-failover.mjs";
+import { isGenerationQuotaLimit, quotaDowngradeCode } from "./quota-failover.mjs";
 import { safeNativeEvidence } from "./native-evidence.mjs";
 import {
   buildContinuationPlan,
@@ -1196,7 +1196,11 @@ export class NativeTaskBridge {
     } catch (error) {
       session.close();
       if (!session.handedOff) {
-        error.nativeTaskFallbackSafe = !session.quotaReason && !session.completed && !session.wireEnded && !context.signal?.aborted;
+        // A rejected ProcessQuery can terminate by throwing, before a wire
+        // end event. In strict mode leave that decision to the account pool
+        // instead of masking the 429 with a prompt-tool replay.
+        error.nativeTaskFallbackSafe = !session.quotaReason && !session.completed && !session.wireEnded &&
+          !context.signal?.aborted && !(session.strictAccountOrder && isGenerationQuotaLimit(error));
       }
       throw error;
     } finally {

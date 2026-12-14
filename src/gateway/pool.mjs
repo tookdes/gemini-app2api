@@ -523,7 +523,7 @@ export class AccountPool {
           // Revalidate pre-admission grants: the selected account could have
           // exhausted (or recovered) while the handler waited for its turn.
           let target = routing.target(this.accounts.list(), model, autoRoute, hint);
-          if (target.error) throw target.error.code === "NATIVE_QUOTA_EXHAUSTED" && orderedQuotaError ? orderedQuotaError : target.error;
+          if (target.error) throw target.error.status === 429 && orderedQuotaError ? orderedQuotaError : target.error;
           if (tried.has(target.account.id)) throw orderedQuotaError;
           if (reservation && reservation.accountId !== target.account.id) {
             reservation.release();
@@ -645,13 +645,15 @@ export class AccountPool {
             lastFailure: (!benignPostIdle && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
           };
           if (routing.strict) {
-            // This policy supersedes broad recovery toggles. Only a verified
-            // refusal advances the rank. Never replay a bound provider turn.
-            const confirmed = routing.noteFailure(account, model, autoRoute, error);
-            if (!confirmed || error.responseStarted || preferredAccountId ||
+            // Record the scoped hold even on bound turns, but never replay a
+            // provider continuation or committed output on another account.
+            const reason = await routing.noteFailure(account, model, autoRoute, error, {
+              accounts: this.accounts, signal, deadlineAt,
+            });
+            if (!reason || signal?.aborted || error.responseStarted || preferredAccountId ||
                 !(this.allowFailover || this.allowQuotaFailover || this.allowAutomaticRecovery)) throw error;
             orderedQuotaError = error;
-            previous = { id: account.id, reason: "quota" };
+            previous = { id: account.id, reason };
             quotaFailures++;
             continue;
           }

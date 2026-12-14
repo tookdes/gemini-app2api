@@ -6,6 +6,7 @@ import { AccountPool } from "../src/gateway/pool.mjs";
 import { ORDERED_QUOTA_RECHECK_MS } from "../src/gateway/ordered-routing.mjs";
 import { parseAccountOrder } from "../src/gateway/routing-policy.mjs";
 import { fixture, textFrame } from "./gateway-fixture.mjs";
+import { WebAgentTransport } from "../src/gateway/web-agent-provider.mjs";
 
 const order = ["acc-2", "acc-0", "acc-1"];
 const [A, B, C] = order;
@@ -409,4 +410,214 @@ test("Admin order: a failed persistence attempt never publishes an uncommitted p
   assert.equal((await patchOrder(f, roundRobin)).status, 500);
   assert.equal((await readOrder(f)).mode, "round_robin");
   f.store.save = original;
+});
+
+// GetUsageInfo row.2 is a float32 fraction. Include a misleading weekly row
+// first so these tests cannot pass by reading row zero or max(percentage).
+function usagePayload(fraction) {
+  const row = (label, value) => {
+    const bytes = Buffer.alloc(5); bytes[0] = 21; bytes.writeFloatLE(value, 1);
+    return m(2, Buffer.concat([bytes, m(3, Buffer.from(label))]));
+  };
+  return m(3, Buffer.concat([row("Weekly limit", 1), row("Current usage", fraction)]));
+}
+const usage = (now = Date.now(), pct = 89) => ({
+  source: "official", provider: "google-robin", status: "ok",
+  updatedAt: new Date(now).toISOString(), usageUpdatedAt: new Date(now).toISOString(),
+  usageRows: [{
+    label: " Current_Usage ", providerPercent: pct, percentMeaning: "used",
+    sourcePath: "getUsageInfo.3[0].2[1]", timestampMeaning: "window_refresh",
+  }],
+});
+const upstream429 = () => Object.assign(Error("generation"), {
+  status: 429, code: "NATIVE_QUOTA_EXHAUSTED", nativeEvidence: { phase: "read", upstreamHttpStatus: 429 },
+});
+
+test("strict HTTP: 89% + upstream generation refusal tries B in the same request, without an open Admin page", async t => {
+  for (const kind of ["http", "grpc", "low-budget"]) {
+    let fetches = 0, attempts = 0;
+    const f = await fixture({ accountCount: 3, accountOrder: order, quotaFetch: async () => {
+      fetches++; return { payload: usagePayload(.89) };
+    } });
+    t.after(f.close);
+    f.robin.openTurn = () => ({
+      events: (async function* () {
+        if (++attempts === 1) {
+          if (kind === "low-budget") yield { type: "frame", bytes: downgrade(8) };
+          else yield { type: "end", httpStatus: kind === "http" ? 429 : 200, grpcStatus: kind === "grpc" ? 8 : 0 };
+          return;
+        }
+        yield { type: "frame", bytes: textFrame("ok") };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      })(), cancel() {},
+    });
+    const response = await send(f); await response.text();
+    assert.equal(response.status, 200, kind);
+    assert.equal(response.headers.get("x-gemini-failover-reason"), "quota_usage");
+    assert.equal(attempts, 2);
+    assert.equal(fetches, 1);
+    assert.equal(f.app.overview().requests[0].accountId, B);
+    const data = f.app.pool.snapshotAccounts();
+    const a = data.find(a => a.id === A);
+    assert.equal(a.quotaHolds[0].reason, "quota_usage");
+    assert.equal(a.quotaHolds[0].transport, "robin");
+    assert.equal(a.quotaHolds[0].model, model);
+    assert.ok(a.quota.usageRows[1].providerPercent > 88);
+    assert.ok(data.filter(a => a.id !== A).every(a => !a.quota.usageRows.length));
+    assert.equal((await f.app.pool.run(req, chosen)).accountId, B);
+    assert.equal((await f.app.pool.run({ ...req, model: "gemini-hydrogen" }, chosen)).accountId, A);
+  }
+});
+
+test("strict HTTP: float32 exactly 80%, 79% and failed refresh do not advance; no weekly or stale fallback", async t => {
+  for (const fraction of [.80, .79, null]) {
+    let fetches = 0;
+    const f = await fixture({ accountCount: 3, accountOrder: order, quotaFetch: async () => {
+      fetches++;
+      if (fraction === null) throw Object.assign(Error("quota service"), { code: "QUOTA_RATE_LIMITED", status: 429 });
+      return { payload: usagePayload(fraction) };
+    } });
+    t.after(f.close);
+    f.app.accounts.record(A).quota = usage(Date.now() - 600_000);
+    f.robin.openTurn = () => ({
+      events: (async function* () { yield { type: "end", httpStatus: 429, grpcStatus: 0 }; })(), cancel() {},
+    });
+    const response = await send(f);
+    assert.equal(response.status, 429);
+    assert.equal((await response.json()).error.code, "NATIVE_RATE_LIMITED");
+    assert.equal(fetches, 1);
+    assert.equal(f.app.overview().requests[0].providerAttempts, 1);
+    assert.equal((await f.app.pool.run(req, chosen)).accountId, A);
+    assert.ok(f.app.pool.snapshotAccounts().every(a => !a.quotaHolds.length));
+  }
+});
+
+test("only a single fresh official used-percent Current usage row on the refusing account qualifies", async t => {
+  const now = Date.now();
+  const q = usage(now), [row] = q.usageRows;
+  for (const invalid of [
+    null, { ...q, status: "missing" }, { ...q, status: "error" }, { ...q, source: "unknown" },
+    { ...q, provider: "other" }, { ...q, usageUpdatedAt: null }, usage(now + 1),
+    { ...usage(now - 300000), updatedAt: q.updatedAt },
+    { ...q, usageRows: [row, row] }, { ...q, usageRows: [{ ...row, label: "Weekly limit" }] },
+    { ...q, usageRows: [{ ...row, percentMeaning: "remaining" }] },
+    { ...q, usageRows: [{ ...row, providerTimestamp: new Date(now - 100).toISOString() }] },
+    ...[null, NaN, 80, 101].map(pct => usage(now, pct)),
+  ]) {
+    const { pool, accounts } = poolFor(t, { now: () => now });
+    for (const a of accounts) a.quota = a.id === A ? invalid : q;
+    const seen = [];
+    await assert.rejects(pool.run(req, async id => { seen.push(id); throw upstream429(); }), { status: 429 });
+    assert.deepEqual(seen, [A]);
+    assert.equal((await pool.run(req, chosen)).accountId, A);
+  }
+});
+
+test("strict cached usage never turns a local busy, control-plane rejection or generic error into a switch", async t => {
+  const { pool, accounts } = poolFor(t);
+  for (const a of accounts) a.quota = usage();
+  pool.accounts.refreshQuota = async () => assert.fail("fresh cache must not refresh");
+  for (const failure of [
+    { code: "GATEWAY_BUSY", status: 429 },
+    { code: "QUOTA_REFRESH_THROTTLED", status: 429 },
+    { code: "NATIVE_QUOTA_EXHAUSTED", status: 429 },
+    { code: "NATIVE_TURN_FAILED", status: 502 },
+    { ...upstream429(), nativeEvidence: { phase: "upload", upstreamHttpStatus: 429 } },
+    { ...upstream429(), nativeEvidence: { phase: "auth", upstreamHttpStatus: 429 } },
+  ]) {
+    const seen = [];
+    await assert.rejects(pool.run(req, async id => { seen.push(id); throw failure; }), { code: failure.code });
+    assert.deepEqual(seen, [A]);
+  }
+  const busy = [pool.reserveSlot(model), pool.reserveSlot(model)];
+  await assert.rejects(pool.run(req, chosen), { code: "GATEWAY_BUSY" });
+  for (const slot of busy) slot.release();
+  assert.equal((await pool.run(req, chosen)).accountId, A);
+});
+
+test("strict cached 89%: do not replay bound turns or started output, recheck at the earlier window change", async t => {
+  for (const bound of [true, false]) {
+    let now = Date.now();
+    const { pool, accounts } = poolFor(t, { now: () => now });
+    const a = accounts.find(a => a.id === A);
+    a.quota = usage(now);
+    a.quota.usageRows[0].providerTimestamp = new Date(now + 60_000).toISOString();
+    const seen = [];
+    await assert.rejects(pool.run({ ...req, preferredAccountId: bound ? A : null }, async id => {
+      seen.push(id); throw Object.assign(upstream429(), { responseStarted: !bound });
+    }), { code: "NATIVE_QUOTA_EXHAUSTED" });
+    assert.deepEqual(seen, [A]);
+    await assert.rejects(pool.run({ ...req, preferredAccountId: A }, chosen), { code: "ORDERED_USAGE_LIMIT", status: 429 });
+    assert.equal((await pool.run(req, chosen)).accountId, B);
+    now += 60_000;
+    assert.equal((await pool.run(req, chosen)).accountId, A);
+  }
+});
+
+test("Web 429 is eligible only at executeSubscription; Auto keeps Robin and Web holds separate", async t => {
+  for (const point of ["page", "xsrf", "generation"]) {
+    const f = await fixture({ accountProviderMode: "auto", accountCount: 3, accountOrder: order });
+    t.after(f.close);
+    const calls = [];
+    f.app.accounts.record(A).quota = usage();
+    f.app.provider.web.t = new WebAgentTransport({ credentialManager: {
+      async get(a) { calls.push(a.id); return a.id; },
+      async navigateWithCredential(id) {
+        return { url: new URL("https://gemini.google.com/agent"),
+          response: new Response("window.WIZ_global_data = {};", { status: point === "page" && id === A ? 429 : 200 }) };
+      },
+      async fetchWithCredential(id, url, options) {
+        if (options.method !== "POST") return new Response("mock-xsrf", { status: point === "xsrf" && id === A ? 429 : 200 });
+        if (id === A) return new Response("", { status: 429 });
+        return Response.json([{ data: { generate: { phase: "COMPLETED", turn: {
+          response: { modelResponses: [{ resolvedModeCategory: "MODE_CATEGORY_PRO", modelAttributionName: "4 Neon", markdownResponse: "ok" }] },
+        } } } }]);
+      },
+    } });
+    const r = await send(f);
+    const result = await r.json();
+    assert.equal(r.status, point === "generation" ? 200 : 429, JSON.stringify(result));
+    assert.deepEqual(calls, point === "generation" ? [A, B] : [A]);
+    const holds = f.app.pool.snapshotAccounts().find(a => a.id === A).quotaHolds;
+    if (point === "generation") {
+      assert.equal(holds[0].transport, "web-agent");
+      assert.equal(holds[0].reason, "quota_usage");
+      assert.equal((await f.app.pool.run({ ...req, autoRoute: "robin" }, chosen)).accountId, A);
+      assert.equal((await f.app.pool.run({ ...req, autoRoute: "web-agent" }, chosen)).accountId, B);
+    } else assert.deepEqual(holds, []);
+  }
+});
+
+test("strict generation 429: a late usage lookup cannot replace a concurrent confirmed hold", async t => {
+  const { pool } = poolFor(t);
+  let finish;
+  pool.accounts.refreshQuota = async () => new Promise(resolve => { finish = resolve; });
+  const first = pool.run(req, async id => {
+    if (id === A) throw upstream429();
+    return id;
+  });
+  await until(() => !!finish);
+  const second = await pool.run(req, async id => {
+    if (id === A) throw exhausted();
+    return id;
+  });
+  assert.equal(second.accountId, B);
+  const before = pool.snapshotAccounts().find(a => a.id === A).quotaHolds;
+  assert.equal(before[0].reason, "quota");
+  finish(usage());
+  assert.equal((await first).accountId, B);
+  assert.deepEqual(pool.snapshotAccounts().find(a => a.id === A).quotaHolds, before);
+});
+
+test("strict generation 429: usage lookup is bounded by the turn deadline and preserves the upstream failure", async t => {
+  const f = await fixture({ accountCount: 3, accountOrder: order, quotaFetch: async (_, { signal }) =>
+    new Promise((_, reject) => signal.addEventListener("abort", () => reject(Error("cancelled")), { once: true })) });
+  t.after(f.close);
+  const refusal = upstream429();
+  const pool = f.app.pool;
+  const start = Date.now();
+  await assert.rejects(pool.run({ ...req, deadlineAt: start + 450 }, async () => { throw refusal; }), e => e === refusal);
+  assert.ok(Date.now() - start < 1800);
+  assert.equal(f.app.accounts.quotaPending.size, 0);
+  assert.equal((await pool.run(req, chosen)).accountId, A);
 });

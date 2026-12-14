@@ -83,6 +83,7 @@ const words = {
 };
 const failoverReasons = {
   quota: ['Quota exhausted', '配額耗盡', '配额耗尽'],
+  quota_usage: ['Generation 429 and 5-hour usage > 80%', '生成請求 429 且 5 小時用量超過 80%', '生成请求 429 且 5 小时用量超过 80%'],
   rate_limit: ['Rate limit', '速率限制', '速率限制'],
   transient: ['Temporary upstream failure', '暫時上游故障', '临时上游故障'],
   network_error: ['Temporary network failure', '暫時網絡故障', '临时网络故障'],
@@ -1632,7 +1633,7 @@ function orderControls() {
   if (order.conflict) editor.append(notice(L('The live order changed elsewhere. Reload before editing.', '順序已在其他地方更新。請重新載入。', '顺序已在其他地方更新。请重新加载。'), 'amber', { role: 'alert' }));
   const ids = draft.accountIds;
   if (strict) {
-    editor.append(el('p', { class: 'help' }, L('Drag or use the arrows. New requests use the first compatible, enabled account. Busy accounts wait or return 429; only confirmed quota exhaustion advances to the next account. A broken sign-in blocks its turn.', '拖曳或用箭頭排序。新請求優先使用首個相容且已啟用的帳戶。忙碌時等待或回傳 429；只有確認額度耗盡才會遞補。登入失效會阻擋該順位。', '拖动或用箭头排序。新请求优先使用第一个兼容且已启用的账户。繁忙时等待或返回 429；只在确认额度耗尽后才切到下一个账户。登录失效会阻塞该顺位。')));
+    editor.append(el('p', { class: 'help' }, L('Drag or use the arrows. New requests use the first compatible, enabled account. Busy accounts wait or return 429. Switch on confirmed exhaustion or an upstream generation 429 with fresh 5-hour usage above 80%. A broken sign-in blocks its turn.', '拖曳或用箭頭排序。新請求優先使用首個相容且已啟用的帳戶。忙碌時等待或回傳 429。確認額度耗盡，或上游生成請求回傳 429 且最新 5 小時用量超過 80%，才會遞補。登入失效會阻擋該順位。', '拖动或用箭头排序。新请求优先使用第一个兼容且已启用的账户。繁忙时等待或返回 429。确认额度耗尽，或上游生成请求返回 429 且最新 5 小时用量超过 80%，才切到下一账户。登录失效会阻塞该顺位。')));
     editor.append(orderRows(ids, byId, allowed, missing, locked, dirty));
     if (!ids.length || ids.some(unavailable)) editor.append(notice(!ids.length
       ? L('Add at least one account.', '請加入至少一個帳戶。', '请至少添加一个账户。')

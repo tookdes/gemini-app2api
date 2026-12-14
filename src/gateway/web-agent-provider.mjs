@@ -427,7 +427,13 @@ export class WebAgentTransport{
           await refreshAuth();
           continue;
         }
-        if (r.status === 429) fail("NATIVE_QUOTA_EXHAUSTED", 429);
+        if (r.status === 429) {
+          // Only executeSubscription is generation. Bootstrap and XSRF 429s
+          // do not establish a generation refusal for account ordering.
+          const error = protocolError("NATIVE_QUOTA_EXHAUSTED", 429);
+          error.nativeEvidence = { phase: "read", upstreamHttpStatus: 429 };
+          throw error;
+        }
         if (r.status >= 300 && r.status < 400) fail("WEB_AGENT_UNEXPECTED_REDIRECT");
         if (r.status >= 400 && r.status < 500) fail("WEB_AGENT_REQUEST_REJECTED");
         fail("NATIVE_UPSTREAM_UNAVAILABLE", 503);

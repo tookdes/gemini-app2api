@@ -386,7 +386,7 @@ test('I18N covers cooldown, signed_in and all gateway failover reasons in en and
   const f = fixture();
   const requiredKeys = [
     'ready', 'signed_in', 'cooldown', 'auth_error', 'login_required', 'disabled', 'unknown',
-    'quota', 'transient', 'auth', 'precondition', 'other', 'account_unavailable', 'requested_model_changed',
+    'quota', 'quota_usage', 'transient', 'auth', 'precondition', 'other', 'account_unavailable', 'requested_model_changed',
     'empty_response', 'short_output', 'transport', 'provider_soft_error', 'tool_protocol', 'incomplete_response',
     'rate_limit', 'network_error',
   ];

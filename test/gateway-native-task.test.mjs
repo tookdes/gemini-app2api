@@ -1,4 +1,10 @@
 import test from "node:test";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Accounts } from "../src/gateway/accounts.mjs";
+import { StateStore } from "../src/gateway/state.mjs";
 import assert from "node:assert/strict";
 
 import {
@@ -6,6 +12,7 @@ import {
   lengthDelimited as m,
   varintField as v,
 } from "../native-wire/protobuf.mjs";
+import { frameGrpcMessage } from "../native-wire/robin-current.mjs";
 import { buildConsumerToolInitial } from "../native-wire/consumer-tool-codec.mjs";
 import {
   buildTaskDesktopInfo,
@@ -64,7 +71,7 @@ function googleStruct(value) {
 
 test("current Desktop AgentTask ProcessQuery wire carries local remote-device target", () => {
   const deviceId = "11111111-2222-5333-8444-5555555555AA";
-  const desktopInfo = buildTaskDesktopInfo(deviceId, "gemini-app2api", 1_700_000_000_000);
+  const desktopInfo = buildTaskDesktopInfo(deviceId, "Q7M2N8J4LA", 1_700_000_000_000);
   const wire = buildConsumerToolInitial({
     userText: "native task wire",
     allowNativeTools: true,
@@ -73,7 +80,7 @@ test("current Desktop AgentTask ProcessQuery wire carries local remote-device ta
     halfCloseFeature: true,
     localSession: true,
     ownedDeviceId: deviceId,
-    remoteDeviceName: "gemini-app2api",
+    remoteDeviceName: str(desktopInfo, 1),
     remoteDeviceType: NATIVE_TASK_CONSTANTS.REMOTE_DEVICE_TYPE_MACOS,
     remoteDesktopInfo: desktopInfo,
     modeCategory: 3,
@@ -105,7 +112,7 @@ test("current Desktop AgentTask ProcessQuery wire carries local remote-device ta
   const target = tf.find((f) => f.number === 51);
   assert.equal(target?.wire, 2);
   assert.equal(str(target.payload, 1), deviceId);
-  assert.equal(str(target.payload, 2), "gemini-app2api");
+  assert.equal(str(target.payload, 2), "Q7M2N8J4LA");
   assert.deepEqual(one(target.payload, 3)?.payload, desktopInfo);
   assert.equal(scalar(parse(target.payload).find((f) => f.number === 5)), 1);
   assert.equal(scalar(parse(target.payload).find((f) => f.number === 7)), 1);
@@ -275,6 +282,89 @@ const modelFrame = (text, done) => m(1003, m(1, cat(
 )));
 const normalEnd = { type: "end", httpStatus: 200, grpcStatus: 0 };
 
+test("Native Tasks persist one random name per account across restarts and temporary overrides", async (t) => {
+  const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "task-name-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const original = new StateStore({ directory });
+  original.data.accounts.push({ id: "acct" }, { id: "other" });
+  original.save();
+  const deviceId = "E58C8132-C024-57EA-BD58-156BCF4D9583"; // Existing "acct" UUID
+  const previous = process.env.GATEWAY_NATIVE_DEVICE_NAME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.GATEWAY_NATIVE_DEVICE_NAME;
+    else process.env.GATEWAY_NATIVE_DEVICE_NAME = previous;
+  });
+  let saved;
+  for (const configured of ["", "  Study-PC  ", ""]) {
+    process.env.GATEWAY_NATIVE_DEVICE_NAME = configured;
+    const store = new StateStore({ directory });
+    const accounts = new Accounts(store);
+    accounts.getValidAccessToken = async () => "fake";
+    assert.equal(accounts.record("acct").nativeTaskDeviceName, saved);
+    const registrations = [], turns = [];
+    const listed = buildTaskDesktopInfo(deviceId, "previous name", 1_700_000_000_000);
+    const bridge = new NativeTaskBridge(accounts, {
+      enabled: true,
+      connect() {
+        const client = new EventEmitter();
+        client.request = headers => {
+          const stream = new EventEmitter();
+          stream.end = frame => {
+            stream.emit("response", { ":status": 200, "grpc-status": 0 });
+            if (headers[":path"].endsWith("/RegisterDevice")) registrations.push(frame.subarray(5));
+            else stream.emit("data", frameGrpcMessage(m(1, m(2, listed))));
+            stream.emit("end");
+          };
+          return stream;
+        };
+        return client;
+      },
+      openTurn(_, options) {
+        turns.push(options);
+        return { events: (async function* () {
+          yield { type: "frame", bytes: modelFrame("Done", true) };
+          yield normalEnd;
+        })() };
+      },
+    });
+    assert.equal(registrations.length, 0);
+    for (let i = 0; i < 2; i++) await bridge.runTurn("acct", normalizeChatRequest(request), undefined, { owner: "owner" });
+    const reloaded = new StateStore({ directory });
+    saved ??= reloaded.data.accounts[0].nativeTaskDeviceName;
+    assert.match(saved, /^[A-Z][A-Z0-9]{9}$/);
+    assert.equal(reloaded.data.accounts[0].nativeTaskDeviceName, saved);
+    const expected = configured.trim() || saved;
+    assert.equal(registrations.length, 1);
+    assert.equal(str(registrations[0], 2), deviceId);
+    assert.equal(str(one(registrations[0], 5).payload, 1), expected);
+    assert.equal(turns.length, 2);
+    for (const turn of turns) {
+      assert.equal(turn.ownedDeviceId, deviceId);
+      assert.equal(turn.remoteDeviceName, expected);
+      assert.deepEqual(turn.remoteDesktopInfo, listed); // Preserve the server's raw normalized descriptor.
+    }
+    if (!configured) {
+      const other = await bridge.ensureRegistered("other", "fake");
+      assert.equal(other.deviceName, accounts.record("other").nativeTaskDeviceName);
+      assert.notEqual(other.deviceName, saved);
+    }
+    bridge.close();
+    await accounts.close();
+  }
+});
+
+test("a failed name save never registers a transient device name", async () => {
+  const account = { id: "acct" };
+  const accounts = new Accounts({ data: { accounts: [account] }, save() { throw Error("disk full"); } });
+  let connected = false;
+  const bridge = new NativeTaskBridge(accounts, { deviceName: "", openTurn() {}, connect() { connected = true; } });
+  await assert.rejects(bridge.ensureRegistered("acct", "fake"), { code: "STATE_SAVE_FAILED" });
+  assert.equal(connected, false);
+  assert.equal(account.nativeTaskDeviceName, undefined);
+  bridge.close();
+  await accounts.close();
+});
+
 function testTasks(t, { before = "", after = before + "Done", end = normalEnd, stall = false, failWrite = false, failRead = false, ...options } = {}) {
   const stats = { sent: [], phases: [], opened: 0, registered: 0, closed: 0, ended: 0 };
   const gates = new Map();
@@ -305,7 +395,7 @@ function testTasks(t, { before = "", after = before + "Done", end = normalEnd, s
   });
   bridge.ensureRegistered = async () => {
     stats.registered++;
-    return { deviceId: "local", desktopInfo: Buffer.alloc(0) };
+    return { deviceId: "local", deviceName: "Test-PC", desktopInfo: Buffer.alloc(0) };
   };
   bridge.openRemoteWithRetry = async (_, id) => {
     let delivered = false;

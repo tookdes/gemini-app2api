@@ -185,6 +185,23 @@ export class Accounts {
     if (!r) throw fault("ACCOUNT_NOT_FOUND", 404);
     return r;
   }
+  getOrCreateTaskDeviceName(id) {
+    const account = this.record(id);
+    if (Object.hasOwn(account, "nativeTaskDeviceName")) return account.nativeTaskDeviceName;
+    // A random display label only. Never derive it from the host, device ID or account.
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const alphabet = letters + "0123456789";
+    const name = Array.from({ length: 10 }, (_, i) =>
+      alphabet[crypto.randomInt(i === 0 ? letters.length : alphabet.length)]).join("");
+    account.nativeTaskDeviceName = name;
+    try {
+      this.store.save();
+    } catch (error) {
+      if (!error?.stateCommitted) delete account.nativeTaskDeviceName;
+      throw fault("STATE_SAVE_FAILED", 500);
+    }
+    return name;
+  }
   recordUpstreamError(id, value) {
     if (this.closed) return;
     const error = safeAccountError(value);

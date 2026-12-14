@@ -198,7 +198,14 @@ function packedInts(number, values) {
   return m(number, cat(...values.map((n) => varint(n))));
 }
 
-export function buildTaskDesktopInfo(deviceId, deviceName = "gemini-app2api", now = Date.now()) {
+function validateTaskDeviceName(name) {
+  if (typeof name !== "string" || !name.trim() || Buffer.byteLength(name) > 256 || /\p{Cc}/u.test(name)) {
+    throw protocolError("INVALID_NATIVE_DEVICE_NAME");
+  }
+}
+
+export function buildTaskDesktopInfo(deviceId, deviceName, now = Date.now()) {
+  validateTaskDeviceName(deviceName);
   const consent = v(2, 3); // NETWORK_ACCESS_ALWAYS: caller harness owns actual tool permission.
   return cat(
     s(1, deviceName),
@@ -621,10 +628,11 @@ function taskPhase(context, phase) {
 }
 
 class NativeTaskSession {
-  constructor(bridge, { accountId, owner, token, deviceId, desktopInfo, body, policy, strictAccountOrder }) {
+  constructor(bridge, { accountId, owner, token, deviceId, deviceName, desktopInfo, body, policy, strictAccountOrder }) {
     this.strictAccountOrder = strictAccountOrder;
     this.bridge = bridge; this.accountId = accountId; this.owner = owner; this.token = token;
-    this.deviceId = deviceId; this.desktopInfo = desktopInfo; this.body = body; this.policy = policy;
+    this.deviceId = deviceId; this.deviceName = deviceName; this.desktopInfo = desktopInfo;
+    this.body = body; this.policy = policy;
     this.turn = null; this.processNext = null; this.remote = null; this.remoteReady = null; this.remoteNext = null;
     this.wireEnded = false; this.terminalWait = null; this.terminalTimer = null;
     this.deliveredChars = 0;
@@ -656,7 +664,7 @@ class NativeTaskSession {
       halfCloseFeature: true,
       localSession: true,
       ownedDeviceId: this.deviceId,
-      remoteDeviceName: "gemini-app2api",
+      remoteDeviceName: this.deviceName,
       remoteDeviceType: REMOTE_DEVICE_TYPE_MACOS,
       remoteDesktopInfo: this.desktopInfo,
     });
@@ -990,6 +998,7 @@ export class NativeTaskBridge {
     openTurn,
     connect = connectHttp2,
     enabled = process.env.GATEWAY_NATIVE_CALLER_TOOLS !== "0",
+    deviceName = process.env.GATEWAY_NATIVE_DEVICE_NAME ?? "",
     registerTtlMs = REGISTER_TTL_MS,
     pendingTtlMs = PENDING_TTL_MS,
     maxPending = DEFAULT_MAX_CONTINUATION_ENTRIES,
@@ -1000,6 +1009,8 @@ export class NativeTaskBridge {
     for (const limit of [pendingTtlMs, maxPending, maxPendingPerOwner, terminalGraceMs]) {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 0x7fffffff) throw new RangeError("invalid native task limit");
     }
+    this.deviceNameOverride = deviceName.trim();
+    if (this.deviceNameOverride) validateTaskDeviceName(this.deviceNameOverride);
     this.maxPending = maxPending; this.maxPendingPerOwner = maxPendingPerOwner;
     this.terminalGraceMs = terminalGraceMs;
     this.resuming = new Set();
@@ -1035,11 +1046,14 @@ export class NativeTaskBridge {
   async ensureRegistered(accountId, token) {
     const deviceId = this.deviceFor(accountId);
     const prior = this.registered.get(accountId);
-    if (prior?.deviceId === deviceId && Date.now() - prior.at < this.registerTtlMs) return { deviceId, desktopInfo: prior.desktopInfo };
+    if (prior?.deviceId === deviceId && Date.now() - prior.at < this.registerTtlMs) {
+      return { deviceId, deviceName: prior.deviceName, desktopInfo: prior.desktopInfo };
+    }
     const inFlight = this.registering.get(accountId);
     if (inFlight) return await inFlight;
     const promise = (async () => {
-      const registeredDesktopInfo = buildTaskDesktopInfo(deviceId);
+      const deviceName = this.deviceNameOverride || this.accounts.getOrCreateTaskDeviceName(accountId);
+      const registeredDesktopInfo = buildTaskDesktopInfo(deviceId, deviceName);
       await unaryRpc(token, REGISTER_RPC, buildRegisterDeviceRequest(deviceId, registeredDesktopInfo), { connect: this.connect });
       let desktopInfo = registeredDesktopInfo;
       try {
@@ -1049,8 +1063,8 @@ export class NativeTaskBridge {
         // RegisterDevice already succeeded; ListDevices is only used to mirror
         // Google's server-normalized remote_device_target.desktop_device_info.
       }
-      this.registered.set(accountId, { deviceId, desktopInfo, at: Date.now() });
-      return { deviceId, desktopInfo };
+      this.registered.set(accountId, { deviceId, deviceName, desktopInfo, at: Date.now() });
+      return { deviceId, deviceName, desktopInfo };
     })();
     this.registering.set(accountId, promise);
     try { return await promise; }
@@ -1181,7 +1195,7 @@ export class NativeTaskBridge {
     }
 
     const session = new NativeTaskSession(this, {
-      accountId, owner: context.owner, token, deviceId: device.deviceId, desktopInfo: device.desktopInfo,
+      accountId, owner: context.owner, token, deviceId: device.deviceId, deviceName: device.deviceName, desktopInfo: device.desktopInfo,
       body, policy, strictAccountOrder: context.strictAccountOrder === true,
     });
     const abort = () => session.close();

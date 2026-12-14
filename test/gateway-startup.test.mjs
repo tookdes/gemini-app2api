@@ -101,6 +101,7 @@ test("real product entry starts on loopback, readiness fails without accounts, p
 test("invalid port, public HTTP, short password and passwordless remote bind fail safely", async (t) => {
   for (const [overrides, expected] of [
     [{ PORT: "invalid" }, "INVALID_SETTINGS"],
+    [{ GATEWAY_NATIVE_DEVICE_NAME: "台".repeat(86) }, "INVALID_NATIVE_DEVICE_NAME"],
     [{ GATEWAY_ADMIN_ORIGIN: "http://100.64.0.10:50123/admin/" }, "INVALID_ADMIN_ORIGIN"],
     [{ GATEWAY_ADMIN_ORIGIN: "http://100.64.0.10:50123", GATEWAY_ADMIN_PASSWORD: "" }, "ADMIN_PASSWORD_REQUIRED_FOR_REMOTE"],
     [

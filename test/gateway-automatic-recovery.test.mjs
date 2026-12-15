@@ -108,7 +108,7 @@ test('Responses SSE hides recoverable zero-output intermediate failures before a
 test('native refusal and unsupported outputs are terminal rather than regenerated', async t => {
   for (const clientFields of [[m(13, m(1, Buffer.from('Synthetic refusal')))], [m(1, m(7, Buffer.from('Synthetic alternate text')))]]) {
     const f = await fixture(options); t.after(f.close); let attempts = 0;
-    f.app.provider.openTurn = () => { attempts++; return { events: (async function* () {
+    f.robin.openTurn = () => { attempts++; return { events: (async function* () {
       yield { type: 'frame', bytes: m(1003, m(1, Buffer.concat([...clientFields, v(9, 1), m(30, Buffer.from('Used 4 Neon High model')), v(41, 3), v(42, 2)]))) };
       yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
     })(), cancel() {} }; };
@@ -230,7 +230,7 @@ test('boundary quota recovery starts elsewhere but still traverses every eligibl
 for (const route of ['chat/completions', 'responses']) for (const kind of ['text', 'tool']) test(`${route}: committed ${kind} survives reset without regeneration or account switching`, async t => {
   const f = await fixture(options); t.after(f.close); let attempts = 0;
   const prefix = 'Accepted partial reply. ' + 'x'.repeat(2200);
-  f.app.provider.openTurn = () => { attempts++; return { events: (async function* () {
+  f.robin.openTurn = () => { attempts++; return { events: (async function* () {
     yield { type: 'frame', bytes: textFrame(kind === 'tool' ? toolBlock : prefix) };
     throw reset();
   })(), cancel() {} }; };
@@ -258,7 +258,7 @@ test('upstream gRPC 14 / HTTP 503 triggers bounded failover to healthy accounts 
   const f = await fixture(options); t.after(f.close);
   let callIndex = 0;
   let globalOutage = false;
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     const idx = callIndex++;
     if (globalOutage || idx === 0) {
       return {
@@ -353,7 +353,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
         let step1HeadersSent = null;
         f.app.server.prependListener('request', (_req, res) => { activeRes = res; });
         const origOpen = (token, opts) => openDirectTurn(token, opts, { connect });
-        f.app.provider.openTurn = (token, opts) => {
+        f.robin.openTurn = (token, opts) => {
           const turn = origOpen(token, opts);
           const wrapIter = async function* () {
             for await (const ev of turn.events) {
@@ -390,7 +390,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
     // Conflicting HTTP 503 + gRPC 13 stays 502 NATIVE_TURN_FAILED without recovering under automaticRecovery, and respects allowFailover=false.
     const fConflict = await fixture({ accountCount: 2, allowFailover: false, allowAutomaticRecovery: true });
     t.after(fConflict.close);
-    fConflict.app.provider.openTurn = (token, opts) => openDirectTurn(token, opts, { connect });
+    fConflict.robin.openTurn = (token, opts) => openDirectTurn(token, opts, { connect });
     behavior = () => ({ http503: true, grpcStatus: 13, message: 'Internal edge fault' });
     const conflictRes = await fConflict.api('/v1/chat/completions', {
       method: 'POST',
@@ -407,7 +407,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
       let activeRes = null;
       fCommitted.app.server.prependListener('request', (_req, res) => { activeRes = res; });
       let attempts = 0;
-      fCommitted.app.provider.openTurn = () => {
+      fCommitted.robin.openTurn = () => {
         attempts++;
         return {
           events: (async function* () {
@@ -434,7 +434,7 @@ test('real HTTP/2 503/gRPC 14 matrix covers general failover, automatic recovery
       const fLong = await fixture({ accountCount: 2, allowFailover: cfg.allowFailover, allowAutomaticRecovery: cfg.allowAutomaticRecovery });
       t.after(fLong.close);
       let longAttempts = 0;
-      fLong.app.provider.openTurn = () => {
+      fLong.robin.openTurn = () => {
         longAttempts++;
         return {
           events: (async function* () {
@@ -557,7 +557,7 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   // 1. Committed prose (>= 2048B) before mid-stream INVALID_TOOL_JSON must NOT retry; completes as incomplete SSE.
   const fCommitted = await fixture({ ...options, accountCount: 3 }); t.after(fCommitted.close);
   let committedAttempts = 0;
-  fCommitted.app.provider.openTurn = () => {
+  fCommitted.robin.openTurn = () => {
     committedAttempts++;
     const prefix = 'Committed prose prefix. ' + 'x'.repeat(2100) + '\n';
     return {
@@ -579,7 +579,7 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   // 2. Uncommitted same-ID snapshot revision replacing a trailing-newline bad tool_call draft recovers in 1 attempt.
   const fRevised = await fixture({ ...options, accountCount: 2 }); t.after(fRevised.close);
   let revisedAttempts = 0;
-  fRevised.app.provider.openTurn = () => {
+  fRevised.robin.openTurn = () => {
     revisedAttempts++;
     return {
       events: (async function* () {
@@ -599,7 +599,7 @@ test('mid-stream bad tool JSON still honors committed-output no-retry, same-ID s
   // 3. Real upstream downgrade arriving after a mid-stream bad tool_call surfaces MODEL_DOWNGRADE_REJECTED (no retry).
   const fDowngrade = await fixture({ ...options, accountCount: 2 }); t.after(fDowngrade.close);
   let downgradeAttempts = 0;
-  fDowngrade.app.provider.openTurn = () => {
+  fDowngrade.robin.openTurn = () => {
     downgradeAttempts++;
     return {
       events: (async function* () {
@@ -626,10 +626,10 @@ test('mid-stream liveToolError stops promptly on post-tool stall or hallucinatio
 
   // 1. Upstream stalls after a broken tool_call without sending end: post_tool_error idle finishes quickly and retries.
   const fStall = await fixture({ ...options, accountCount: 2 }); t.after(fStall.close);
-  fStall.app.provider.postToolIdleMs = 60;
+  fStall.robin.postToolIdleMs = 60;
   let stallAttempts = 0;
   let stallCancelled = false;
-  fStall.app.provider.openTurn = () => {
+  fStall.robin.openTurn = () => {
     stallAttempts++;
     if (stallAttempts === 1) {
       return {
@@ -658,7 +658,7 @@ test('mid-stream liveToolError stops promptly on post-tool stall or hallucinatio
   const fHalluc = await fixture({ ...options, accountCount: 2 }); t.after(fHalluc.close);
   let hallucAttempts = 0;
   let hallucCancelled = false;
-  fHalluc.app.provider.openTurn = () => {
+  fHalluc.robin.openTurn = () => {
     hallucAttempts++;
     if (hallucAttempts === 1) {
       return {
@@ -703,7 +703,7 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
   // 1. Chat SSE: slow 500ms 30KB tool call > 300ms OpenAI SDK timeout succeeds cleanly via comment-only keepalive headers.
   const fSlow = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 60 });
   t.after(fSlow.close);
-  fSlow.app.provider.openTurn = () => ({
+  fSlow.robin.openTurn = () => ({
     events: (async function* () {
       await new Promise(r => setTimeout(r, 500));
       yield { type: 'frame', bytes: textFrame(bigToolBlock) };
@@ -731,7 +731,7 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
   const fRetry = await fixture({ ...options, accountCount: 3, keepaliveHeadersDelayMs: 60 });
   t.after(fRetry.close);
   let retryAttempt = 0;
-  fRetry.app.provider.openTurn = () => {
+  fRetry.robin.openTurn = () => {
     const n = ++retryAttempt;
     return {
       events: (async function* () {
@@ -762,7 +762,7 @@ test('deferred comment-only SSE keepalive headers prevent client header-timeout 
   const fTerm = await fixture({ ...options, accountCount: 3, keepaliveHeadersDelayMs: 50 });
   t.after(fTerm.close);
   let termMode = 'invalid_tool';
-  fTerm.app.provider.openTurn = () => ({
+  fTerm.robin.openTurn = () => ({
     events: (async function* () {
       await new Promise(r => setTimeout(r, 100));
       if (termMode === 'timeout') {
@@ -858,8 +858,8 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   const connect = () => http2.connect(`http://127.0.0.1:${h2Server.address().port}`);
   const fH2 = await fixture({ ...options, accountCount: 2 });
   t.after(fH2.close);
-  fH2.app.provider.postToolIdleMs = 60;
-  fH2.app.provider.openTurn = (token, opts) => openDirectTurn(token, opts, { connect });
+  fH2.robin.postToolIdleMs = 60;
+  fH2.robin.openTurn = (token, opts) => openDirectTurn(token, opts, { connect });
   const h2Res = await fH2.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
   assert.equal(h2Res.status, 200);
   assert.match(await h2Res.text(), /fixture_lookup/);
@@ -872,9 +872,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 2. Same-frame [Caller tool result] right after broken tool_call cancels immediately without waiting for postToolIdleMs.
   const fSameFrame = await fixture({ ...options, accountCount: 2 }); t.after(fSameFrame.close);
-  fSameFrame.app.provider.postToolIdleMs = 5000;
+  fSameFrame.robin.postToolIdleMs = 5000;
   let sameAttempts = 0, sameCancelled = false;
-  fSameFrame.app.provider.openTurn = () => {
+  fSameFrame.robin.openTurn = () => {
     sameAttempts++;
     if (sameAttempts === 1) {
       return {
@@ -904,9 +904,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 3. Valid call #1 committed in frame 1 + bad call #2 in frame 2 + stall must surface INVALID_TOOL_JSON (not NATIVE_TURN_TIMEOUT) with call #1 preserved.
   const fMixed = await fixture({ ...options, accountCount: 2 }); t.after(fMixed.close);
-  fMixed.app.provider.postToolIdleMs = 60;
+  fMixed.robin.postToolIdleMs = 60;
   let mixedAttempts = 0;
-  fMixed.app.provider.openTurn = () => {
+  fMixed.robin.openTurn = () => {
     mixedAttempts++;
     return {
       events: (async function* () {
@@ -931,7 +931,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   const fCap = await fixture({ ...options, accountCount: 4 });
   t.after(fCap.close);
   let capAttempts = 0;
-  fCap.app.provider.openTurn = () => {
+  fCap.robin.openTurn = () => {
     capAttempts++;
     if (capAttempts <= 2) {
       return {
@@ -984,9 +984,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   });
   const fH2Comp = await fixture({ ...options, accountCount: 2 });
   t.after(fH2Comp.close);
-  fH2Comp.app.provider.postCompleteGraceMs = 40;
-  fH2Comp.app.provider.postToolIdleMs = 60;
-  fH2Comp.app.provider.openTurn = (token, opts) => openDirectTurn(token, opts, { connect: () => http2.connect(`http://127.0.0.1:${h2CompServer.address().port}`) });
+  fH2Comp.robin.postCompleteGraceMs = 40;
+  fH2Comp.robin.postToolIdleMs = 60;
+  fH2Comp.robin.openTurn = (token, opts) => openDirectTurn(token, opts, { connect: () => http2.connect(`http://127.0.0.1:${h2CompServer.address().port}`) });
   const h2CompRes = await fH2Comp.api('/v1/chat/completions', { method: 'POST', body: { ...input, stream: true }, headers });
   assert.equal(h2CompRes.status, 200);
   assert.match(await h2CompRes.text(), /fixture_lookup/);
@@ -1000,9 +1000,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 6. Closed bad tool block WITHOUT trailing LF recovers via post_tool_error, while still-streaming (unclosed) valid tool call is NOT falsely killed.
   const badNoLf = '```tool_call\nnot json\n```';
   const fNoLf = await fixture({ ...options, accountCount: 2 }); t.after(fNoLf.close);
-  fNoLf.app.provider.postToolIdleMs = 60;
+  fNoLf.robin.postToolIdleMs = 60;
   let noLfAttempts = 0;
-  fNoLf.app.provider.openTurn = () => {
+  fNoLf.robin.openTurn = () => {
     noLfAttempts++;
     if (noLfAttempts === 1) {
       return {
@@ -1032,9 +1032,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 7. Same-frame [Caller tool result] followed by a fenced code block still triggers immediate early-stop via exact postFenceOffset.
   const fFenceTail = await fixture({ ...options, accountCount: 2 }); t.after(fFenceTail.close);
-  fFenceTail.app.provider.postToolIdleMs = null; // no idle timer; must cancel via postFenceOffset marker check
+  fFenceTail.robin.postToolIdleMs = null; // no idle timer; must cancel via postFenceOffset marker check
   let fenceAttempts = 0, fenceCancelled = false;
-  fFenceTail.app.provider.openTurn = () => {
+  fFenceTail.robin.openTurn = () => {
     fenceAttempts++;
     if (fenceAttempts === 1) {
       return {
@@ -1063,7 +1063,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 8. SERVER_SHUTDOWN after keepalive headers preserves retryable: true (never marked stop_turn).
   const fShut = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 40 });
   let releaseShut;
-  fShut.app.provider.openTurn = (_token, opts) => ({
+  fShut.robin.openTurn = (_token, opts) => ({
     events: (async function* () {
       await new Promise((resolve, reject) => {
         releaseShut = resolve;
@@ -1099,9 +1099,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
 
   // 9. Repeated no-op / duplicate-text frames after output stops must NOT reset post_output or post_tool idle timers.
   const fNoop = await fixture({ ...options, accountCount: 2 }); t.after(fNoop.close);
-  fNoop.app.provider.postOutputIdleMs = 90;
+  fNoop.robin.postOutputIdleMs = 90;
   let noopCancelled = false;
-  fNoop.app.provider.openTurn = () => ({
+  fNoop.robin.openTurn = () => ({
     events: (async function* () {
       const doneText = 'Finished answer ready to deliver.';
       yield { type: 'frame', bytes: incompleteFrame(doneText) };
@@ -1130,10 +1130,10 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   //     before emitting a valid tool_call MUST NOT be falsely classified as closed_tool_error.
   for (const tc of ['required', { type: 'function', function: { name: 'fixture_lookup' } }]) {
     const fReq = await fixture({ ...options, accountCount: 2 }); t.after(fReq.close);
-    fReq.app.provider.postToolIdleMs = 60;
-    fReq.app.provider.postOutputIdleMs = 60;
+    fReq.robin.postToolIdleMs = 60;
+    fReq.robin.postOutputIdleMs = 60;
     let reqAttempts = 0, reqEnded = false, reqCancelledEarly = false;
-    fReq.app.provider.openTurn = () => {
+    fReq.robin.openTurn = () => {
       reqAttempts++;
       return {
         events: (async function* () {
@@ -1161,9 +1161,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 11. 1st valid tool call followed by a 2nd closed bad tool block WITHOUT trailing LF (no END_STREAM)
   //     reports INVALID_TOOL_JSON (not NATIVE_TURN_TIMEOUT) promptly via post_tool_error.
   const fSecondBad = await fixture({ ...options, accountCount: 2 }); t.after(fSecondBad.close);
-  fSecondBad.app.provider.postToolIdleMs = 70;
+  fSecondBad.robin.postToolIdleMs = 70;
   let secondBadAttempts = 0;
-  fSecondBad.app.provider.openTurn = () => {
+  fSecondBad.robin.openTurn = () => {
     secondBadAttempts++;
     return {
       events: (async function* () {
@@ -1194,10 +1194,10 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 12. postToolIdleMs: null + postCompleteGraceMs > 0 with completed=true bad tool call (no END_STREAM)
   //     still uses postCompleteGraceMs (shortest enabled deadline) and recovers via tool_protocol.
   const fNullToolIdle = await fixture({ ...options, accountCount: 2 }); t.after(fNullToolIdle.close);
-  fNullToolIdle.app.provider.postToolIdleMs = null;
-  fNullToolIdle.app.provider.postCompleteGraceMs = 70;
+  fNullToolIdle.robin.postToolIdleMs = null;
+  fNullToolIdle.robin.postCompleteGraceMs = 70;
   let nullToolAttempts = 0;
-  fNullToolIdle.app.provider.openTurn = () => {
+  fNullToolIdle.robin.openTurn = () => {
     const n = ++nullToolAttempts;
     return {
       events: (async function* () {
@@ -1226,9 +1226,9 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 13. Reverse order tool-error cap: Attempt 1 uses shortOutputRetry (bad tool JSON + short prefix + missing grpc-status);
   //     Attempts 2 & 3 have full trailers + bad tool JSON -> MUST NOT trigger a 4th attempt via tool_protocol.
   const fRevCap = await fixture({ ...options, accountCount: 4 }); t.after(fRevCap.close);
-  fRevCap.app.provider.postToolIdleMs = 60;
+  fRevCap.robin.postToolIdleMs = 60;
   let revCapAttempts = 0;
-  fRevCap.app.provider.openTurn = () => {
+  fRevCap.robin.openTurn = () => {
     const n = ++revCapAttempts;
     return {
       events: (async function* () {
@@ -1256,7 +1256,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   const fQuotaInsuff = await fixture({ ...options, accountCount: 1, keepaliveHeadersDelayMs: 40 });
   t.after(fQuotaInsuff.close);
   const quotaDowngradeFrame = m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from('Do not release')))), v(9, 1), v(11, 1), v(31, 8), v(41, 6), v(42, 1)])));
-  fQuotaInsuff.app.provider.openTurn = () => ({
+  fQuotaInsuff.robin.openTurn = () => ({
     events: (async function* () {
       await new Promise(r => setTimeout(r, 90));
       yield { type: 'frame', bytes: quotaDowngradeFrame };
@@ -1277,7 +1277,7 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   const fShutPrefix = await fixture({ ...options, accountCount: 2, keepaliveHeadersDelayMs: 40 });
   let releaseShutPrefix, markPrefixYielded;
   const prefixYielded = new Promise(r => { markPrefixYielded = r; });
-  fShutPrefix.app.provider.openTurn = (_token, opts) => ({
+  fShutPrefix.robin.openTurn = (_token, opts) => ({
     events: (async function* () {
       await new Promise(r => setTimeout(r, 55));
       yield { type: 'frame', bytes: incompleteFrame('Tiny held prefix') };
@@ -1317,10 +1317,10 @@ test('real local HTTP/2 transport verifies early-stop tool_protocol retry, same-
   // 15. 1st valid tool call followed by a 2nd still-streaming open tool block (TRUNCATED_TOOL_CALL)
   //     pausing > postToolIdleMs MUST NOT trip post_tool timeout; both calls succeed on attempt 1.
   const fSecondStreaming = await fixture({ ...options, accountCount: 2 }); t.after(fSecondStreaming.close);
-  fSecondStreaming.app.provider.postToolIdleMs = 60;
+  fSecondStreaming.robin.postToolIdleMs = 60;
   let secondStreamAttempts = 0, secondStreamEnded = false, secondStreamCancelledEarly = false;
   const secondToolBlock = '```tool_call\n{"name":"fixture_lookup","arguments":{"key":"second_sample"}}\n```';
-  fSecondStreaming.app.provider.openTurn = () => {
+  fSecondStreaming.robin.openTurn = () => {
     secondStreamAttempts++;
     return {
       events: (async function* () {

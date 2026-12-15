@@ -502,7 +502,7 @@ test('cross-branch HTTP structured_output automatic recovery updates ModelTeleme
   const validResponsesJson = '{"id":2,"status":"SECRET_DONE_VALUE"}';
   const scriptedReplies = [hugeInvalidJson, validChatJson, mismatchJson, validResponsesJson];
   let turnIndex = 0;
-  f.app.provider.openTurn = (_token, opts) => {
+  f.robin.openTurn = (_token, opts) => {
     seenPrompts.push(opts.messages.map(msg => msg.content).join('\n'));
     const reply = scriptedReplies[turnIndex++];
     return {
@@ -663,7 +663,7 @@ test('unsupported output schema assertion keywords reject upfront with 400 UNSUP
               input: 'hi',
               text: { format: { type: 'json_schema', name: 'enm', strict, schema: enumSchema } },
             };
-        f.app.provider.openTurn = () => ({
+        f.robin.openTurn = () => ({
           cancel() {},
           events: (async function* () {
             yield { type: 'frame', bytes: textFrame('{"status":"bad"}', 3, 2) };
@@ -748,7 +748,7 @@ test('structured output rejects non-schema $ref targets upfront and enforces JSO
         ['mult_1', { type: 'number', multipleOf: 1 }, '0.0000000001', 502],
         ['mult_01', { type: 'number', multipleOf: 0.1 }, '0.3', 200],
       ]) {
-        f.app.provider.openTurn = () => ({
+        f.robin.openTurn = () => ({
           cancel() {},
           events: (async function* () {
             yield { type: 'frame', bytes: textFrame(reply, 3, 2) };

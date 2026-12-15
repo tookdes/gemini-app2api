@@ -277,7 +277,7 @@ test('aborted request after readJson is dropped before inference and app.close()
       turnSettledAfterCleanup = true;
     }
   };
-  f.app.provider.openTurn = (_token, options) => ({
+  f.robin.openTurn = (_token, options) => ({
     events: (async function* () {
       turnEntered();
       await new Promise((_, reject) => {
@@ -538,8 +538,8 @@ test('Confirmed Pro account without upstream Carbon entitlement fails honestly o
   assert.equal((await downgraded.json()).error.code, 'MODEL_DOWNGRADE_REJECTED');
   assert.equal(f.app.accounts.list()[0].modelStates['gemini-carbon'].state, 'unverified');
   // 2. Upstream rejects mode 8 Carbon request with gRPC FAILED_PRECONDITION (9) -> Carbon recorded as rejected, Neon stays usable.
-  const origOpenTurn = f.app.provider.openTurn;
-  f.app.provider.openTurn = (token, opts) => opts.modeCategory === 8
+  const origOpenTurn = f.robin.openTurn;
+  f.robin.openTurn = (token, opts) => opts.modeCategory === 8
     ? { events: (async function* () { yield { type: 'end', httpStatus: 200, grpcStatus: 9, grpcMessage: 'FAILED_PRECONDITION' }; })(), cancel() {} }
     : origOpenTurn(token, opts);
   const precond = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-carbon', messages: [{ role: 'user', content: 'Carbon precondition check' }] } });

@@ -1,6 +1,8 @@
 <div align="center">
 
 # Gemini App2API
+> **Auto 双传输模式**：现有账号默认使用 `Auto`。纯文本 Chat/Responses 优先走 `gemini.google.com/agent`；声明 caller function 的 Agent 请求优先走 Robin Desktop **Native Tasks**（`RegisterDevice` + `GeminiNotifyService.ExecuteRemoteTools`），把 Google 原生 `ClientFunctionCall` 映射成 OpenAI `tool_calls/function_call`，caller 回传结果后继续同一条上游 Task 流；图片、`native_search`、`native_youtube` 继续走 Robin。Web Agent 仍直接复用已保存的 Gemini Desktop OAuth refresh token，通过 Google `scopedCredentialExchange` 动态换取仅驻内存的网页登录 Cookie，无需 agx、浏览器 Cookie或再次登录。Native Tasks 在原生工具握手尚未向 caller 交付调用前失败时，会安全回退到既有的校验型 prompt-tool 协议。
+
 
 **你的编码 Agent、你的 Gemini 订阅账户、零依赖原生 HTTP/2。**
 
@@ -151,6 +153,10 @@ curl -fsS http://127.0.0.1:18989/v1/chat/completions \
 
 <a id="quota-consumption"></a>
 ## 模型与配额
+
+**按账户顺序用完配额**：打开管理台的 **账户 → 账户路由 → 编辑顺序 → 严格顺序**，拖动账户或用 ↑↓ 排成 A → B → C，再点 **保存并应用**。不用填 ID，也不用重启。正在运行和已排队的请求保持原策略；新请求使用新顺序。要恢复轮询，选 **轮询** 再保存。保存的策略重启后仍有效，优先于 `GATEWAY_ACCOUNT_ORDER`，不能绕过部署白名单。
+
+A 并发满时排队（默认 60 秒，显式设置优先），不会借用 B。Robin 确认配额耗尽时切换；此外，若上游生成请求返回 429，且同一账户的官方 **Current usage（5 小时已用）严格超过 80%**，也会按本地策略切换。恰好 80%、仅周用量超标、登录或队列 429、502 都不触发这条规则。无需打开管理台，网关优先使用 5 分钟内的有效快照，缺失时最多等 2 秒补查。× 只移出顺序，不删除账户。直接删掉排序中的账户会在轮到该位置时报错，请从顺序中移除缺失项并保存。[续轮、复查与管理接口](docs/OPERATIONS.md#strict-account-order)
 
 | 模型别名 | 定位 | 原生模式 | 建议 `context_window` |
 |---|---|---:|---|

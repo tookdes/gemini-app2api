@@ -219,7 +219,7 @@ test('committed SSE output is never replayed or spliced with a second answer on 
     const f = await fixture({ allowFailover: true, allowAutomaticRecovery: true });
     try {
       let opened = 0;
-      f.app.provider.openTurn = () => {
+      f.robin.openTurn = () => {
         opened++;
         if (opened > 1) {
           return {

@@ -63,6 +63,8 @@ export const textFrame = (
 export async function fixture({
   turns = [],
   accountCount = 2,
+  accountProviderMode = "robin",
+  nativeTaskBridge = null,
   allowFailover = true,
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
@@ -74,9 +76,10 @@ export async function fixture({
   downloadImages,
   termsAccept = async () => ({ status: "accepted", version: 1, legacyVersion: null, acceptedAt: new Date().toISOString() }),
   routingAccountIds = null,
+  accountOrder = null,
   keepaliveHeadersDelayMs = 45000,
   maxInFlightBodyBytes = null,
-  queueWaitMs = 0,
+  queueWaitMs = undefined,
   queueMaxPending = undefined,
   maxQueuedRawBytes = undefined,
   maxTotalSockets = undefined,
@@ -105,6 +108,7 @@ export async function fixture({
       enabled: true,
       status: "ready",
       refreshToken: `synthetic-refresh-${i}`,
+      ...(accountProviderMode ? { providerMode: accountProviderMode } : {}),
       createdAt: Date.now(),
     });
   store.save();
@@ -128,11 +132,14 @@ export async function fixture({
   const app = createGateway({
     store,
     accounts,
+    // A fake openTurn alone cannot intercept RegisterDevice / ExecuteRemoteTools.
+    nativeTaskBridge,
     allowFailover,
     allowEmptyResponseFailover,
     allowAutomaticRecovery,
     allowQuotaFailover,
     routingAccountIds,
+    accountOrder,
     keepaliveHeadersDelayMs,
     maxInFlightBodyBytes,
     queueWaitMs,
@@ -232,6 +239,8 @@ export async function fixture({
   };
   return {
     app,
+    // Use this for native hooks; app.provider is the account router.
+    robin: app.provider.robin,
     store,
     base,
     key,

@@ -32,7 +32,7 @@ function gated() {
   return { promise, release: () => release() };
 }
 function stub(f, gate) {
-  f.app.provider.openTurn = (_token, options) => {
+  f.robin.openTurn = (_token, options) => {
     f.seen.push(options);
     return {
       events: (async function* () {
@@ -75,7 +75,7 @@ test('PATCH settings during generation is durable and concurrent requests retain
   await until(() => f.seen.length === 2, 'second concurrent request');
   assert.equal(f.app.overview().metrics.active, 2);
   assert.deepEqual(f.seen.map(x => x.timeoutMs), [originalTimeout, 60000]);
-  assert.equal(f.app.provider.timeoutMs, originalTimeout, 'new work must not mutate a shared provider timeout');
+  assert.equal(f.robin.timeoutMs, originalTimeout, 'new work must not mutate a shared provider timeout');
   gate.release();
   for (const task of [pending, next]) {
     const response = await task; assert.equal(response.status, 200); noCompaction(response, f); await response.text();

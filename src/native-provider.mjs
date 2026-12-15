@@ -187,13 +187,14 @@ const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
 export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, nativeTaskBridge = null, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
     if (typeof downloadImages !== 'function') throw new TypeError('downloadImages required');
     if (deleteConversation !== undefined && typeof deleteConversation !== 'function') throw new TypeError('deleteConversation must be a function');
     if (nativeToolRunner !== undefined && typeof nativeToolRunner !== 'function') throw new TypeError('nativeToolRunner must be a function');
+    if (nativeTaskBridge !== null && (!nativeTaskBridge || typeof nativeTaskBridge.runTurn !== 'function' || typeof nativeTaskBridge.canHandle !== 'function')) throw new TypeError('nativeTaskBridge must implement canHandle/runTurn');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new TypeError('invalid timeout');
     const resolvedPostCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
     const resolvedPostToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
@@ -218,6 +219,8 @@ export class NativeDirectProvider {
     this.downloadImages = downloadImages;
     this.deleteConversation = deleteConversation ?? null;
     this.nativeToolRunner = nativeToolRunner ?? null;
+    this.nativeTaskBridge = nativeTaskBridge;
+    this.sessions = { clear: () => this.nativeTaskBridge?.clear?.() };
     this.blobCache = blobCache ?? null;
     if (typeof allowTextSnapshotReplacement !== 'boolean') throw new TypeError('invalid snapshot policy');
     this.allowTextSnapshotReplacement = allowTextSnapshotReplacement;
@@ -329,6 +332,13 @@ export class NativeDirectProvider {
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
     if (body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
+    if (this.nativeTaskBridge?.canHandle(body) && typeof context.owner === 'string' && context.owner) {
+      try {
+        return await this.nativeTaskBridge.runTurn(accountId, body, onDelta, { ...context, timeoutMs });
+      } catch (error) {
+        if (!error?.nativeTaskFallbackSafe) throw error;
+      }
+    }
     return this[EXECUTE_NATIVE_TURN](accountId, body, onDelta, { ...context, timeoutMs });
   }
 
@@ -1186,6 +1196,14 @@ export class NativeDirectProvider {
       // Do not wait for a stuck async generator on timeout/cancellation.
       try { Promise.resolve(iterator?.return?.()).catch(() => {}); } catch {}
     }
+  }
+
+  selectionHintFor(owner, body) {
+    return this.nativeTaskBridge?.selectionHintFor?.(owner, body) ?? null;
+  }
+
+  close() {
+    this.nativeTaskBridge?.close?.();
   }
 
   /** Legacy method retained, but even SSE headers wait for verification. New

@@ -95,7 +95,7 @@ test('late reset, downgrade and empty retraction cannot fabricate successful fin
 
 test('both APIs JSON/SSE replace a held same-ID text draft with the final call in one provider attempt', async t => {
   const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close); let attempts = 0;
-  f.app.provider.openTurn = () => { attempts++; return turn([snapshot('held draft text'), snapshot(call('final'), { complete: true }), end]); };
+  f.robin.openTurn = () => { attempts++; return turn([snapshot('held draft text'), snapshot(call('final'), { complete: true }), end]); };
   for (const route of ['chat/completions', 'responses']) for (const stream of [false, true]) {
     const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream } : { ...request, stream };
     const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
@@ -113,7 +113,7 @@ test('both APIs JSON/SSE replace a held same-ID text draft with the final call i
 
 for (const route of ['chat/completions', 'responses']) test(`${route}: deferred draft tool call revised under same response ID delivers only the final call cleanly`, async t => {
   const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close); let attempts = 0;
-  f.app.provider.openTurn = () => { attempts++; return turn([snapshot(call('draft call') + '\n'), snapshot(call('replacement'), { complete: true }), end]); };
+  f.robin.openTurn = () => { attempts++; return turn([snapshot(call('draft call') + '\n'), snapshot(call('replacement'), { complete: true }), end]); };
   const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream: true } : { ...request, stream: true };
   const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
   const wire = await response.text(); assert.match(wire, /replacement/); assert.doesNotMatch(wire, /draft call|synthetic-private-response-id/);
@@ -139,7 +139,7 @@ for (const route of ['chat/completions', 'responses']) test(`${route}: deferred 
 for (const route of ['chat/completions', 'responses']) test(`${route}: revising already-published >2KB prose still fails closed with NON_MONOTONIC_NATIVE_RESPONSE`, async t => {
   const f = await fixture({ allowFailover: false, allowAutomaticRecovery: true }); t.after(f.close); let attempts = 0;
   const publishedProse = 'Published prose sentence.\n'.repeat(100);
-  f.app.provider.openTurn = () => { attempts++; return turn([snapshot(publishedProse), snapshot('Completely different rewrite.\n' + publishedProse, { complete: true }), end]); };
+  f.robin.openTurn = () => { attempts++; return turn([snapshot(publishedProse), snapshot('Completely different rewrite.\n' + publishedProse, { complete: true }), end]); };
   const body = route === 'responses' ? { model: request.model, input: 'Continue.', tools: responseTools, stream: true } : { ...request, stream: true };
   const response = await f.api('/v1/' + route, { method: 'POST', body }); assert.equal(response.status, 200);
   const wire = await response.text(); assert.match(wire, /Published prose sentence/); assert.doesNotMatch(wire, /Completely different rewrite/);
@@ -158,7 +158,7 @@ for (const route of ['chat/completions', 'responses']) test(`${route}: rejected 
   const publishedProse = 'Published prose sentence.\n'.repeat(100);
   for (const [secondId, expectedCode] of [[privateId, 'NON_MONOTONIC_NATIVE_RESPONSE'], ['other-response-id', 'INVALID_NATIVE_RESPONSE']]) {
     const f = await fixture({ allowFailover: false, allowAutomaticRecovery: false }); t.after(f.close);
-    f.app.provider.openTurn = () => turn([
+    f.robin.openTurn = () => turn([
       snapshot(publishedProse + call('retracted draft') + '\n', { id: privateId, complete: false }),
       snapshot('Completely different final answer with no calls.', { id: secondId, complete: true }),
       end,
@@ -186,7 +186,7 @@ for (const route of ['chat/completions', 'responses']) test(`${route}: validated
   const badCall = '```tool_call\n{"name":"fixture_lookup","arguments":{"key":"line1\nline2"}}\n```\n';
   for (const [completeFlag, errCode, errStatus] of [[true, 'NATIVE_STREAM_RESET', 502], [false, 'NATIVE_TURN_TIMEOUT', 504]]) {
     const f = await fixture({ allowFailover: false, allowAutomaticRecovery: false }); t.after(f.close);
-    f.app.provider.openTurn = () => turn([
+    f.robin.openTurn = () => turn([
       snapshot(call('callA') + '\n', { complete: false }),
       snapshot(call('callA') + '\n' + badCall, { complete: completeFlag }),
       Object.assign(new Error(errCode), { code: errCode, status: errStatus }),
@@ -210,7 +210,7 @@ for (const route of ['chat/completions', 'responses']) test(`${route}: validated
   // Same-id temporary broken draft inside held call after >2KB prose recovers on Frame 3 final call.
   const prose = 'Published prose sentence.\n'.repeat(100);
   const f3 = await fixture({ allowFailover: false, allowAutomaticRecovery: false }); t.after(f3.close);
-  f3.app.provider.openTurn = () => turn([
+  f3.robin.openTurn = () => turn([
     snapshot(prose + call('draft') + '\n', { complete: false }),
     snapshot(prose + badCall, { complete: false }),
     snapshot(prose + call('final') + '\n', { complete: true }),

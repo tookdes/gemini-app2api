@@ -13,7 +13,7 @@ node scripts/run-offline-product.mjs --run --file=test/gateway-sdk.test.mjs
 
 `npm test` and `npm run test:product` invoke this runner. Direct Node invocation is also supported when running with `--ignore-scripts` discipline.
 
-`scripts/offline-product-tests.mjs` explicitly enumerates all **68** product test files rather than discovering files via shell globs. Adding a new test file requires adding it to the reviewed manifest and release file list.
+`scripts/offline-product-tests.mjs` explicitly enumerates the reviewed product test files rather than discovering files via shell globs. Adding a new test file requires adding it to the reviewed manifest and release file list.
 
 For each run, `scripts/run-offline-product.mjs`:
 
@@ -30,7 +30,7 @@ For each run, `scripts/run-offline-product.mjs`:
 
 | Surface | Isolation boundary |
 |---|---|
-| `test/gateway-fixture.mjs` | Scratch `StateStore`, synthetic OAuth profile/token/account fixtures, injected refresh/identity/quota/terms/generation/upload handlers and ephemeral `127.0.0.1` HTTP listeners. |
+| `test/gateway-fixture.mjs` | Scratch `StateStore`, synthetic OAuth profile/token/account fixtures, injected refresh/identity/quota/terms/generation/upload handlers, Native Tasks disabled unless a synthetic bridge is supplied, and ephemeral `127.0.0.1` HTTP listeners. |
 | Native transport, quota, subscription & image upload tests | In-memory HTTP/2 event emitters or local loopback HTTP/2 servers with synthetic credentials. |
 | Startup & environment tests | Spawn `src/gateway-server.mjs` against scratch state directories and explicit environment maps; never read a developer's `.env`. |
 | Controller & service registration tests | Synthetic control/state roots and mocked `launchctl`/platform hooks when testing service manifests. |

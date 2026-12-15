@@ -34,13 +34,14 @@ async function publishedOriginSmoke() {
   fs.writeFileSync(envFile, "", { mode: 0o600 });
   let composeStarted = false, composePort = "", composeProbeHosts = "";
   // Always use the shipped Compose service; isolate only the test image/name/ports/restart policy.
-  const composeRun = (args, { port = "", origin = "", probeHosts = "", override = false } = {}) => execFileSync("docker", [
+  const composeRun = (args, { port = "", origin = "", probeHosts = "", temporaryChat = "", callerTools = "", override = false } = {}) => execFileSync("docker", [
     "compose", "--env-file", envFile, "--project-name", project,
     "-f", path.resolve(import.meta.dirname, "../compose.yaml"), ...(override ? ["-f", overrideFile] : []), ...args,
   ], { encoding: "utf8", timeout: 60000, stdio: ["ignore", "pipe", "pipe"], env: {
     ...process.env, GATEWAY_ADMIN_PASSWORD: password,
     GATEWAY_PUBLISHED_PORT: String(port), GATEWAY_PUBLIC_ORIGIN: origin,
-    GATEWAY_ALLOWED_PROBE_HOSTS: probeHosts,
+    GATEWAY_ALLOWED_PROBE_HOSTS: probeHosts, GATEWAY_ADMIN_ORIGIN: "",
+    GATEWAY_WEB_AGENT_TEMPORARY: temporaryChat, GATEWAY_NATIVE_CALLER_TOOLS: callerTools,
   } }).trim();
   const compose = options => JSON.parse(composeRun(["config", "--format", "json"], options)).services.gateway;
   try {
@@ -48,6 +49,11 @@ async function publishedOriginSmoke() {
     const defaults = compose();
     assert.equal(defaults.environment.GATEWAY_PUBLIC_ORIGIN, "http://127.0.0.1:18989");
     assert.equal(defaults.environment.GATEWAY_ALLOWED_PROBE_HOSTS, "");
+    assert.equal(defaults.environment.GATEWAY_WEB_AGENT_TEMPORARY, "1");
+    assert.equal(defaults.environment.GATEWAY_NATIVE_CALLER_TOOLS, "1");
+    const disabled = compose({ temporaryChat: "0", callerTools: "0" });
+    assert.equal(disabled.environment.GATEWAY_WEB_AGENT_TEMPORARY, "0");
+    assert.equal(disabled.environment.GATEWAY_NATIVE_CALLER_TOOLS, "0");
     assert.equal(defaults.ports.find(p => p.target === 18989).published, "18989");
     assert.deepEqual(defaults.tmpfs, ["/tmp:rw,noexec,nosuid,size=16m"]);
     const listener = net.createServer();

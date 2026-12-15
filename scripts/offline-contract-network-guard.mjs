@@ -1,6 +1,7 @@
 // Defense in depth for the reviewed fixed-list Node probes, not an OS sandbox
 // for untrusted test code. No external TCP/fetch or UDP paths are allowed.
 import net from 'node:net';
+import http2 from 'node:http2';
 import dgram from 'node:dgram';
 import { syncBuiltinESMExports } from 'node:module';
 let denied = 0;
@@ -14,6 +15,13 @@ net.Socket.prototype.connect = function(...args) {
   const port = typeof options === 'object' && options !== null ? options.port : options;
   if (!local(host) || !Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) return reject();
   return connect.apply(this, args);
+};
+// Stop HTTP/2 (including TLS and custom connection factories) before DNS or dialing.
+const connectHttp2 = http2.connect;
+http2.connect = function(authority, ...args) {
+  const url = new URL(authority);
+  if (!['http:', 'https:'].includes(url.protocol) || !local(url.hostname)) return reject();
+  return connectHttp2.call(this, authority, ...args);
 };
 const fetchOriginal = globalThis.fetch;
 globalThis.fetch = (input, init) => {

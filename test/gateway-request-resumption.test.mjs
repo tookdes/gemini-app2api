@@ -40,8 +40,8 @@ test('completed orphaned output is retained briefly and delivered without a seco
 test('exact concurrent requests share output while different input, owner and session remain isolated', async t => {
   const f = await fixture({ turns: [toolBlock, 'Changed input answer', 'Other owner answer', 'Other session answer'], allowAutomaticRecovery: true, allowFailover: false }); t.after(f.close);
   let release; const gate = new Promise(resolve => { release = resolve; }); t.after(() => release());
-  const open = f.app.provider.openTurn;
-  f.app.provider.openTurn = (...args) => {
+  const open = f.robin.openTurn;
+  f.robin.openTurn = (...args) => {
     const turn = open(...args), events = turn.events;
     return { ...turn, events: (async function* () { await gate; yield* events; })() };
   };
@@ -73,7 +73,7 @@ test('exact concurrent requests share output while different input, owner and se
 for (const route of ['chat/completions', 'responses']) test(`${route}: exact subscribers receive identical live SSE bytes and tool IDs`, async t => {
   const f = await fixture({ allowAutomaticRecovery: true, allowFailover: false }); t.after(f.close);
   let release, calls = 0; const gate = new Promise(resolve => { release = resolve; }); t.after(() => release());
-  f.app.provider.openTurn = () => ({ events: (async function* () {
+  f.robin.openTurn = () => ({ events: (async function* () {
     calls++;
     yield { type: 'frame', bytes: textFrame('Live synthetic prefix. '.repeat(150) + '\n' + toolBlock) };
     await gate;

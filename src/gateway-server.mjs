@@ -13,7 +13,7 @@ import {
 } from "./gateway/state.mjs";
 import { createGateway, parseProbeHosts } from "./gateway/app.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
-import { parseRoutingAccountIds } from './gateway/routing-policy.mjs';
+import { parseRoutingAccountIds, parseAccountOrder } from './gateway/routing-policy.mjs';
 
 async function closeBounded(instance, timeoutMs = 7000) {
   if (!instance) return { ok: true, timedOut: false };
@@ -44,6 +44,7 @@ try {
   loadLocalEnvironment();
   const nativeYoutubeDefault = parseNativeYoutubeEnv(process.env.GATEWAY_NATIVE_YOUTUBE);
   const prefixCacheDefault = parsePrefixCacheEnv(process.env.GATEWAY_PREFIX_CACHE);
+  const accountOrder = parseAccountOrder(process.env.GATEWAY_ACCOUNT_ORDER);
   const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
@@ -63,23 +64,24 @@ try {
   if (process.env.PORT !== undefined) settings.port = Number(process.env.PORT);
   validateSettings(settings);
   const external = !["127.0.0.1", "::1"].includes(settings.host);
+  function parseConfiguredOrigin(value, code) {
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      throw fault(code);
+    }
+    if (!["http:", "https:"].includes(url.protocol) ||
+        url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+      throw fault(code);
+    return url;
+  }
+  const adminOrigin = process.env.GATEWAY_ADMIN_ORIGIN
+    ? parseConfiguredOrigin(process.env.GATEWAY_ADMIN_ORIGIN, "INVALID_ADMIN_ORIGIN")
+    : null;
   let publicOrigin = process.env.GATEWAY_PUBLIC_ORIGIN ?? null;
   if (publicOrigin) {
-    let u;
-    try {
-      u = new URL(publicOrigin);
-    } catch {
-      throw fault("INVALID_PUBLIC_ORIGIN");
-    }
-    if (
-      !["http:", "https:"].includes(u.protocol) ||
-      u.username ||
-      u.password ||
-      u.pathname !== "/" ||
-      u.search ||
-      u.hash
-    )
-      throw fault("INVALID_PUBLIC_ORIGIN");
+    const u = parseConfiguredOrigin(publicOrigin, "INVALID_PUBLIC_ORIGIN");
     if (
       u.protocol === "http:" &&
       !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname)
@@ -91,7 +93,7 @@ try {
     throw fault("EXPLICIT_REMOTE_CONFIGURATION_REQUIRED");
   if (
     !process.env.GATEWAY_ADMIN_PASSWORD &&
-    (external ||
+    (external || adminOrigin ||
       (publicOrigin &&
         !["127.0.0.1", "localhost", "[::1]"].includes(
           new URL(publicOrigin).hostname,
@@ -122,12 +124,14 @@ try {
   app = createGateway({
     store,
     publicOrigin,
-    secureCookies: publicOrigin?.startsWith("https:") ?? false,
+    adminOrigin: adminOrigin?.origin,
+    secureCookies: (adminOrigin?.origin ?? publicOrigin)?.startsWith("https:") ?? false,
     allowFailover: process.env.GATEWAY_LIVE_VALIDATION !== "1",
     allowQuotaFailover: quotaFailover === "1",
     allowEmptyResponseFailover: emptyFailover === "1",
     allowAutomaticRecovery: automaticRecovery === '1',
     routingAccountIds,
+    accountOrder,
     probeHosts,
     callbackPort,
     callbackHost,
@@ -171,12 +175,14 @@ try {
   process.on("SIGTERM", onSignal);
   process.on("SIGHUP", onSignal);
   if (process.platform === "win32") process.on("SIGBREAK", onSignal);
+  const startup = app.overview();
   console.log(
     JSON.stringify({
       event: "gateway.started",
       mode: "native-direct",
       origin,
-      ready: app.overview().ready,
+      ready: startup.ready,
+      routingCapabilities: startup.routingCapabilities,
       toolProtocol: "prompt",
       nativeYoutubeEnabled: store.settings().nativeYoutubeEnabled,
     }),

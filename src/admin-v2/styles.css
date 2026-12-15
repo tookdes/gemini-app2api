@@ -1048,6 +1048,32 @@ button.terms-help {
   color: var(--subtle);
 }
 
+
+/* Account routing: keep the day-to-day view compact; expand for live priority edits. */
+#account-order { padding: 10px 16px; border-bottom: 1px solid var(--border); }
+.order-header strong, .order-other > strong { font-size: 13px; }
+#order-editor { padding: 14px 0 5px; font-size: 13px; }
+#order-editor[hidden] { display: none; }
+.order-list, .order-other { display: grid; gap: 6px; padding: 0; margin: 0; min-width: 0; }
+.order-list { list-style: none; }
+.order-row { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 7px 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--inset); }
+.order-row[draggable=true] { cursor: grab; }
+.order-row.drop-target { border-color: var(--accent); background: var(--cyan-bg); }
+.order-copy { display: flex; flex: 1; min-width: 0; flex-wrap: wrap; align-items: center; gap: 4px 8px; overflow-wrap: anywhere; }
+.order-copy strong { min-width: 0; font-weight: 550; }
+.order-rank { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.order-buttons { display: flex; gap: 5px; }
+.order-step.compact { min-width: 34px; min-height: 32px; font-size: 16px; }
+.order-footer { padding-top: 5px; }
+@media (max-width: 560px) {
+  #account-order { padding: 10px; }
+  .order-row { padding: 8px; gap: 6px; flex-wrap: wrap; }
+  .order-buttons { width: 100%; justify-content: flex-end; }
+  .order-step.compact { min-width: 44px; min-height: 44px; }
+  .order-other .badge { white-space: normal; }
+  .order-footer .actions { width: 100%; justify-content: space-between; }
+}
+
 /* Account Matrix Card — Strict Compact Geometry (card <= main + terms + summary + 2) */
 [data-page=accounts] .account-card { animation: none; }
 .content-enter .account-card {

@@ -9,7 +9,9 @@ import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
 import { openDirectTurn } from "./native-transport.mjs";
 import { runNativeToolTurn } from "./native-search-diagnostic.mjs";
+import { NativeTaskBridge } from "./native-task-bridge.mjs";
 import { Accounts } from "./accounts.mjs";
+import { AccountProviderRouter, WebAgentProvider } from "./web-agent-provider.mjs";
 import { AccountPool, DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS } from "./pool.mjs";
 import {
   AdmissionQueue,
@@ -20,8 +22,9 @@ import {
 import { ContinuationCache, buildContinuationPlan } from "./continuation-cache.mjs";
 import { QUOTA_DOWNGRADE_REASONS, quotaDowngradeCode, isExplicitQuotaFailure } from "./quota-failover.mjs";
 import { fault } from "./state.mjs";
+import { normalizeAdminAccountOrder } from "./routing-policy.mjs";
 import { resolveSessionIdentity, describeRequest } from "./request-identity.mjs";
-import { safeNativeEvidence } from "./native-evidence.mjs";
+import { extractSafeUpstreamMessage, safeNativeEvidence } from "./native-evidence.mjs";
 import { RequestResumption } from './request-resumption.mjs';
 import { QuotaRefreshJobs } from './quota-refresh-jobs.mjs';
 import { NativeDiagnostic, observeNative } from './native-diagnostic.mjs';
@@ -220,6 +223,9 @@ export function errorPayload(error) {
   const previousCode = typeof error?.previousErrorCode === "string" && /^[A-Z0-9_]{1,80}$/.test(error.previousErrorCode) ? error.previousErrorCode : null;
   const previousRequestId = typeof error?.previousRequestId === "string" && /^req_[A-Za-z0-9_-]{1,80}$/.test(error.previousRequestId) ? error.previousRequestId : null;
   const toolReason = error?.nativeEvidence?.toolProtocolReason ?? error?.toolProtocolReason;
+  const upstreamMessage = ['NATIVE_TURN_FAILED', 'NATIVE_CONNECTION_FAILED', 'WEB_AGENT_REQUEST_REJECTED'].includes(code)
+    ? extractSafeUpstreamMessage(error, { singleLine: true })
+    : null;
   const toolProtocolReason = (code === 'MALFORMED_TOOL_CALL' || previousCode === 'MALFORMED_TOOL_CALL') &&
     ['opening_fence', 'closing_fence', 'hallucinated_caller_result'].includes(toolReason) ? toolReason : null;
   const terminal = code === 'GENERATION_FAILED' && error?.terminalNoOutput === true;
@@ -235,6 +241,9 @@ export function errorPayload(error) {
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason ? `${code}: invalid ${toolProtocolReason} layout. No tool call was released.`
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
         : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
+        : code === 'NATIVE_TURN_FAILED' && upstreamMessage ? `NATIVE_TURN_FAILED: ${upstreamMessage}`
+        : code === 'NATIVE_CONNECTION_FAILED' && upstreamMessage ? `NATIVE_CONNECTION_FAILED: ${upstreamMessage}`
+        : code === 'WEB_AGENT_REQUEST_REJECTED' && upstreamMessage ? `WEB_AGENT_REQUEST_REJECTED: ${upstreamMessage}`
         : code === 'NATIVE_UPSTREAM_UNAVAILABLE' ? 'NATIVE_UPSTREAM_UNAVAILABLE: upstream Google service temporarily unavailable (HTTP 503 / gRPC UNAVAILABLE)'
         : code === 'SERVER_SHUTDOWN' ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
         : code === 'IMAGE_COUNT_EXCEEDED' ? 'IMAGE_COUNT_EXCEEDED: Request exceeds the context window image/media attachment limit (context_length_exceeded). Reduce attached files or compact conversation history, or raise maxRequestImages in gateway settings.'
@@ -322,6 +331,7 @@ export function createGateway({
   accounts,
   provider,
   openTurn = openDirectTurn,
+  nativeTaskBridge,
   uploadImages,
   downloadImages,
   allowFailover = true,
@@ -329,9 +339,11 @@ export function createGateway({
   allowEmptyResponseFailover = false,
   allowAutomaticRecovery = false,
   routingAccountIds = null,
+  accountOrder = null,
   probeHosts = null,
   secureCookies = false,
   publicOrigin = null,
+  adminOrigin = null,
   callbackPort = 18765,
   callbackHost = "127.0.0.1",
   keepaliveHeadersDelayMs = 45000,
@@ -356,7 +368,15 @@ export function createGateway({
     throw fault("INVALID_DOWNGRADE_BACKOFF_RETRIES");
   }
   const hasStoredSetting = (key) => Object.hasOwn(store.data?.settings || {}, key);
-  const liveQueueWaitMs = () => (queueWaitMs !== undefined && !hasStoredSetting("queueWaitMs") ? queueWaitMs : store.settings().queueWaitMs);
+  const configuredOrder = () => {
+    const saved = store.data.accountOrder;
+    if (saved === undefined) return accountOrder;
+    return saved.mode === "strict_order" ? saved.accountIds : null;
+  };
+  const liveQueueWaitMs = (routing = pool.routing) => {
+    if (hasStoredSetting("queueWaitMs")) return store.settings().queueWaitMs;
+    return queueWaitMs ?? store.queueWaitMsDefault ?? (routing.strict ? 60000 : 0);
+  };
   const liveQueueMaxPending = () => (queueMaxPending !== undefined && !hasStoredSetting("queueMaxPending") ? queueMaxPending : store.settings().queueMaxPending);
   const liveDowngradeBackoffRetries = () => (downgradeBackoffRetries !== undefined && !hasStoredSetting("downgradeBackoffRetries") ? downgradeBackoffRetries : store.settings().downgradeBackoffRetries);
   const normalizedProbeHosts = parseProbeHosts(probeHosts);
@@ -398,17 +418,30 @@ export function createGateway({
     callbackHost,
     onChange: auditEvent,
   });
-  provider ??= new protocol.NativeDirectProvider(accounts, {
-    openTurn,
-    uploadImages,
-    downloadImages,
-    ...(deleteConversation ? { deleteConversation } : {}),
-    nativeToolRunner: runNativeToolTurn,
-    timeoutMs: store.settings().timeoutMs,
-    continuation: store.settings().continuation,
-    maxSessions: store.settings().maxSessions,
-    sessionTtlMs: store.settings().sessionTtlMs,
-  });
+  if (!provider) {
+    const robinProvider = new protocol.NativeDirectProvider(accounts, {
+      openTurn,
+      uploadImages,
+      downloadImages,
+      ...(deleteConversation ? { deleteConversation } : {}),
+      nativeToolRunner: runNativeToolTurn,
+      // Only the gateway owns Tasks. Embedders can supply a bridge or pass null for offline use.
+      nativeTaskBridge: nativeTaskBridge === undefined
+        ? new NativeTaskBridge(accounts, { openTurn })
+        : nativeTaskBridge,
+      timeoutMs: store.settings().timeoutMs,
+      continuation: store.settings().continuation,
+      maxSessions: store.settings().maxSessions,
+      sessionTtlMs: store.settings().sessionTtlMs,
+    });
+    provider = new AccountProviderRouter(accounts, {
+      robinProvider,
+      webAgentProvider: new WebAgentProvider(accounts, {
+        sessionTtlMs: store.settings().sessionTtlMs,
+        maxSessions: store.settings().maxSessions,
+      }),
+    });
+  }
   const pool = new AccountPool(accounts, {
     settings: () => store.settings(),
     allowFailover,
@@ -420,6 +453,7 @@ export function createGateway({
     downgradeBackoffScheduleMs,
     downgradeBackoffJitter,
     routingAccountIds,
+    accountOrder: configuredOrder(),
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
@@ -440,12 +474,13 @@ export function createGateway({
       }
     },
     getMaxConcurrent: () => store.settings().maxConcurrent,
-    hasEligibleAccount: (model) => pool.hasEligibleAccount(model),
+    getUnavailableError: (model, hint) => pool.unavailableError(model, hint),
     tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint),
   });
   const quotaRefreshJobs = new QuotaRefreshJobs(accounts, {
     onComplete: job => auditEvent('quota.batch.' + job.status, job.id),
   });
+  const configuredAdminOrigin = adminOrigin ? new URL(adminOrigin) : null;
   const security = new Security(store, { secureCookies });
   const resumption = new RequestResumption({ maxEntries: Math.min(64, store.settings().maxSessions) });
   const nativeDiagnostic = new NativeDiagnostic(store.directory);
@@ -477,6 +512,30 @@ export function createGateway({
       routingPolicy: pool.routingPolicy(),
     };
   };
+  // mode/toolProtocol remain legacy compatibility fields. This describes
+  // configured capabilities, not the transport used by a specific request.
+  const routingCapabilities = {
+    transports: ["robin", "web-agent"],
+    callerToolProtocols: process.env.GATEWAY_NATIVE_CALLER_TOOLS === "0" ? ["prompt"] : ["native-task", "prompt"],
+  };
+  const accountOrderView = () => {
+    const allowedAccountIds = accounts.list().map(a => a.id).filter(id => pool.deploymentAllows(id));
+    const accountIds = pool.routing.ids ?? [];
+    return {
+      mode: pool.strictOrder ? "strict_order" : "round_robin",
+      accountIds, allowedAccountIds,
+      missingAccountIds: accountIds.filter(id => !allowedAccountIds.includes(id)),
+      source: store.data.accountOrder === undefined ? "deployment" : "admin",
+      queueWaitMs: liveQueueWaitMs(),
+    };
+  };
+  const recoveryFlags = () => ({
+    generalFailoverDisabled: pool.strictOrder || !allowFailover,
+    quotaFailoverEnabled: pool.strictOrder
+      ? (allowFailover || pool.allowQuotaFailover || pool.allowAutomaticRecovery) : pool.allowQuotaFailover,
+    emptyResponseFailoverEnabled: !pool.strictOrder && pool.allowEmptyResponseFailover,
+    automaticRecoveryEnabled: !pool.strictOrder && pool.allowAutomaticRecovery,
+  });
   const overview = () => {
     const times = requests.map((r) => r.durationMs).sort((a, b) => a - b),
       quantile = (p) =>
@@ -488,10 +547,8 @@ export function createGateway({
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
       mode: "native-direct",
       toolProtocol: "prompt",
-      generalFailoverDisabled: !allowFailover,
-      quotaFailoverEnabled: pool.allowQuotaFailover,
-      emptyResponseFailoverEnabled: pool.allowEmptyResponseFailover,
-      automaticRecoveryEnabled: pool.allowAutomaticRecovery,
+      routingCapabilities,
+      ...recoveryFlags(),
       requestResumption: { enabled: allowAutomaticRecovery, ...resumption.snapshot() },
       trafficShaping: {
         queueEnabled: admission.enabled(),
@@ -542,6 +599,7 @@ export function createGateway({
     { owner, route, playground = false, mcp = false, accountTestId = null, canonical: preNormalized = null, identity: preIdentity = null, admissionGrant = null, continuationPlan: preContinuationPlan = null } = {},
   ) {
     let grant = admissionGrant;
+    const routing = grant?.reservation?.routing ?? pool.routing;
     const releaseGrant = () => {
       if (!grant) return;
       const g = grant;
@@ -577,7 +635,7 @@ export function createGateway({
       releaseGrant();
       throw preError;
     }
-    const queueWaitMsValue = grant?.queueWaitMs ?? 0;
+    let queueWaitMsValue = grant?.queueWaitMs ?? 0;
     const deadlineMs = settings.timeoutMs + 1000;
     const deadlineAt = Date.now() + deadlineMs;
     let hardDestroyTimer = null;
@@ -631,6 +689,12 @@ export function createGateway({
       providerAttempts = 0;
     let outputIncomplete = false;
     const providerFailures = [];
+    // Only bounded protocol labels, never tool arguments, call IDs or user text.
+    let attemptTrace = {};
+    let prefixCacheHeader = null;
+    const recordTransport = (mode) => {
+      if (mode === "robin" || mode === "robin-task" || mode === "web-agent") attemptTrace.providerMode = mode;
+    };
     let diagnostic = null;
     let lease = null;
     let leaseSettled = false;
@@ -658,7 +722,19 @@ export function createGateway({
       const continuationPlan = prefixCacheActive
         ? (preContinuationPlan ?? buildContinuationPlan(canonical))
         : null;
-      let prefixCacheHeader = null;
+      const autoRoute = provider.autoRouteFor?.(canonical);
+      const providerSelectionHint = publicRequest
+        ? (provider.selectionHintFor?.(owner, canonical, identity.sessionId) ?? null)
+        : null;
+      const boundAccountId = providerSelectionHint?.preferredAccountId ??
+        (routing.strict && continuationPlan?.canHit
+          ? continuationCache.peekAccountId(owner, cachePartition, continuationPlan.prefixHash)
+          : null);
+      if (grant?.reservation?.boundAccountId && grant.reservation.boundAccountId !== boundAccountId) {
+        // A queued one-shot task expired or was consumed before dispatch.
+        // Do not silently replay it through a different provider/account.
+        throw fault("SESSION_ACCOUNT_UNAVAILABLE", 503);
+      }
       let winningUsedDelta = false;
       let winningSavedWireBytes = 0;
       let winningSeedGuard = null;
@@ -670,7 +746,7 @@ export function createGateway({
         } else if (continuationPlan.canHit) {
           const availableAccountIds = grant?.reservation?.accountId
             ? new Set([grant.reservation.accountId])
-            : new Set(pool.available(canonical.model).map((a) => a.id));
+            : new Set(pool.available(canonical.model, autoRoute, { boundAccountId, routing }).map((a) => a.id));
           lease = continuationCache.acquireLease({
             owner,
             partition: cachePartition,
@@ -687,6 +763,8 @@ export function createGateway({
         if (providerAttempts > 0) delivery.discard();
         accountId = acc;
         providerAttempts++;
+        const trace = attemptTrace = {};
+        try { recordTransport(provider.modeFor?.(acc, canonical)); } catch { /* Diagnostics never gate routing. */ }
         let attemptDiagnostic = null;
         try { attemptDiagnostic = diagnostic?.attempt(); } catch {}
         const canUseDelta = Boolean(
@@ -720,6 +798,13 @@ export function createGateway({
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
         const baseTurnOptions = {
           ...context,
+          onTaskPhase(phase) {
+            if (!["start", "resume", "writing", "queued", "handoff", "finish", "fallback"].includes(phase)) return;
+            trace.taskPhase = phase;
+            trace.providerMode = phase === "fallback" ? "robin" : "robin-task";
+            if (phase === "resume") trace.taskResumeAttempted = true;
+            if (phase === "writing" || phase === "queued") trace.taskResultQueued = phase === "queued";
+          },
           timeoutMs: settings.timeoutMs,
           preNormalized: true,
           incrementalOutput: true,
@@ -806,10 +891,11 @@ export function createGateway({
           error.responseStarted = disposition.replayBlocked;
           if (disposition.shortOutput) error.shortOutput = true;
           const evidence = safeNativeEvidence(error.nativeEvidence);
-          const failure = { accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
+          recordTransport(error.providerMode);
+          const failure = { ...trace, accountId: acc, status: Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 502,
             code: errorPayload(error).error.code, ...(evidence ? { nativeEvidence: evidence } : {}) };
           providerFailures.push(failure);
-          if (evidence) try {
+          if (evidence && error.providerMode !== "web-agent") try {
             accounts.recordUpstreamError(acc, { at: Date.now(), status: failure.status, code: failure.code,
               model: canonical.model, nativeEvidence: evidence });
           } catch { /* Diagnostic persistence must not replace the provider error. */ }
@@ -825,13 +911,28 @@ export function createGateway({
             model: canonical.model,
             reservation: grant?.reservation ?? null,
             deadlineAt,
-            preferredAccountId: lease?.accountId ?? null,
+            autoRoute,
+            preferredAccountId: boundAccountId ?? lease?.accountId ?? null,
+            acquireOrderedSlot: routing.strict && liveQueueWaitMs(routing) > 0 ? async selectionHint => {
+              const waitMs = liveQueueWaitMs(routing);
+              if (waitMs === 0) return null;
+              const remaining = deadlineAt - Date.now();
+              if (remaining <= 0) throw fault("REQUEST_DEADLINE", 504);
+              const next = await admission.acquire({
+                model: canonical.model, selectionHint, accountOnly: true, waitMs,
+                rawBytes: body.__promptBytes ?? 0, signal: controller.signal, maxWaitMs: remaining,
+              });
+              queueWaitMsValue += next.queueWaitMs;
+              if (queueWaitMsValue > 0 && !res.headersSent) res.setHeader("X-Gemini-Queue-Wait-Ms", String(queueWaitMsValue));
+              return next.reservation;
+            } : null,
           }, turn);
       if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
       const result = output.result;
+      recordTransport(result.providerMode);
       nativeEvidence = safeNativeEvidence(result.nativeEvidence);
       try {
-        accounts.recordProviderSuccess(accountId, canonical.model, result);
+        if (result.providerMode !== "web-agent") accounts.recordProviderSuccess(accountId, canonical.model, result);
       } catch {
         /* A diagnostic-state write must not fabricate an inference failure. */
       }
@@ -845,6 +946,7 @@ export function createGateway({
         res.setHeader("X-Request-ID", id);
         res.setHeader("X-Session-ID", output.sessionId);
         if (prefixCacheHeader) res.setHeader("X-Gemini-Prefix-Cache", prefixCacheHeader);
+        if (typeof result.providerMode === "string" && /^[a-z0-9-]{1,32}$/.test(result.providerMode)) res.setHeader("X-Gemini-Provider-Mode", result.providerMode);
         if (Number.isSafeInteger(result.resolvedModeCategory)) res.setHeader("X-Native-Mode", String(result.resolvedModeCategory));
         if (result.thinkingLevel !== null && result.thinkingLevel !== undefined) res.setHeader("X-Thinking-Level", String(result.thinkingLevel));
       }
@@ -902,7 +1004,9 @@ export function createGateway({
       // Internal attempts have finished. Do not turn an empty failed operation into
       // a retryable 5xx, empty success, fabricated token limit, or model-written reply.
       if (!playground && !accountTestId && !canonical.native_search && !canonical.native_youtube && providerAttempts > 0 &&
-          NO_OUTPUT_FAILURES.has(error.code) && !delivery.hasContent &&
+          NO_OUTPUT_FAILURES.has(error.code) &&
+          !(error.providerMode === 'web-agent' && error.code === 'NATIVE_CONNECTION_FAILED') &&
+          !delivery.hasContent &&
           !error.partialResult?.content?.length && !error.partialResult?.calls?.length &&
           !res.destroyed && !res.writableEnded &&
           controller.signal.reason?.code !== 'CLIENT_DISCONNECTED') {
@@ -977,6 +1081,8 @@ export function createGateway({
         ...(previousRequestId ? { previousRequestId } : {}),
         toolCalls,
         continued,
+        ...attemptTrace,
+        ...(prefixCacheHeader ? { prefixCacheStatus: prefixCacheHeader } : {}),
         sessionSource: identity.source,
         providerAttempts,
         providerFailures,
@@ -1065,23 +1171,31 @@ export function createGateway({
       const adminAllowedHostnames = new Set(
         expectedIsLoopbackHttp ? loopbackHosts : [expectedHostname],
       );
-      const isAdminHost =
+      const isPublicHost =
         adminAllowedHostnames.has(parsedHost.hostname) &&
         (parsedHost.port || defaultPort) === expectedPort;
       const originPortSuffix =
         expectedPort === defaultPort ? "" : `:${expectedPort}`;
-      const adminAllowedOrigins = new Set(
+      const publicAllowedOrigins = new Set(
         expectedIsLoopbackHttp
           ? loopbackHosts.map((h) => `http://${h}${originPortSuffix}`)
           : [expected.origin],
       );
+      const adminDefaultPort = configuredAdminOrigin?.protocol === "https:" ? "443" : "80";
+      const isAdminHost = configuredAdminOrigin
+        ? parsedHost.hostname === configuredAdminOrigin.hostname &&
+          (parsedHost.port || adminDefaultPort) === (configuredAdminOrigin.port || adminDefaultPort)
+        : isPublicHost;
+      const adminAllowedOrigins = configuredAdminOrigin
+        ? new Set([configuredAdminOrigin.origin])
+        : publicAllowedOrigins;
       const p = url.pathname;
       const isApiRoute = p.startsWith("/v1/") || p === "/mcp";
       const isProbeRoute =
         req.method === "GET" && (p === "/health" || p === "/ready");
       if (isProbeRoute) {
         if (
-          !isAdminHost &&
+          !isPublicHost &&
           !isInternalProbeHost(parsedHost, normalizedProbeHosts)
         )
           throw fault("HOST_REJECTED", 403);
@@ -1094,11 +1208,9 @@ export function createGateway({
           version: PACKAGE_VERSION,
           mode: "native-direct",
           toolProtocol: "prompt",
+          routingCapabilities,
           liveValidation: !allowFailover && !pool.allowQuotaFailover && !pool.allowEmptyResponseFailover && !pool.allowAutomaticRecovery,
-          generalFailoverDisabled: !allowFailover,
-          quotaFailoverEnabled: pool.allowQuotaFailover,
-          emptyResponseFailoverEnabled: pool.allowEmptyResponseFailover,
-          automaticRecoveryEnabled: pool.allowAutomaticRecovery,
+          ...recoveryFlags(),
         });
       if (req.method === "GET" && p === "/ready")
         return json(
@@ -1185,6 +1297,30 @@ export function createGateway({
           return json(res, overview());
         if (req.method === "GET" && p === "/admin/api/accounts")
           return json(res, { accounts: pool.snapshotAccounts() });
+        if (p === "/admin/api/account-order" && req.method === "GET")
+          return json(res, accountOrderView());
+        if (p === "/admin/api/account-order" && req.method === "PATCH") {
+          const input = await readJson(req, 32 * 1024);
+          if (req.aborted || res.destroyed) return;
+          const value = normalizeAdminAccountOrder(input);
+          const existing = new Set(accounts.list().map(a => a.id));
+          for (const id of value.accountIds) {
+            if (!existing.has(id)) throw fault("ORDERED_ACCOUNT_MISSING", 409);
+            if (!pool.deploymentAllows(id)) throw fault("ORDERED_ACCOUNT_NOT_ALLOWED", 403);
+          }
+          const before = store.data.accountOrder;
+          try {
+            store.updateAccountOrder(value);
+          } finally {
+            // A post-rename durability error can still leave the new state
+            // committed. Reflect exactly the state that survived the write.
+            if (store.data.accountOrder !== before) {
+              pool.setAccountOrder(configuredOrder());
+              auditEvent("account-order.updated");
+            }
+          }
+          return json(res, accountOrderView());
+        }
         if (req.method === 'POST' && p === '/admin/api/accounts/quota-refresh') {
           const input = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
@@ -1318,6 +1454,7 @@ export function createGateway({
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
           accounts.update(acc[1], body);
+          provider.invalidateAccount?.(acc[1]);
           if (active) settingsInvalidationPending = true;
           else provider.sessions?.clear();
           auditEvent("account.updated", acc[1]);
@@ -1325,6 +1462,7 @@ export function createGateway({
         }
         if (acc && req.method === "DELETE") {
           accounts.remove(acc[1]);
+          provider.invalidateAccount?.(acc[1]);
           pool.forgetAccount(acc[1]);
           if (active) settingsInvalidationPending = true;
           else provider.sessions?.clear();
@@ -1371,7 +1509,7 @@ export function createGateway({
             provider.sessions?.clear();
           }
           auditEvent("settings.updated");
-          return json(res, { ...effectiveSettings(), ...value, port: effectiveSettings().port });
+          return json(res, effectiveSettings());
         }
         if (p === "/admin/api/diagnostics" && req.method === "GET") {
           const o = overview();
@@ -1379,6 +1517,7 @@ export function createGateway({
             version: o.version,
             mode: o.mode,
             toolProtocol: o.toolProtocol,
+            routingCapabilities,
             ready: o.ready,
             uptimeSeconds: o.uptimeSeconds,
             metrics: o.metrics,
@@ -1513,9 +1652,16 @@ export function createGateway({
             const cachedAccountId = preContinuationPlan?.canHit
               ? continuationCache.peekAccountId(owner, identity.sessionId || "", preContinuationPlan.prefixHash)
               : null;
-            const selectionHint = cachedAccountId && !baseHint?.preferredAccountId
-              ? { ...baseHint, preferredAccountId: cachedAccountId }
-              : baseHint;
+            const providerHint = provider.selectionHintFor?.(owner, canonical, identity.sessionId) ?? null;
+            const preferredAccountId =
+              providerHint?.preferredAccountId ??
+              cachedAccountId ??
+              baseHint?.preferredAccountId ??
+              null;
+            const selectionHint = {
+              ...baseHint, preferredAccountId, routing: pool.routing, autoRoute: provider.autoRouteFor?.(canonical),
+              boundAccountId: providerHint?.preferredAccountId ?? cachedAccountId,
+            };
             admissionGrant = await admission.acquire({
               model: canonical.model,
               selectionHint,
@@ -1557,7 +1703,7 @@ export function createGateway({
         // DNS-rebinding defense per MCP Streamable HTTP spec: allow absent Origin
         // (native CLI/HTTP clients), reject untrusted browser Origins.
         const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
-        if (originHeader && !adminAllowedOrigins.has(originHeader)) {
+        if (originHeader && !publicAllowedOrigins.has(originHeader)) {
           throw fault("ORIGIN_REJECTED", 403);
         }
         const owner = security.apiOwner(req);
@@ -1612,9 +1758,13 @@ export function createGateway({
           });
           let admissionGrant = null;
           try {
-            if (admission.enabled()) {
+            const canonical = admission.enabled()
+              ? protocol.normalizeChatRequest(payloadWithBytes, { maxImages: effectiveMaxImages(store.settings()) })
+              : null;
+            if (canonical) {
               admissionGrant = await admission.acquire({
-                model: chatPayload.model ?? "gemini-neon",
+                model: canonical.model,
+                selectionHint: { routing: pool.routing, autoRoute: provider.autoRouteFor?.(canonical) },
                 rawBytes: payloadBytes,
                 req,
                 res,
@@ -1622,7 +1772,7 @@ export function createGateway({
                 maxWaitMs: store.settings().timeoutMs,
               });
             }
-            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant });
+            await execute(req, capture, payloadWithBytes, { owner, route: "chat", mcp: true, admissionGrant, canonical });
             admissionGrant = null;
           } finally {
             admissionGrant?.release();
@@ -1814,7 +1964,7 @@ export function createGateway({
         const loopbacks = ["127.0.0.1", "::1", "localhost"];
         let originUrl = null;
         try { originUrl = publicOrigin ? new URL(publicOrigin) : null; } catch { throw fault("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503); }
-        if (!loopbacks.includes(host) || (originUrl && (!["http:", "https:"].includes(originUrl.protocol) || ![...loopbacks, "[::1]"].includes(originUrl.hostname))))
+        if (configuredAdminOrigin || !loopbacks.includes(host) || (originUrl && (!["http:", "https:"].includes(originUrl.protocol) || ![...loopbacks, "[::1]"].includes(originUrl.hostname))))
           throw fault("ADMIN_PASSWORD_REQUIRED_FOR_REMOTE", 503);
       }
       await new Promise((resolve, reject) => {
@@ -1838,6 +1988,7 @@ export function createGateway({
       for (const c of controllers) c.abort(fault('SERVER_SHUTDOWN', 503));
       resumption.close();
       await quotaRefreshJobs.close();
+      try { provider.close?.(); } catch {}
       const accountsDrain = Promise.resolve(accounts.close());
       server.closeIdleConnections();
       await new Promise((resolve) => {

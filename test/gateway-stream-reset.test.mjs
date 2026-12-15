@@ -237,7 +237,7 @@ test("real gateway keeps a committed validated SSE tool call from a reset native
   const wire = await resetFixture(t, { output: textFrame(toolBlock) });
   const f = await fixture({ accountCount: 1 });
   t.after(f.close);
-  f.app.provider.openTurn = wire.openTurn;
+  f.robin.openTurn = wire.openTurn;
   const response = await f.api("/v1/chat/completions", {
     method: "POST",
     body: { ...chat, tools, tool_choice: "required", stream: true },

@@ -171,6 +171,7 @@ export class Accounts {
           : a.refreshToken
             ? "signed_in"
             : "login_required",
+      providerMode: ["auto", "robin", "web-agent"].includes(a.providerMode) ? a.providerMode : "auto",
       modelStates: modelStates(a),
       createdAt: a.createdAt,
       quota: safeQuota(a.quota),
@@ -183,6 +184,23 @@ export class Accounts {
     const r = this.store.data.accounts.find((a) => a.id === id);
     if (!r) throw fault("ACCOUNT_NOT_FOUND", 404);
     return r;
+  }
+  getOrCreateTaskDeviceName(id) {
+    const account = this.record(id);
+    if (Object.hasOwn(account, "nativeTaskDeviceName")) return account.nativeTaskDeviceName;
+    // A random display label only. Never derive it from the host, device ID or account.
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const alphabet = letters + "0123456789";
+    const name = Array.from({ length: 10 }, (_, i) =>
+      alphabet[crypto.randomInt(i === 0 ? letters.length : alphabet.length)]).join("");
+    account.nativeTaskDeviceName = name;
+    try {
+      this.store.save();
+    } catch (error) {
+      if (!error?.stateCommitted) delete account.nativeTaskDeviceName;
+      throw fault("STATE_SAVE_FAILED", 500);
+    }
+    return name;
   }
   recordUpstreamError(id, value) {
     if (this.closed) return;
@@ -584,10 +602,12 @@ export class Accounts {
       !input ||
       typeof input !== "object" ||
       Array.isArray(input) ||
-      Object.keys(input).some((k) => !["label", "enabled"].includes(k))
+      Object.keys(input).some((k) => !["label", "enabled", "providerMode"].includes(k))
     )
       throw fault("INVALID_ACCOUNT_UPDATE");
     if (input.enabled !== undefined && typeof input.enabled !== "boolean")
+      throw fault("INVALID_ACCOUNT_UPDATE");
+    if (input.providerMode !== undefined && !["auto", "robin", "web-agent"].includes(input.providerMode))
       throw fault("INVALID_ACCOUNT_UPDATE");
     if (
       input.label !== undefined &&
@@ -598,6 +618,10 @@ export class Accounts {
       throw fault("INVALID_ACCOUNT_LABEL");
     if (input.enabled !== undefined) a.enabled = input.enabled;
     if (input.label !== undefined) a.label = input.label.trim();
+    if (input.providerMode !== undefined) {
+      if (input.providerMode === "auto") delete a.providerMode;
+      else a.providerMode = input.providerMode;
+    }
     this.store.save();
   }
   remove(id) {

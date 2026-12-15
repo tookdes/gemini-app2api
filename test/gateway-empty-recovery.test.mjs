@@ -150,7 +150,7 @@ test("candidate exclusions and cooldowns are honored and attempt resources relea
   f.store.data.accounts.find(account => account.id === "acc-1").enabled = false;
   f.app.pool.stats("acc-2").cooldownUntil = Date.now() + 60000;
   let calls = 0, cancels = 0;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     calls++;
     return { events: (async function* () { yield { type: "frame", bytes: textFrame("") }; throw emptyFailure(); })(), cancel() { cancels++; } };
   };

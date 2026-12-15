@@ -374,7 +374,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
   let nonIncAttempts = 0;
   let nonIncCancelled = false;
   const { textFrame } = await import('./gateway-fixture.mjs');
-  fNonInc.app.provider.openTurn = () => {
+  fNonInc.robin.openTurn = () => {
     const idx = ++nonIncAttempts;
     if (idx === 1) {
       return {
@@ -412,8 +412,8 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
   //    as clean_output or flushed into partialResult on idle timeout.
   const fNonIncMid = await fixture({ accountCount: 1, allowFailover: false, allowAutomaticRecovery: false });
   t.after(fNonIncMid.close);
-  fNonIncMid.app.provider.postOutputIdleMs = 60;
-  fNonIncMid.app.provider.postOutputToolIdleMs = 60;
+  fNonIncMid.robin.postOutputIdleMs = 60;
+  fNonIncMid.robin.postOutputToolIdleMs = 60;
   const { lengthDelimited: m, varintField: v } = await import('../native-wire/protobuf.mjs');
   const incompleteFrame = txt => m(1003, m(1, Buffer.concat([
     m(1, Buffer.concat([m(1, Buffer.from('id-mid')), m(2, m(1, Buffer.from(txt)))])),
@@ -422,7 +422,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
     v(41, 3),
     v(42, 2),
   ])));
-  fNonIncMid.app.provider.openTurn = () => ({
+  fNonIncMid.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'frame', bytes: incompleteFrame('[Caller tool result]\n{"tool_ca') };
       await new Promise(() => {});
@@ -448,7 +448,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
     v(41, 3),
     v(42, 2),
   ])));
-  fNonIncMid.app.provider.openTurn = () => ({
+  fNonIncMid.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'frame', bytes: incompleteFrameWithAttr(inlineFake, false) };
       yield { type: 'frame', bytes: incompleteFrameWithAttr(inlineFake, true) };
@@ -465,7 +465,7 @@ test('zero-call hallucinated [Caller tool result] wire blocks are rejected when 
     ),
     err => err.code === 'MALFORMED_TOOL_CALL' && err.toolProtocolReason === 'hallucinated_caller_result',
   );
-  fNonIncMid.app.provider.openTurn = () => ({
+  fNonIncMid.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'frame', bytes: incompleteFrameWithAttr('Answer.\n' + inlineFake, false) };
       yield { type: 'frame', bytes: incompleteFrameWithAttr('Answer.\n' + inlineFake, true) };

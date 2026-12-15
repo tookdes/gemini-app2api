@@ -36,6 +36,7 @@ export class AdmissionQueue {
     decActive,
     getMaxConcurrent,
     hasEligibleAccount,
+    getUnavailableError,
     tryReserveAccount,
     now = Date.now,
   }) {
@@ -61,7 +62,8 @@ export class AdmissionQueue {
     this.incActive = incActive;
     this.decActive = decActive;
     this.getMaxConcurrent = getMaxConcurrent;
-    this.hasEligibleAccount = hasEligibleAccount;
+    this.getUnavailableError = getUnavailableError ?? ((model, hint) => hasEligibleAccount(model, hint?.autoRoute)
+      ? null : fault("NO_AVAILABLE_ACCOUNTS", 503));
     this.tryReserveAccount = tryReserveAccount;
     this.now = now;
   }
@@ -116,8 +118,8 @@ export class AdmissionQueue {
     };
   }
 
-  canAcceptMore(rawBytes = 0) {
-    if (this.#closed || !this.enabled()) return false;
+  canAcceptMore(rawBytes = 0, waitMs = this.queueWaitMs) {
+    if (this.#closed || !Number.isSafeInteger(waitMs) || waitMs < MIN_QUEUE_WAIT_MS || waitMs > MAX_QUEUE_WAIT_MS) return false;
     const bytes = Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : 0;
     if (this.#waiters.size >= this.maxPending) return false;
     if (this.getActive() + this.#waiters.size >= this.maxTotalSockets) return false;
@@ -125,24 +127,24 @@ export class AdmissionQueue {
     return true;
   }
 
-  #createGrant(reservation, queueWaitMs) {
+  #createGrant(reservation, queueWaitMs, accountOnly) {
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       reservation.release();
-      this.decActive();
+      if (!accountOnly) this.decActive();
       this.pump();
     };
     return { reservation, queueWaitMs, release };
   }
 
-  #tryDispatch(model, preferredAccountId) {
+  #tryDispatch(model, preferredAccountId, accountOnly) {
     if (this.#closed) return null;
-    if (this.getActive() >= this.getMaxConcurrent()) return null;
+    if (!accountOnly && this.getActive() >= this.getMaxConcurrent()) return null;
     const reservation = this.tryReserveAccount(model, preferredAccountId);
     if (!reservation) return null;
-    this.incActive();
+    if (!accountOnly) this.incActive();
     return reservation;
   }
 
@@ -159,6 +161,12 @@ export class AdmissionQueue {
     signal = null,
     maxWaitMs = null,
     canAttachFollower = null,
+    // An already admitted generation may have to wait for the next ordered
+    // account. It retains its global slot, but must release the old account.
+    accountOnly = false,
+    // A strict retry keeps its mode's default even if Admin just switched
+    // new traffic to round-robin with a different implicit wait.
+    waitMs = this.queueWaitMs,
   }) {
     if (this.#closed) {
       return Promise.reject(Object.assign(fault("SERVER_SHUTDOWN", 503), { retryAfterSeconds: 2 }));
@@ -169,24 +177,23 @@ export class AdmissionQueue {
     if (canAttachFollower?.()) {
       return Promise.resolve({ attachedFollower: true, reservation: null, queueWaitMs: 0, release: () => {} });
     }
-    if (!this.hasEligibleAccount(model)) {
-      return Promise.reject(fault("NO_AVAILABLE_ACCOUNTS", 503));
-    }
+    const unavailable = this.getUnavailableError(model, selectionHint);
+    if (unavailable) return Promise.reject(unavailable);
     // Drain any already-dispatchable waiters first so newcomers cannot jump ahead
     // of an earlier waiter competing for the exact same freed slot.
     this.pump();
-    const immediate = this.#tryDispatch(model, selectionHint);
+    const immediate = this.#tryDispatch(model, selectionHint, accountOnly);
     if (immediate) {
-      return Promise.resolve(this.#createGrant(immediate, 0));
+      return Promise.resolve(this.#createGrant(immediate, 0, accountOnly));
     }
     const bytes = Number.isFinite(rawBytes) && rawBytes > 0 ? rawBytes : 0;
-    if (!this.canAcceptMore(bytes)) {
+    if (!this.canAcceptMore(bytes, waitMs)) {
       this.#totalRejectedFull++;
       return Promise.reject(fault("GATEWAY_BUSY", 429));
     }
     const effectiveWaitMs = Number.isFinite(maxWaitMs) && maxWaitMs > 0
-      ? Math.min(this.queueWaitMs, Math.floor(maxWaitMs))
-      : this.queueWaitMs;
+      ? Math.min(waitMs, Math.floor(maxWaitMs))
+      : waitMs;
     if (effectiveWaitMs <= 0) {
       this.#totalTimedOut++;
       return Promise.reject(fault("GATEWAY_BUSY", 429));
@@ -200,6 +207,7 @@ export class AdmissionQueue {
       const waiter = {
         model,
         selectionHint,
+        accountOnly,
         rawBytes: bytes,
         req,
         res,
@@ -276,12 +284,14 @@ export class AdmissionQueue {
         waiter.settleReject(fault("REQUEST_CANCELLED", 499), true, false);
         continue;
       }
-      if (!this.hasEligibleAccount(waiter.model)) {
-        waiter.settleReject(fault("NO_AVAILABLE_ACCOUNTS", 503), false, false);
+      const unavailable = this.getUnavailableError(waiter.model, waiter.selectionHint);
+      if (unavailable) {
+        waiter.settleReject(unavailable, false, false);
         continue;
       }
-      if (this.getActive() >= this.getMaxConcurrent()) break;
-      const reservation = this.#tryDispatch(waiter.model, waiter.selectionHint);
+      // Continue scanning even when global slots are full: an account-only
+      // waiter already owns one and must not deadlock behind a new request.
+      const reservation = this.#tryDispatch(waiter.model, waiter.selectionHint, waiter.accountOnly);
       if (!reservation) {
         // Model-aware non-HoL scan: skip a waiter whose model's accounts are full/paced
         // so a later waiter targeting an idle model can still dispatch immediately.
@@ -290,7 +300,7 @@ export class AdmissionQueue {
       waiter.settled = true;
       waiter.cleanup();
       const waitedMs = Math.max(0, this.now() - waiter.enqueuedAt);
-      waiter.resolve(this.#createGrant(reservation, waitedMs));
+      waiter.resolve(this.#createGrant(reservation, waitedMs, waiter.accountOnly));
     }
   }
 

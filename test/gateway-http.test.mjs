@@ -31,8 +31,8 @@ async function until(check) {
 function holdTurns(f, t) {
   let release; const gate = new Promise(resolve => { release = resolve; });
   t.after(async () => { release(); await f.close(); });
-  const open = f.app.provider.openTurn;
-  f.app.provider.openTurn = (...args) => {
+  const open = f.robin.openTurn;
+  f.robin.openTurn = (...args) => {
     const turn = open(...args), events = turn.events;
     return { ...turn, events: (async function* () { await gate; yield* events; })() };
   };
@@ -245,6 +245,24 @@ test("accounts enabled/removed settings audit and diagnostic privacy", async (t)
   const overview = await f.admin("overview").then((r) => r.json());
   assert.ok(overview.audit.some((a) => a.action === "account.removed"));
   assert.equal(overview.toolProtocol, "prompt");
+});
+test("gateway fixtures keep native Tasks offline and can inject a caller-tool bridge", async (t) => {
+  const without = await setup(t);
+  assert.equal(without.robin.nativeTaskBridge, null);
+  let attempts = 0;
+  const nativeTaskBridge = {
+    canHandle: (body) => body.tools?.[0]?.function.name === "fixture_lookup",
+    async runTurn() {
+      attempts++;
+      throw Object.assign(new Error("synthetic pre-handoff failure"), { nativeTaskFallbackSafe: true });
+    },
+  };
+  const f = await setup(t, { accountProviderMode: null, nativeTaskBridge, turns: [toolBlock] });
+  const response = await f.api("/v1/chat/completions", { method: "POST", body: { ...chat, tools } });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).choices[0].message.tool_calls[0].function.name, "fixture_lookup");
+  assert.equal(attempts, 1);
+  assert.equal(f.seen.length, 1);
 });
 test("chat tool first round and role tool result second round through actual HTTP", async (t) => {
   const f = await setup(t, { turns: [toolBlock, "SYNTHETIC_FINAL"] });
@@ -599,4 +617,40 @@ test("in-flight generation aborted by gateway shutdown returns retryable 503 SER
     release();
     await closing;
   }
+});
+
+test("request diagnostics retain the Task phase on failures without logging untrusted labels", async t => {
+  const f = await setup(t, { accountCount: 1, allowFailover: false });
+  const run = f.app.provider.runTurn.bind(f.app.provider);
+  f.app.provider.runTurn = async (acc, body, emit, context) => {
+    context.onTaskPhase("resume");
+    context.onTaskPhase("writing");
+    context.onTaskPhase("queued");
+    context.onTaskPhase("synthetic-secret");
+    throw Object.assign(new Error("fixture"), { code: "NATIVE_TURN_FAILED", status: 502, providerMode: "synthetic-secret" });
+  };
+  const failed = await f.api("/v1/chat/completions", { method: "POST", body: chat });
+  assert.ok(failed.status >= 400);
+  await failed.text();
+  const failure = f.app.overview().requests[0];
+  assert.equal(failure.providerMode, "robin-task");
+  assert.equal(failure.taskPhase, "queued");
+  assert.equal(failure.taskResultQueued, true);
+  assert.equal(failure.taskResumeAttempted, true);
+  assert.equal(failure.providerFailures[0].taskPhase, "queued");
+  assert.equal(failure.providerFailures[0].taskResultQueued, true);
+  assert.ok(!JSON.stringify(failure).includes("synthetic-secret"));
+  f.app.provider.runTurn = async (acc, body, emit, context) => {
+    context.onTaskPhase("start");
+    context.onTaskPhase("fallback");
+    return run(acc, body, emit, context);
+  };
+  const ordinary = await f.api("/v1/chat/completions", { method: "POST", body: chat });
+  assert.equal(ordinary.status, 200);
+  await ordinary.text();
+  const fallback = f.app.overview().requests[0];
+  assert.equal(fallback.providerMode, "robin");
+  assert.equal(fallback.taskPhase, "fallback");
+  assert.equal(fallback.taskResumeAttempted, undefined);
+  assert.equal(fallback.taskResultQueued, undefined);
 });

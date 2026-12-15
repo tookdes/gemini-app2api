@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
+import http from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
@@ -82,11 +83,14 @@ test("real product entry starts on loopback, readiness fails without accounts, p
   const initial = new StateStore({ directory, adminPassword: password });
   initial.updateSettings({ timeoutMs: 91000 });
   const before = fs.readFileSync(path.join(directory, "state.json"));
-  const running = await launch(t, directory);
+  const running = await launch(t, directory, { GATEWAY_NATIVE_CALLER_TOOLS: "0" });
   assert.equal(running.event.mode, "native-direct");
+  assert.deepEqual(running.event.routingCapabilities.callerToolProtocols, ["prompt"]);
   assert.equal(running.event.toolProtocol, "prompt");
   assert.match(running.event.origin, /^http:\/\/127\.0\.0\.1:/);
-  assert.equal((await fetch(running.event.origin + "/health")).status, 200);
+  const health = await fetch(running.event.origin + "/health");
+  assert.equal(health.status, 200);
+  assert.deepEqual((await health.json()).routingCapabilities, running.event.routingCapabilities);
   assert.equal((await fetch(running.event.origin + "/ready")).status, 503);
   assert.deepEqual(fs.readFileSync(path.join(directory, "state.json")), before);
   running.child.kill("SIGTERM");
@@ -97,6 +101,9 @@ test("real product entry starts on loopback, readiness fails without accounts, p
 test("invalid port, public HTTP, short password and passwordless remote bind fail safely", async (t) => {
   for (const [overrides, expected] of [
     [{ PORT: "invalid" }, "INVALID_SETTINGS"],
+    [{ GATEWAY_NATIVE_DEVICE_NAME: "台".repeat(86) }, "INVALID_NATIVE_DEVICE_NAME"],
+    [{ GATEWAY_ADMIN_ORIGIN: "http://100.64.0.10:50123/admin/" }, "INVALID_ADMIN_ORIGIN"],
+    [{ GATEWAY_ADMIN_ORIGIN: "http://100.64.0.10:50123", GATEWAY_ADMIN_PASSWORD: "" }, "ADMIN_PASSWORD_REQUIRED_FOR_REMOTE"],
     [
       {
         GATEWAY_HOST: "0.0.0.0",
@@ -122,6 +129,62 @@ test("invalid port, public HTTP, short password and passwordless remote bind fai
     assert.equal(JSON.parse(running.errors.trim()).code, expected);
     assert.equal(running.event, null);
   }
+});
+test("real entry accepts an exact remote HTTP Admin origin without changing API, MCP or probe access", async (t) => {
+  const reservation = net.createServer();
+  reservation.listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const port = reservation.address().port;
+  await new Promise((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+  const adminHost = "100.64.0.10:" + port;
+  const adminOrigin = "http://" + adminHost;
+  const publicHost = "127.0.0.1:" + port;
+  const running = await launch(t, state(t), {
+    PORT: String(port),
+    GATEWAY_PUBLIC_ORIGIN: "http://" + publicHost,
+    GATEWAY_ADMIN_ORIGIN: adminOrigin,
+  });
+  assert.equal(running.event?.event, "gateway.started");
+  const request = (path, {host = adminHost, method = "GET", headers = {}, payload} = {}) =>
+    new Promise((resolve, reject) => {
+      const req = http.request({host: "127.0.0.1", port, path, method, headers: {Host: host, ...headers}}, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => body += chunk);
+        res.on("end", () => resolve({status: res.statusCode, headers: res.headers, body}));
+        res.on("error", reject);
+      });
+      req.setTimeout(2000, () => req.destroy(new Error("request timeout")));
+      req.on("error", reject);
+      req.end(payload);
+    });
+  assert.equal((await request("/admin/")).status, 200);
+  assert.equal((await request("/admin/", {host: publicHost})).status, 403);
+  assert.equal((await request("/admin/", {host: "100.64.0.10:1"})).status, 403);
+  assert.equal((await request("/admin/api/session")).status, 401);
+  assert.equal((await request("/health", {host: publicHost})).status, 200);
+  assert.equal((await request("/v1/models", {host: "api.other.test"})).status, 401);
+  const mcp = await request("/mcp", {headers: {Origin: adminOrigin}, method: "POST"});
+  assert.equal(mcp.status, 403);
+  assert.equal(JSON.parse(mcp.body).error.code, "ORIGIN_REJECTED");
+  const login = (origin) => request("/admin/api/login", {
+    method: "POST",
+    headers: {Origin: origin, "Content-Type": "application/json"},
+    payload: JSON.stringify({password}),
+  });
+  assert.equal((await login("http://evil.invalid")).status, 403);
+  const signedIn = await login(adminOrigin);
+  assert.equal(signedIn.status, 200);
+  const cookie = signedIn.headers["set-cookie"][0];
+  assert.match(cookie, /HttpOnly; SameSite=Strict/);
+  assert.doesNotMatch(cookie, /; Secure/);
+  const headers = {Cookie: cookie.split(";")[0], Origin: adminOrigin};
+  assert.equal((await request("/admin/api/session", {headers})).status, 200);
+  assert.equal((await request("/admin/api/logout", {method: "POST", headers})).status, 403);
+  headers["X-CSRF-Token"] = JSON.parse(signedIn.body).csrf;
+  assert.equal((await request("/admin/api/logout", {method: "POST", headers})).status, 200);
+  running.child.kill("SIGTERM");
+  assert.deepEqual(await running.exited, [0, null]);
 });
 test("occupied port exits nonzero and removes only its own state lock", async (t) => {
   const server = net.createServer();
@@ -437,4 +500,103 @@ test('clean SIGTERM/SIGHUP shutdown and clean startup-failure exit promptly even
   assert.equal(failCode, 1);
   assert.equal(failSignal, null);
   assert.equal(fs.existsSync(path.join(badDir, 'runtime.lock')), false);
+});
+
+test("strict account order is opt-in at startup and uses a bounded queue unless overridden", async t => {
+  const directory = state(t);
+  const store = new StateStore({ directory, adminPassword: password });
+  store.data.accounts = ["acc-0", "acc-1"].map(id => ({
+    id, label: "Fixture", enabled: true, status: "ready", refreshToken: "synthetic-refresh",
+  }));
+  store.save();
+  const before = fs.readFileSync(path.join(directory, "state.json"));
+  for (const [override, wait] of [[{}, 60000], [{ GATEWAY_QUEUE_WAIT_MS: "0" }, 0]]) {
+    const running = await launch(t, directory, { GATEWAY_ACCOUNT_ORDER: '["acc-1","acc-0"]', ...override });
+    const { origin } = running.event;
+    const ready = await (await fetch(origin + "/ready")).json();
+    assert.deepEqual(ready.routingPolicy, { mode: "strict_order", configuredAccountCount: 2 });
+    assert.equal(ready.eligibleAccounts, 1);
+    assert.ok(!JSON.stringify(ready).includes("acc-1"));
+    const login = await fetch(origin + "/admin/api/login", {
+      method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify({ password }),
+    });
+    const cookie = login.headers.get("set-cookie").split(";")[0];
+    await login.text();
+    const settings = await (await fetch(origin + "/admin/api/settings", { headers: { Cookie: cookie } })).json();
+    assert.equal(settings.queueWaitMs, wait);
+    running.child.kill("SIGTERM");
+    await running.exited;
+  }
+  const bad = await launch(t, directory, { GATEWAY_ACCOUNT_ORDER: '["acc-1","acc-1"]' });
+  assert.equal((await bad.exited)[0], 1);
+  assert.equal(JSON.parse(bad.errors.trim()).code, "INVALID_ACCOUNT_ORDER");
+  assert.deepEqual(fs.readFileSync(path.join(directory, "state.json")), before);
+});
+
+test("Admin order survives restart, overrides deployment defaults, honors the hard allowlist and rejects corrupt state", async t => {
+  const directory = state(t);
+  const store = new StateStore({ directory, adminPassword: password });
+  store.data.accounts = ["acc-0", "acc-1", "acc-2"].map(id => ({
+    id, label: "Fixture", enabled: true, status: "ready", refreshToken: "synthetic-refresh",
+  }));
+  store.save();
+  async function run(overrides, check) {
+    const running = await launch(t, directory, overrides);
+    const { origin } = running.event;
+    try {
+      const login = await fetch(origin + "/admin/api/login", {
+        method: "POST", headers: { Origin: origin, "Content-Type": "application/json" }, body: JSON.stringify({ password }),
+      });
+      const headers = {
+        Cookie: login.headers.get("set-cookie").split(";")[0],
+        "X-CSRF-Token": (await login.json()).csrf,
+        Origin: origin, "Content-Type": "application/json",
+      };
+      await check(async body => {
+        const r = await fetch(origin + "/admin/api/account-order", {
+          headers, ...(body ? { method: "PATCH", body: JSON.stringify(body) } : {}),
+        });
+        assert.equal(r.status, 200);
+        return r.json();
+      });
+    } finally {
+      running.child.kill("SIGTERM");
+      await running.exited;
+    }
+  }
+  const deployment = { GATEWAY_ACCOUNT_ORDER: '["acc-1","acc-0"]' };
+  const saved = { mode: "strict_order", accountIds: ["acc-2", "acc-1"] };
+  await run(deployment, async policy => {
+    assert.deepEqual((await policy()).accountIds, ["acc-1", "acc-0"]);
+    assert.equal((await policy(saved)).source, "admin");
+  });
+  await run({}, async policy => {
+    const current = await policy();
+    assert.equal(current.source, "admin");
+    assert.deepEqual(current.accountIds, saved.accountIds);
+    assert.equal(current.queueWaitMs, 60000);
+  });
+  await run({ ...deployment, GATEWAY_ROUTING_ACCOUNT_IDS: '["acc-1"]', GATEWAY_QUEUE_WAIT_MS: "0" }, async policy => {
+    const current = await policy();
+    assert.deepEqual(current.accountIds, ["acc-1"]);
+    assert.deepEqual(current.allowedAccountIds, ["acc-1"]);
+    assert.equal(current.queueWaitMs, 0);
+  });
+  await run(deployment, async policy => {
+    assert.deepEqual((await policy()).accountIds, saved.accountIds);
+    assert.equal((await policy({ mode: "round_robin", accountIds: [] })).queueWaitMs, 0);
+  });
+  await run(deployment, async policy => {
+    const current = await policy();
+    assert.equal(current.source, "admin");
+    assert.equal(current.mode, "round_robin");
+    assert.equal(current.queueWaitMs, 0);
+    assert.deepEqual(current.accountIds, []);
+  });
+  store.reload();
+  store.data.accountOrder = { mode: "strict_order", accountIds: [] };
+  store.save();
+  const bad = await launch(t, directory);
+  assert.equal((await bad.exited)[0], 1);
+  assert.equal(JSON.parse(bad.errors.trim()).code, "INVALID_ACCOUNT_ORDER");
 });

@@ -112,6 +112,7 @@ async function setup(t, events = [frame({ text: "draft" }), frame(), end]) {
   store.data.accounts = [
     {
       id: "acc-synthetic",
+      providerMode: "robin", // Include the native_search=false control on the same synthetic transport.
       enabled: true,
       status: "ready",
       refreshToken: "synthetic-refresh",

@@ -15,7 +15,7 @@ const state = Object.create(StateStore.prototype);
 Object.assign(state, { directory, runtimeAdminRequired: false, runtimeAdmin: null, save() {},
   data: { version: 1, admin: null, settings: { ...defaults, host: '127.0.0.1', port: 0 }, accounts: [], keys: [], profile: {} } });
 const key = state.createKey('synthetic snapshot boundary');
-const accounts = { list: () => [{ id: 'synthetic', enabled: true, status: 'ready', authenticationStatus: 'signed_in' }], getValidAccessToken: async () => 'synthetic-only', recordProviderSuccess() {}, recordUpstreamError() {}, close() {} };
+const accounts = { record: () => ({ providerMode: 'robin' }), list: () => [{ id: 'synthetic', enabled: true, status: 'ready', authenticationStatus: 'signed_in' }], getValidAccessToken: async () => 'synthetic-only', recordProviderSuccess() {}, recordUpstreamError() {}, close() {} };
 const str = (n, s) => m(n, Buffer.from(s));
 const frame = ({ text, id = 'same-id', complete = false }) => m(1003, m(1, Buffer.concat([
   m(1, Buffer.concat([...(id == null ? [] : [str(1, id)]), m(2, str(1, text))])), v(9, complete ? 1 : 0), str(30, 'Used 4 Neon High model'), v(41, 3), v(42, 2) ])));
@@ -47,7 +47,7 @@ const openTurn = () => { attempts++; return { cancel() {}, events: { async *[Sym
   for (const s of current.snapshots) yield { type: 'frame', bytes: frame(s) };
   yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
 } } }; };
-const app = createGateway({ store: state, accounts, openTurn, allowFailover: false, allowQuotaFailover: false, allowEmptyResponseFailover: false, allowAutomaticRecovery: false });
+const app = createGateway({ nativeTaskBridge: null, store: state, accounts, openTurn, allowFailover: false, allowQuotaFailover: false, allowEmptyResponseFailover: false, allowAutomaticRecovery: false });
 function parsed(raw, route, stream) {
   if (!stream) { const b = JSON.parse(raw); return { text: route === 'chat' ? b.choices?.[0]?.message?.content : (b.output ?? []).filter(i => i.type === 'message').flatMap(i => i.content).map(i => i.text).join(''),
     calls: route === 'chat' ? b.choices?.[0]?.message?.tool_calls ?? [] : (b.output ?? []).filter(i => i.type === 'function_call'), incomplete: b.status === 'incomplete', code: b.error?.code }; }

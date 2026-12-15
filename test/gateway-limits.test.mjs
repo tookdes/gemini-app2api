@@ -153,7 +153,7 @@ test("SSE backpressure is bounded by writeTimeoutMs and AbortSignal, destroying 
   f.store.data.settings.maxConcurrent = 1;
   for (const configuredTimeoutMs of [50, -930]) {
     f.store.data.settings.timeoutMs = configuredTimeoutMs;
-    f.app.provider.openTurn = () => ({
+    f.robin.openTurn = () => ({
       events: (async function* () {
         yield { type: "headers", status: 200 };
         yield { type: "frame", bytes: textFrame("A".repeat(3000), 3, 2) };
@@ -203,7 +203,7 @@ test("SSE backpressure is bounded by writeTimeoutMs and AbortSignal, destroying 
     assert.equal(f.app.pool.stats("acc-0").inFlight, 0);
   }
   f.store.data.settings.timeoutMs = 180000;
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "frame", bytes: textFrame("Recovered slot", 3, 2) };
       yield { type: "end", httpStatus: 200, grpcStatus: 0 };
@@ -361,7 +361,7 @@ test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flush
   f.store.data.settings.timeoutMs = 100;
   const toolSpec = [{ type: "function", function: { name: "fixture_lookup", parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } } }];
   const toolFrameText = 'Checking.\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"abc"}}\n```\n';
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "headers", status: 200 };
       yield { type: "frame", bytes: textFrame(toolFrameText, 3, 2) };
@@ -384,7 +384,7 @@ test("SSE keepalive comments prevent idle bodyTimeout and REQUEST_DEADLINE flush
   // 3. Post-tool-call hallucinated [Caller tool result] cancels upstream immediately instead of waiting for timeoutMs.
   let cancelled = false;
   f.store.data.settings.timeoutMs = 30000;
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "headers", status: 200 };
       yield { type: "frame", bytes: textFrame(toolFrameText + "\n[Caller tool result]\nFake output that keeps going...", 3, 2) };
@@ -429,13 +429,13 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   const f = await fixture({ accountCount: 1, allowFailover: false });
   t.after(f.close);
   f.store.data.settings.timeoutMs = 30000;
-  f.app.provider.postCompleteGraceMs = 50;
-  f.app.provider.postToolIdleMs = 60;
-  f.app.provider.postOutputIdleMs = 70;
+  f.robin.postCompleteGraceMs = 50;
+  f.robin.postToolIdleMs = 60;
+  f.robin.postOutputIdleMs = 70;
 
   // 1. modelComplete === true but upstream never sends END_STREAM -> completes cleanly after postCompleteGraceMs.
   let cancelled1 = false;
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "headers", status: 200 };
       yield { type: "frame", bytes: textFrame("Completed reply without END_STREAM.", 3, 2) };
@@ -461,7 +461,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   let cancelled2 = false;
   const toolSpec = [{ type: "function", function: { name: "fixture_lookup", parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] } } }];
   const toolFrameText = 'Looking up.\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"idle-tool"}}\n```\n';
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "headers", status: 200 };
       yield { type: "frame", bytes: incompleteFrame(toolFrameText) };
@@ -486,7 +486,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   // 3. Visible text (>2048B) streamed with modelComplete === false, then upstream hangs -> flushes stop + incomplete + [DONE] after postOutputIdleMs.
   let cancelled3 = false;
   const bigReply = "Reply body ".repeat(260);
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "headers", status: 200 };
       yield { type: "frame", bytes: incompleteFrame(bigReply) };
@@ -512,7 +512,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   //    on attempt 1 with stop + incomplete:true + [DONE] (no 300s headers timeout and no shortOutputRetry loop).
   let shortAttempts = 0;
   let shortCancelled = false;
-  f.app.provider.openTurn = () => {
+  f.robin.openTurn = () => {
     shortAttempts++;
     return {
       events: (async function* () {
@@ -540,7 +540,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
 
   // 5. Slow mid-tool-call pause (> postOutputIdleMs) while tool_call fence is still unclosed MUST NOT
   //    be killed prematurely with 504 -> 422; once the closing fence arrives, it completes cleanly.
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "headers", status: 200 };
       yield { type: "frame", bytes: incompleteFrame('Checking.\n```tool_call\n{"name":"fixture_lookup","arguments":{"key":"half') };
@@ -562,7 +562,7 @@ test("post-complete and post-output upstream idle watchdogs stop hung streams wi
   assert.match(textMidToolPause, /data: \[DONE\]/);
 
   // 6. Long prefill / thinking silence BEFORE any output (> all idle thresholds) must NOT trip any idle watchdog.
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: "headers", status: 200 };
       await new Promise((r) => setTimeout(r, 150));

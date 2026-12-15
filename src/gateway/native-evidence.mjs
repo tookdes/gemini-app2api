@@ -114,6 +114,8 @@ export function safeNativeEvidence(value) {
     frameCount: bounded(value.frameCount, 0, 4097),
     receivedBytes: bounded(value.receivedBytes, 0, NATIVE_RESPONSE_LIMITS.wireBytes + NATIVE_RESPONSE_LIMITS.queuedBytes),
     observedMode: bounded(value.observedMode, 0, 64),
+    ...(typeof value.attributionVerified === "boolean" ? { attributionVerified: value.attributionVerified } : {}),
+    ...(value.ambiguousResponseId === true ? { ambiguousResponseId: true } : {}),
     observedThinking: bounded(value.observedThinking, 0, 4),
     ...(fallback !== null ? { fallback } : {}),
     ...(downgradeReason !== null ? { downgradeReason } : {}),

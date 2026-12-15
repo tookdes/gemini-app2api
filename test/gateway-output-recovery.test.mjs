@@ -129,7 +129,7 @@ test('incremental refusal frames fail immediately without emitting deltas, parti
     ]) {
       for (const stream of [false, true]) {
         let opened = 0;
-        f.app.provider.openTurn = () => {
+        f.robin.openTurn = () => {
           opened++;
           const frame = wrap([
             m(1, Buffer.concat([m(1, Buffer.from('resp-http-refusal')), m(2, m(1, Buffer.from(payloadText)))])),
@@ -230,7 +230,7 @@ test('incremental mode gate withholds deltas while observedMode is null and drop
     v(41, 3),
     v(42, 2),
   ]);
-  f.app.provider.openTurn = () => ({
+  f.robin.openTurn = () => ({
     events: (async function* () {
       yield { type: 'frame', bytes: partialVerifiedFrame };
       yield { type: 'frame', bytes: wrap([m(1, Buffer.alloc(0)), v(11, 1), v(31, 5), v(41, 6), v(42, 1)]) };
@@ -258,7 +258,7 @@ test('F1: mid-stream refusal or downgrade after committed >2KB prose or tool cal
     ['refusal', lateRefusalFrame, 'NATIVE_RESPONSE_REFUSED'],
   ]) {
     // Chat SSE after >2KB committed prose
-    f.app.provider.openTurn = () => ({
+    f.robin.openTurn = () => ({
       events: (async function* () {
         yield {
           type: 'frame',
@@ -289,7 +289,7 @@ test('F1: mid-stream refusal or downgrade after committed >2KB prose or tool cal
     assert.equal(chatEvents.at(-1).incomplete, true);
 
     // Responses SSE after >2KB committed prose
-    f.app.provider.openTurn = () => ({
+    f.robin.openTurn = () => ({
       events: (async function* () {
         yield {
           type: 'frame',

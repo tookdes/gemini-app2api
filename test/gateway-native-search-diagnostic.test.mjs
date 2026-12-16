@@ -624,3 +624,122 @@ test("native-search diagnostic supports gemini-hydrogen across thinking levels 0
   assert.equal(wrapperReport.errorCode, "INVALID_NATIVE_RESPONSE");
   assert.equal(wrapperReport.errorStatus, undefined);
 });
+
+test("Issue #30: google mode ignores exact field-8 thought-summary status while staying fail-closed on malformed/foreign/youtube entries", async () => {
+  const thoughtSummaryStatus = (summaryText) => {
+    const buf = Buffer.from(summaryText, "utf8");
+    return m(8, Buffer.concat([m(1, buf), m(6, m(1, buf))]));
+  };
+  const googleFinalStatus = m(8, m(2, Buffer.concat([m(1, Buffer.from("google")), v(3, 2)])));
+  const buildNeonFrame = ({ thinking = 1, extraStatuses = [] } = {}) =>
+    m(
+      1003,
+      m(
+        1,
+        Buffer.concat([
+          m(1, Buffer.concat([m(1, Buffer.from("r-neon")), m(2, m(1, Buffer.from("Direct Neon answer")))])),
+          ...extraStatuses,
+          m(30, Buffer.from("Used 4 Neon model")),
+          v(9, 1),
+          v(11, 0),
+          v(31, 0),
+          v(41, 3),
+          v(42, thinking),
+        ]),
+      ),
+    );
+
+  // 1. Benign field-8 thought-summary alone at thinking_level 1 & 2 (including exact 16,384-byte boundary)
+  const exactMaxSummary = "a".repeat(16384);
+  for (const [thinking, summary] of [[1, "Thinking through the prompt"], [2, exactMaxSummary]]) {
+    const report = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: () => synthetic([
+        { type: "frame", bytes: buildNeonFrame({ thinking, extraStatuses: [thoughtSummaryStatus(summary)] }) },
+        { type: "end", httpStatus: 200, grpcStatus: 0 },
+      ]),
+      query: "Rewrite concisely",
+      model: "gemini-neon",
+      thinkingLevel: thinking,
+      allowNativeTools: true,
+    });
+    assert.equal(report.ok, true);
+    assert.equal(report.otherToolStatusCount, 0);
+    assert.equal(report.googleToolReported, false);
+  }
+
+  // 2. Benign field-8 paired with valid google field-8 invocation yields googleToolReported=true, otherToolStatusCount=0
+  const mixed = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: () => synthetic([
+      { type: "frame", bytes: buildNeonFrame({ thinking: 1, extraStatuses: [thoughtSummaryStatus("Checking sources"), googleFinalStatus] }) },
+      { type: "end", httpStatus: 200, grpcStatus: 0 },
+    ]),
+    query: "Check latest docs",
+    model: "gemini-neon",
+    thinkingLevel: 1,
+    allowNativeTools: true,
+  });
+  assert.equal(mixed.ok, true);
+  assert.equal(mixed.googleToolReported, true);
+  assert.equal(mixed.otherToolStatusCount, 0);
+
+  // 3. Fail-closed on non-exact field-8 shapes & invalid text (bare field 1, mismatched 6.1, extra field, empty, whitespace, NUL, BOM, format-only, >16 KiB, invalid UTF-8, BOM toolId)
+  const badStatuses = [
+    m(8, m(1, Buffer.from("Bare label only"))),
+    m(8, Buffer.concat([m(1, Buffer.from("Label A")), m(6, m(1, Buffer.from("Label B")))])),
+    m(8, Buffer.concat([m(1, Buffer.from("Label")), m(6, m(1, Buffer.from("Label"))), v(9, 1)])),
+    m(8, Buffer.concat([m(1, Buffer.alloc(0)), m(6, m(1, Buffer.alloc(0)))])),
+    m(8, Buffer.concat([m(1, Buffer.from("   \t\n")), m(6, m(1, Buffer.from("   \t\n")))])),
+    m(8, Buffer.concat([m(1, Buffer.from("ok\0nul")), m(6, m(1, Buffer.from("ok\0nul")))])),
+    m(8, Buffer.concat([m(1, Buffer.from("\ufeffThinking")), m(6, m(1, Buffer.from("\ufeffThinking")))])),
+    m(8, Buffer.concat([m(1, Buffer.from("\u200b\u200c")), m(6, m(1, Buffer.from("\u200b\u200c")))])),
+    m(8, Buffer.concat([m(1, Buffer.from("a".repeat(16385))), m(6, m(1, Buffer.from("a".repeat(16385))))])),
+    m(8, Buffer.concat([m(1, Buffer.from([0xff, 0xfe])), m(6, m(1, Buffer.from([0xff, 0xfe])))])),
+    m(8, m(2, Buffer.concat([m(1, Buffer.from("\ufeffgoogle")), v(3, 2)]))),
+  ];
+  for (const badStatus of badStatuses) {
+    const report = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: () => synthetic([
+        { type: "frame", bytes: buildNeonFrame({ thinking: 1, extraStatuses: [badStatus] }) },
+        { type: "end", httpStatus: 200, grpcStatus: 0 },
+      ]),
+      query: "Reject malformed status",
+      model: "gemini-neon",
+      thinkingLevel: 1,
+      allowNativeTools: true,
+    });
+    assert.equal(report.ok, true);
+    assert.ok(report.otherToolStatusCount > 0, "expected otherToolStatusCount > 0 for non-exact field 8");
+  }
+
+  // 4. youtube_tool mode stays strictly fail-closed even on exact benign thought-summary shape
+  const ytFrame = m(
+    1003,
+    m(
+      1,
+      Buffer.concat([
+        m(1, Buffer.concat([m(1, Buffer.from("r-yt")), m(2, m(1, Buffer.from("YT answer")))])),
+        thoughtSummaryStatus("Thinking about video"),
+        m(30, Buffer.from("Used 4 Hydrogen model")),
+        v(9, 1),
+        v(11, 0),
+        v(31, 0),
+        v(41, 1),
+        v(42, 1),
+      ]),
+    ),
+  );
+  const ytReport = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: () => synthetic([{ type: "frame", bytes: ytFrame }, { type: "end", httpStatus: 200, grpcStatus: 0 }]),
+    query: "Summarize https://youtu.be/dQw4w9WgXcQ",
+    model: "gemini-hydrogen",
+    thinkingLevel: 1,
+    toolMode: "youtube_tool",
+    allowNativeTools: true,
+  });
+  assert.equal(ytReport.ok, true);
+  assert.equal(ytReport.otherToolStatusCount, 1);
+});

@@ -333,8 +333,50 @@ function callerResultPreviewCut(str) {
  * rejected as recoverable MALFORMED_TOOL_CALL when leading (no prior visible
  * text) or suppressed when trailing after real visible text. */
 const URL_PREVIEW_TRIGGERS = ['http://', 'https://', 'www.', '[http://', '[https://', '[www.'];
+const BLOCK_PREFIX_RE = /^(?: {4}|\t| {0,3}(?:>|[-+*][ \t]|\d+[.)][ \t]))/;
+const TILDE_FENCE_OPEN_RE = /^ {0,3}~{3,}/;
+const SPAN_OPEN_PREFIX = '[span_';
+const SPAN_START_SUFFIX = 'start_span)';
+const SPAN_END_SUFFIX = 'end_span)';
+const MAX_SPAN_ID_DIGITS = 6;
 function isAsciiAlnum(code) {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+export function matchGroundingSpanMarker(str, i) {
+  const len = str.length;
+  if (i >= len || str.charCodeAt(i) !== 91 /* '[' */) return { kind: 'none', length: 0 };
+  const rem = len - i;
+  const prefixCheck = rem < 6 ? rem : 6;
+  for (let k = 1; k < prefixCheck; k++) {
+    if (str.charCodeAt(i + k) !== SPAN_OPEN_PREFIX.charCodeAt(k)) return { kind: 'none', length: 0 };
+  }
+  if (rem <= 6) return { kind: 'partial', length: rem };
+  let pos = i + 6;
+  let digits = 0;
+  while (pos < len && digits < MAX_SPAN_ID_DIGITS) {
+    const c = str.charCodeAt(pos);
+    if (c < 48 || c > 57) break;
+    pos++;
+    digits++;
+  }
+  if (digits === 0) return { kind: 'none', length: 0 };
+  if (pos === len) return { kind: 'partial', length: len - i };
+  if (str.charCodeAt(pos) !== 93 /* ']' */) return { kind: 'none', length: 0 };
+  pos++;
+  if (pos === len) return { kind: 'partial', length: len - i };
+  if (str.charCodeAt(pos) !== 40 /* '(' */) return { kind: 'none', length: 0 };
+  pos++;
+  if (pos === len) return { kind: 'partial', length: len - i };
+  const first = str.charCodeAt(pos);
+  const suffix = first === 115 /* 's' */ ? SPAN_START_SUFFIX : first === 101 /* 'e' */ ? SPAN_END_SUFFIX : null;
+  if (suffix === null) return { kind: 'none', length: 0 };
+  const suffixRem = len - pos;
+  const suffixCheck = suffixRem < suffix.length ? suffixRem : suffix.length;
+  for (let k = 1; k < suffixCheck; k++) {
+    if (str.charCodeAt(pos + k) !== suffix.charCodeAt(k)) return { kind: 'none', length: 0 };
+  }
+  if (suffixRem < suffix.length) return { kind: 'partial', length: len - i };
+  return { kind: 'full', length: pos + suffix.length - i };
 }
 function matchUrlPreviewTrigger(str, i) {
   if (i > 0 && isAsciiAlnum(str.charCodeAt(i - 1))) return 'none';
@@ -355,7 +397,7 @@ function matchUrlPreviewTrigger(str, i) {
   return partial ? 'partial' : 'none';
 }
 
-export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]) } = {}) {
+export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBytes(12).toString('hex'), policy = compileToolPolicy([]), onStripSpan = null, stripGroundingSpans = false } = {}) {
   let pending = '', scanned = 0, seen = 0, closed = false, suppressed = false, bytes = 0, consumedChars = 0;
   let mode = 'text', marker = '`', fenceLength = 3, toolBody = '', toolBytes = 0, headerBytes = 0, inlineTicks = 0;
   let hasVisibleContent = false, leadingWhitespace = '', heldMarkerLine = null, heldMarkerOffset = 0;
@@ -404,19 +446,24 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     }
     events.push({ type: 'call', call: { id, type: 'function', function: { name: parsed.name, arguments: JSON.stringify(parsed.arguments) } } });
   };
-  const scanInlineText = (text, raw, eol, events, { interrupted = false, allowToolFence = true, persistTicks = true } = {}) => {
+  const scanInlineText = (text, raw, eol, events, { interrupted = false, allowToolFence = true, persistTicks = true, rawOffset = 0 } = {}) => {
     let ticks = persistTicks ? inlineTicks : 0;
     let lastBacktickRun = null;
+    let out = null;
+    let copyFrom = 0;
+    const sliceStripped = endIdx => (out !== null ? out + text.slice(copyFrom, endIdx) : text.slice(0, endIdx));
     for (let i = 0; i < text.length;) {
       if (seen > 0 && !ticks) {
         if (text.startsWith(CALLER_RESULT_MARKER, i)) {
-          if (i) pushContent(events, text.slice(0, i));
+          const prefix = sliceStripped(i);
+          if (prefix) pushContent(events, prefix);
           suppressed = true;
           if (persistTicks) inlineTicks = 0;
           return;
         }
         if (interrupted && text[i] === '[' && CALLER_RESULT_MARKER.startsWith(text.slice(i))) {
-          if (i) pushContent(events, text.slice(0, i));
+          const prefix = sliceStripped(i);
+          if (prefix) pushContent(events, prefix);
           if (persistTicks) inlineTicks = 0;
           return;
         }
@@ -426,8 +473,25 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         while (text[i] === '`' && text[i - 1] === '`') i++;
         continue;
       }
+      if (stripGroundingSpans && !ticks && text.charCodeAt(i) === 91 /* '[' */) {
+        const span = matchGroundingSpanMarker(text, i);
+        if (span.kind === 'full') {
+          out = (out ?? '') + text.slice(copyFrom, i);
+          if (typeof onStripSpan === 'function') onStripSpan(rawOffset + i, rawOffset + i + span.length);
+          i += span.length;
+          copyFrom = i;
+          continue;
+        }
+        if (interrupted && span.kind === 'partial') {
+          const prefix = sliceStripped(i);
+          if (prefix) pushContent(events, prefix);
+          if (persistTicks) inlineTicks = 0;
+          return;
+        }
+      }
       if (interrupted && !ticks && matchUrlPreviewTrigger(text, i) !== 'none') {
-        if (i) pushContent(events, text.slice(0, i));
+        const prefix = sliceStripped(i);
+        if (prefix) pushContent(events, prefix);
         if (persistTicks) inlineTicks = 0;
         return;
       }
@@ -437,7 +501,8 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       // Historical successful responses may append an actual block after prose.
       // It still needs an exact label/newline and cannot be inside inline code.
       if (allowToolFence && !ticks && length >= 3 && eol && /^[ \t]*tool_call[ \t]*$/.test(text.slice(end))) {
-        if (i) pushContent(events, text.slice(0, i));
+        const prefix = sliceStripped(i);
+        if (prefix) pushContent(events, prefix);
         mode = 'tool'; fenceLength = length; headerBytes = Buffer.byteLength(text.slice(i) + eol);
         if (persistTicks) inlineTicks = 0;
         return;
@@ -462,16 +527,16 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       i = end;
     }
     if (persistTicks) inlineTicks = ticks;
-    pushContent(events, raw);
+    pushContent(events, out !== null ? (out + text.slice(copyFrom) + eol) : raw);
   };
-  const inlineText = (text, raw, eol, events, interrupted = false) => {
-    if (/^(?: {4}|\t| {0,3}(?:>|[-+*][ \t]|\d+[.)][ \t]))/.test(text)) {
+  const inlineText = (text, raw, eol, events, interrupted = false, lineStartOffset = 0) => {
+    if (BLOCK_PREFIX_RE.test(text)) {
       inlineTicks = 0;
-      scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: false, persistTicks: false });
+      scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: false, persistTicks: false, rawOffset: lineStartOffset });
       return;
     }
     if (!text.trim()) inlineTicks = 0;
-    scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: true, persistTicks: true });
+    scanInlineText(text, raw, eol, events, { interrupted, allowToolFence: true, persistTicks: true, rawOffset: lineStartOffset });
   };
   const line = (raw, final, events, lineStartOffset = consumedChars, interrupted = false) => {
     if (suppressed) return;
@@ -501,7 +566,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
         }
         mode = 'text'; toolBody = ''; toolBytes = 0; inlineTicks = 0;
         if (info.trim()) {
-          scanInlineText(info, info + eol, eol, events, { interrupted, allowToolFence: false, persistTicks: false });
+          scanInlineText(info, info + eol, eol, events, { interrupted, allowToolFence: false, persistTicks: false, rawOffset: lineStartOffset + opening[0].length });
         } else if (eol) pushContent(events, eol);
         return;
       }
@@ -528,7 +593,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
           return;
         }
       }
-      inlineText(text, raw, eol, events, interrupted); return;
+      inlineText(text, raw, eol, events, interrupted, lineStartOffset); return;
     }
     const label = info.trim();
     if (label === 'tool_call' && run[0] === '`') {
@@ -627,26 +692,38 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     }
     return events;
   };
-  // Incremental O(n) preview scanner matching scanInlineText()'s backtick and escape rules.
-  // Resets automatically whenever pending advances to a new line (consumedChars changes).
-  // `pTickUrlHold` conservatively holds URL triggers inside an unclosed backtick span until
-  // the matching closing backtick arrives (releasing immediately once closed) so preview()
-  // and flush({ interrupted: true }) agree on unmatched backticks.
-  let pLineOffset = -1, pIdx = 0, pTicks = 0, pHold = -1, pTickUrlHold = -1, pRunStart = -1, pEscTicks = false;
+  // Incremental O(n) preview scanner matching scanInlineText()'s backtick, escape,
+  // URL-hold, and grounding-span-stripping rules. Resets automatically whenever pending
+  // advances to a new line (consumedChars changes).
+  // `pTickHoldOut` conservatively holds URL triggers and grounding span markers inside
+  // an unclosed backtick span until a confirmed closing backtick run arrives so preview()
+  // agrees with both closed inline code and unclosed interrupted/list-line parsing.
+  let pLineOffset = -1, pIdx = 0, pTicks = 0, pHoldOut = -1, pTickHoldOut = -1, pRunStart = -1, pEscTicks = false, pOut = '', pBlockReset = false;
+  const resetPreview = (ticks) => {
+    pLineOffset = consumedChars;
+    pIdx = 0;
+    pTicks = ticks;
+    pHoldOut = -1;
+    pTickHoldOut = -1;
+    pRunStart = -1;
+    pEscTicks = false;
+    pOut = '';
+  };
   const safePendingPreview = str => {
+    if (stripGroundingSpans && TILDE_FENCE_OPEN_RE.test(str)) return str;
     if (pLineOffset !== consumedChars) {
-      pLineOffset = consumedChars;
-      pIdx = 0;
-      pTicks = inlineTicks;
-      pHold = -1;
-      pTickUrlHold = -1;
-      pRunStart = -1;
-      pEscTicks = false;
+      pBlockReset = stripGroundingSpans && BLOCK_PREFIX_RE.test(str);
+      resetPreview(pBlockReset ? 0 : inlineTicks);
+    } else if (stripGroundingSpans && !pBlockReset && inlineTicks > 0 && BLOCK_PREFIX_RE.test(str)) {
+      pBlockReset = true;
+      resetPreview(0);
     }
-    if (pHold >= 0) return str.slice(0, pHold);
+    if (pHoldOut >= 0) return pOut.slice(0, pHoldOut);
     if (pEscTicks) {
+      const start = pIdx;
       while (pIdx < str.length && str[pIdx] === '`') pIdx++;
-      if (pIdx === str.length) return str;
+      if (pIdx > start) pOut += str.slice(start, pIdx);
+      if (pIdx === str.length) return pOut;
       pEscTicks = false;
     }
     if (pRunStart >= 0) {
@@ -654,44 +731,78 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const length = pIdx - pRunStart;
       const atLineOpen = pRunStart <= 3 && /^ *$/.test(str.slice(0, pRunStart));
       if (length >= 3 && (atLineOpen || !pTicks)) {
-        pHold = atLineOpen ? 0 : pRunStart;
+        pHoldOut = atLineOpen ? 0 : pOut.length;
         pRunStart = -1;
-        return str.slice(0, pHold);
+        return pOut.slice(0, pHoldOut);
       }
       if (pIdx === str.length) {
-        if (pTickUrlHold >= 0) return str.slice(0, pTickUrlHold);
-        return (atLineOpen || !pTicks) ? (atLineOpen ? '' : str.slice(0, pRunStart)) : str;
+        if (pTickHoldOut >= 0) return pOut.slice(0, pTickHoldOut);
+        if (atLineOpen) return '';
+        if (!pTicks) return pOut;
+        return pOut + str.slice(pRunStart, pIdx);
       }
+      pOut += str.slice(pRunStart, pIdx);
       if (!pTicks) pTicks = length;
-      else if (pTicks === length) { pTicks = 0; pTickUrlHold = -1; }
+      else if (pTicks === length) { pTicks = 0; pTickHoldOut = -1; }
       pRunStart = -1;
     }
     let i = pIdx;
     while (i < str.length) {
       if (str[i] === '\\' && !pTicks) {
-        if (i + 1 >= str.length) { pIdx = i; return str; }
+        if (i + 1 >= str.length) { pIdx = i; return pOut + '\\'; }
         let next = i + 2;
         if (str[i + 1] === '`') {
           while (next < str.length && str[next] === '`') next++;
+          pOut += str.slice(i, next);
           pIdx = next;
-          if (next === str.length) { pEscTicks = true; return str; }
+          if (next === str.length) { pEscTicks = true; return pOut; }
           i = next;
           continue;
         }
+        pOut += str.slice(i, next);
         i = next;
         pIdx = i;
         continue;
       }
       if (str[i] !== '`') {
         if (!pTicks) {
+          if (stripGroundingSpans && str.charCodeAt(i) === 91 /* '[' */) {
+            const span = matchGroundingSpanMarker(str, i);
+            if (span.kind === 'full') {
+              i += span.length;
+              pIdx = i;
+              continue;
+            }
+            if (span.kind === 'partial') {
+              pIdx = i;
+              return pOut;
+            }
+          }
           const urlMatch = matchUrlPreviewTrigger(str, i);
-          if (urlMatch === 'full') { pHold = i; pIdx = i; return str.slice(0, pHold); }
-          if (urlMatch === 'partial') { pIdx = i; return str.slice(0, i); }
-        } else if (pTickUrlHold < 0) {
-          const urlMatch = matchUrlPreviewTrigger(str, i);
-          if (urlMatch === 'full') { pTickUrlHold = i; }
-          else if (urlMatch === 'partial') { pIdx = i; return str.slice(0, i); }
+          if (urlMatch === 'full') { pHoldOut = pOut.length; pIdx = i; return pOut; }
+          if (urlMatch === 'partial') { pIdx = i; return pOut; }
+        } else {
+          if (stripGroundingSpans && str.charCodeAt(i) === 91 /* '[' */) {
+            const span = matchGroundingSpanMarker(str, i);
+            if (span.kind === 'partial') {
+              pIdx = i;
+              return pTickHoldOut >= 0 ? pOut.slice(0, pTickHoldOut) : pOut;
+            }
+            if (span.kind === 'full') {
+              if (pTickHoldOut < 0) pTickHoldOut = pOut.length;
+              pOut += str.slice(i, i + span.length);
+              i += span.length;
+              pIdx = i;
+              continue;
+            }
+          }
+          if (pTickHoldOut < 0) {
+            const urlMatch = matchUrlPreviewTrigger(str, i);
+            if (urlMatch === 'full') { pTickHoldOut = pOut.length; }
+            else if (urlMatch === 'partial') { pIdx = i; return pOut; }
+          }
         }
+        pOut += str[i];
         i++; pIdx = i; continue;
       }
       let end = i;
@@ -699,22 +810,25 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
       const length = end - i;
       const atLineOpen = i <= 3 && /^ *$/.test(str.slice(0, i));
       if (length >= 3 && (atLineOpen || !pTicks)) {
-        pHold = atLineOpen ? 0 : i;
+        pHoldOut = atLineOpen ? 0 : pOut.length;
         pIdx = end;
-        return str.slice(0, pHold);
+        return pOut.slice(0, pHoldOut);
       }
       if (end === str.length) {
         pRunStart = i;
         pIdx = end;
-        if (pTickUrlHold >= 0) return str.slice(0, pTickUrlHold);
-        return (atLineOpen || !pTicks) ? (atLineOpen ? '' : str.slice(0, i)) : str;
+        if (pTickHoldOut >= 0) return pOut.slice(0, pTickHoldOut);
+        if (atLineOpen) return '';
+        if (!pTicks) return pOut;
+        return pOut + str.slice(i, end);
       }
+      pOut += str.slice(i, end);
       if (!pTicks) pTicks = length;
-      else if (pTicks === length) { pTicks = 0; pTickUrlHold = -1; }
+      else if (pTicks === length) { pTicks = 0; pTickHoldOut = -1; }
       i = end;
       pIdx = i;
     }
-    return pTickUrlHold >= 0 ? str.slice(0, pTickUrlHold) : str;
+    return pTickHoldOut >= 0 ? pOut.slice(0, pTickHoldOut) : pOut;
   };
   return {
     push(text) {
@@ -757,4 +871,26 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     get suppressed() { return suppressed; },
     get state() { return suppressed ? 'suppressed' : mode === 'tool' ? 'tool_fence' : mode === 'ordinary' ? 'ordinary_fence' : 'text'; },
   };
+}
+
+/** Strips upstream `[span_N](start_span|end_span)` markers using the exact same
+ * createToolCallSplitter grammar so stripped text and UTF-16 offset ranges can
+ * never diverge from live turn output. */
+export function stripGroundingSpanMarkers(source) {
+  if (typeof source !== 'string' || !source.includes(SPAN_OPEN_PREFIX)) {
+    return { text: typeof source === 'string' ? source : '', strippedRanges: [] };
+  }
+  const strippedRanges = [];
+  const splitter = createToolCallSplitter({
+    stripGroundingSpans: true,
+    onStripSpan(start, end) {
+      strippedRanges.push([start, end]);
+    },
+  });
+  const events = [...splitter.push(source), ...splitter.flush()];
+  let text = '';
+  for (const ev of events) {
+    if (ev.type === 'content') text += ev.text;
+  }
+  return { text, strippedRanges };
 }

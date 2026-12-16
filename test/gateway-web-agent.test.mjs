@@ -292,7 +292,16 @@ test('response ID conflicts do not seed a cursor; multiple unselected drafts are
 });
 
 test('validated JSON is identical in Chat and Responses SSE, including whitespace and sole markdown fences', async () => {
-  for (const route of ['chat','responses']) for (const text of ['{"v":1}',' {"v":1}\n','```json\n{"v":1}\n```']) {
+  const markedJson = JSON.stringify({ markdown: '[span_0](start_span)发布说明[span_0](end_span)' });
+  const cases = [
+    ['{"v":1}', '{"v":1}'],
+    [' {"v":1}\n', '{"v":1}'],
+    ['```json\n{"v":1}\n```', '{"v":1}'],
+    [markedJson, markedJson],
+    [` ${markedJson}\n`, markedJson],
+    [`\`\`\`json\n${markedJson}\n\`\`\``, markedJson],
+  ];
+  for (const route of ['chat','responses']) for (const [text, expected] of cases) {
     const {run} = simulatedWeb([progress('COMPLETED',text)]);
     const wire = [];
     const res = Object.assign(new EventEmitter(), {
@@ -302,7 +311,7 @@ test('validated JSON is identical in Chat and Responses SSE, including whitespac
     const delivery = createResponseDelivery(res,{stream:true,route,model:'gemini-neon',deferEmptyStart:true,promptChars:4});
     try {
       const result = await run({stream:true,response_format:{type:'json_object'}}, event => delivery.accept(event));
-      assert.equal(result.content,'{"v":1}');
+      assert.equal(result.content, expected);
       await delivery.complete(result);
       const packets = wire.join('').split('\n').filter(x=>x.startsWith('data: {')).map(x=>JSON.parse(x.slice(6)));
       const actual = packets.map(x=>route==='chat' ? x.choices[0]?.delta.content :
@@ -310,6 +319,30 @@ test('validated JSON is identical in Chat and Responses SSE, including whitespac
       assert.equal(actual,result.content);
     } finally { delivery.close(); }
   }
+});
+
+test('Web Agent preserves literal markers in non-search prose, code, and caller tool arguments', async () => {
+  const literal = '[span_1](start_span)';
+  const text = [
+    '[span_0](start_span)Checking sources[span_0](end_span)',
+    `Keep \`${literal}\` as code.`,
+    `    ${literal} as indented code.`,
+    '```tool_call',
+    JSON.stringify({ name: 'lookup', arguments: { q: literal } }),
+    '```',
+    '',
+  ].join('\n');
+  const tools = [{ type: 'function', function: { name: 'lookup', parameters: {
+    type: 'object', properties: { q: { type: 'string' } }, required: ['q'], additionalProperties: false,
+  } } }];
+  const emitted = [];
+  const result = await simulatedWeb([progress('COMPLETED', text)]).run({ tools }, event => emitted.push(event));
+  assert.equal(result.content, text.slice(0, text.indexOf('```tool_call')) + '\n');
+  assert.equal(emitted.map(event => event.content ?? '').join(''), result.content);
+  assert.equal(result.calls.length, 1);
+  assert.equal(result.calls[0].function.name, 'lookup');
+  assert.deepEqual(JSON.parse(result.calls[0].function.arguments), { q: literal });
+  assert.deepEqual(emitted.filter(event => event.call).map(event => event.call), result.calls);
 });
 
 test('Web retries share one turn ID, classify the next response afresh, and never follow redirects', async () => {

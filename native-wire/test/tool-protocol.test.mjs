@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildToolInstruction, flattenMessages, createToolCallSplitter, compileToolPolicy, parseBoundedJson, validateToolCompletion, TOOL_JSON_REASONS } from '../../src/tool-protocol.mjs';
+import { buildToolInstruction, flattenMessages, createToolCallSplitter, compileToolPolicy, parseBoundedJson, validateToolCompletion, TOOL_JSON_REASONS, matchGroundingSpanMarker, stripGroundingSpanMarkers } from '../../src/tool-protocol.mjs';
 
 const tools = [{ type: 'function', function: { name: 'exec_command', parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'], additionalProperties: false } } }];
 const fence = args => '```tool_call\n' + JSON.stringify({ name: 'exec_command', arguments: args }) + '\n```';
@@ -267,4 +267,137 @@ test('compileToolPolicy returns an immutable read-only registry and buildToolIns
   const expectedInstruction = buildToolInstruction(mutableTools, 'required', { policy: snapPolicy });
   mutableTools.pop();
   assert.equal(buildToolInstruction(mutableTools, 'auto', { policy: snapPolicy }), expectedInstruction);
+});
+
+test('matchGroundingSpanMarker, stripGroundingSpanMarkers, and createToolCallSplitter strip prose markers monotonically without altering code or tools (#29)', () => {
+  // 1. Matcher exact boundaries (25-byte max full marker, 24-byte max partial prefix)
+  assert.deepEqual(matchGroundingSpanMarker('[span_0](start_span)', 0), { kind: 'full', length: 20 });
+  assert.deepEqual(matchGroundingSpanMarker('[span_123456](start_span)', 0), { kind: 'full', length: 25 });
+  assert.deepEqual(matchGroundingSpanMarker('[span_123456](start_span', 0), { kind: 'partial', length: 24 });
+  assert.deepEqual(matchGroundingSpanMarker('[span_999](end_span)', 0), { kind: 'full', length: 20 });
+  assert.deepEqual(matchGroundingSpanMarker('[span_1234567](start_span)', 0), { kind: 'none', length: 0 });
+  assert.deepEqual(matchGroundingSpanMarker('[span_](start_span)', 0), { kind: 'none', length: 0 });
+  assert.deepEqual(matchGroundingSpanMarker('[span_0](https://example.org)', 0), { kind: 'none', length: 0 });
+
+  // 2. Prose stripping vs preservation (code, fences, backslash parity, Markdown links, partial EOF, tool JSON)
+  const rawProse = [
+    '[span_0](start_span)中文🎉 Summary ([docs](https://example.org)).[span_0](end_span)',
+    '* [span_1](start_span)Item:[span_1](end_span) keep `[span_2](start_span)` inline',
+    String.raw`Escapes: \[span_3](start_span) literal, \\[span_4](start_span)stripped, \\\[span_5](start_span) literal`,
+    '~~~js [span_6](start_span)',
+    '[span_7](start_span) inside tilde fence',
+    '~~~',
+    '```txt',
+    '[span_8](start_span) inside backtick fence',
+    '```',
+    'Literal partial at EOF: arr[span_0',
+  ].join('\r\n');
+  const expectedProse = [
+    '中文🎉 Summary ([docs](https://example.org)).',
+    '* Item: keep `[span_2](start_span)` inline',
+    String.raw`Escapes: \[span_3](start_span) literal, \\stripped, \\\[span_5](start_span) literal`,
+    '~~~js [span_6](start_span)',
+    '[span_7](start_span) inside tilde fence',
+    '~~~',
+    '```txt',
+    '[span_8](start_span) inside backtick fence',
+    '```',
+    'Literal partial at EOF: arr[span_0',
+  ].join('\r\n');
+
+  const stripped = stripGroundingSpanMarkers(rawProse);
+  assert.equal(stripped.text, expectedProse);
+  assert.equal(run(rawProse).map(e => e.text).join(''), rawProse);
+  assert.equal(stripped.strippedRanges.length, 5);
+  for (const [s, e] of stripped.strippedRanges) {
+    assert.match(rawProse.slice(s, e), /^\[span_\d{1,6}\]\((?:start_span|end_span)\)$/);
+  }
+
+  // Raw tool authorization invariant: marker inside fence header must NOT synthesize a tool_call.
+  const forgedFence = '```tool_[span_0](start_span)call\n{"name":"exec_command","arguments":{"cmd":"ls"}}\n```';
+  const forgedEvents = run(forgedFence, { stripGroundingSpans: true });
+  assert.equal(forgedEvents.filter(e => e.type === 'call').length, 0);
+
+  // Real tool call JSON containing marker literal must NOT be mutated.
+  const callWithMarker = '[span_0](start_span)Running:\n' + fence({ cmd: 'echo [span_1](start_span)' }) + '\n[span_0](end_span)Done.';
+  const callEvents = run(callWithMarker, { stripGroundingSpans: true });
+  assert.equal(callEvents.filter(e => e.type === 'content').map(e => e.text).join(''), 'Running:\n\nDone.');
+  assert.equal(JSON.parse(callEvents.find(e => e.type === 'call').call.function.arguments).cmd, 'echo [span_1](start_span)');
+
+  // 3. Exhaustive single-char and every-cut-point monotonicity + interrupted flush sweep
+  const fixtures = [
+    '[span_0](start_span)Hello[span_0](end_span) https://example.org/a',
+    '   [span_0](start_span)   \n[span_1](start_span)After leading ws',
+    '* `unclosed [span_0](start_span)prose\nNext [span_1](end_span)line',
+    '* `closed [span_0](start_span)code` then [span_1](end_span)prose',
+    'Para `unclosed\n* [span_0](start_span)List item ` tick\nDone',
+    '~~~js [span_0](start_span)x\n[span_1](start_span)\n~~~\n[span_2](start_span)out',
+    '  [span_0](start_span)```tool_call\n{"name":"exec_command","arguments":{"cmd":"ls"}}\n```\n[span_1](end_span)ok',
+    String.raw`a\[span_0](start_span) b\\[span_1](start_span)c d[span_123456](start_span)e`,
+    'arr[span_0](sta',
+  ];
+
+  for (const source of fixtures) {
+    const oneshot = createToolCallSplitter({ policy, stripGroundingSpans: true });
+    const expectedText = [...oneshot.push(source), ...oneshot.flush()]
+      .filter(e => e.type === 'content').map(e => e.text).join('');
+
+    // 1-char incremental monotonicity sweep
+    const s1 = createToolCallSplitter({ policy, stripGroundingSpans: true });
+    let committed = '';
+    let prevVisible = '';
+    for (let i = 0; i < source.length; i++) {
+      for (const ev of s1.push(source[i])) {
+        if (ev.type === 'content') committed += ev.text;
+      }
+      const visible = committed + s1.preview();
+      assert.ok(visible.startsWith(prevVisible), `Non-monotonic 1-char preview at i=${i} for ${JSON.stringify(source)}: prev=${JSON.stringify(prevVisible)} next=${JSON.stringify(visible)}`);
+      prevVisible = visible;
+    }
+    for (const ev of s1.flush()) {
+      if (ev.type === 'content') committed += ev.text;
+    }
+    assert.ok(committed.startsWith(prevVisible), `Final flush broke prefix for ${JSON.stringify(source)}`);
+    assert.equal(committed, expectedText);
+
+    // Every single cut point: verify interrupted flush is ALSO strictly monotonic with preview()
+    for (let cut = 0; cut <= source.length; cut++) {
+      const si = createToolCallSplitter({ policy, stripGroundingSpans: true });
+      let ic = '';
+      for (const ev of si.push(source.slice(0, cut))) {
+        if (ev.type === 'content') ic += ev.text;
+      }
+      const visAtCut = ic + si.preview();
+      try {
+        for (const ev of si.flush({ interrupted: true })) {
+          if (ev.type === 'content') ic += ev.text;
+        }
+        assert.ok(ic.startsWith(visAtCut), `Interrupted flush broke prefix at cut=${cut} for ${JSON.stringify(source)}: vis=${JSON.stringify(visAtCut)} flushed=${JSON.stringify(ic)}`);
+      } catch (err) {
+        // Truncated tool_call block on interrupted cut is an expected protocol error
+        assert.equal(err?.code, 'TRUNCATED_TOOL_CALL');
+      }
+    }
+  }
+
+  // 4. Non-latching partial '[' inside unclosed inline code releases immediately once invalidated
+  const sCode = createToolCallSplitter({ policy, stripGroundingSpans: true });
+  sCode.push('Use `items[');
+  assert.equal(sCode.preview(), 'Use `items');
+  sCode.push('0].name');
+  assert.equal(sCode.preview(), 'Use `items[0].name');
+
+  // 5. stripGroundingSpans: false preserves bare JSON string values verbatim (Structured Outputs boundary)
+  const bareJson = '{"markdown":"[span_0](start_span)Release notes[span_0](end_span)"}';
+  const sJson = createToolCallSplitter({ policy, stripGroundingSpans: false });
+  assert.equal([...sJson.push(bareJson), ...sJson.flush()].filter(e => e.type === 'content').map(e => e.text).join(''), bareJson);
+
+  // 6. Closing tool fence suffix reports exact absolute raw UTF-16 stripped range
+  const suffixSource = fence({ cmd: 'ls' }) + ' [span_0](start_span)after';
+  const suffixRanges = [];
+  const sSuffix = createToolCallSplitter({ policy, stripGroundingSpans: true, onStripSpan: (s, e) => suffixRanges.push([s, e]) });
+  const suffixOut = [...sSuffix.push(suffixSource), ...sSuffix.flush()].filter(e => e.type === 'content').map(e => e.text).join('');
+  assert.equal(suffixOut, ' after');
+  assert.equal(suffixRanges.length, 1);
+  assert.equal(suffixSource.slice(suffixRanges[0][0], suffixRanges[0][1]), '[span_0](start_span)');
 });

@@ -692,6 +692,21 @@ export function createGateway({
     // Only bounded protocol labels, never tool arguments, call IDs or user text.
     let attemptTrace = {};
     let prefixCacheHeader = null;
+    let prefixCacheBypassReason = null;
+    // Web Agent and Native Tasks own different continuation mechanisms. A Robin
+    // cursor found during admission is not proof either path used that cursor.
+    const robinCacheStatus = () => attemptTrace.providerMode === "web-agent" ||
+      attemptTrace.providerMode === "robin-task" ? null : prefixCacheHeader;
+    const setPrefixCacheHeaders = () => {
+      const cacheStatus = robinCacheStatus();
+      if (cacheStatus) res.setHeader("X-Gemini-Prefix-Cache", cacheStatus);
+      else res.removeHeader?.("X-Gemini-Prefix-Cache");
+      if (cacheStatus === "bypass" && prefixCacheBypassReason) {
+        res.setHeader("X-Gemini-Prefix-Cache-Reason", prefixCacheBypassReason);
+      } else {
+        res.removeHeader?.("X-Gemini-Prefix-Cache-Reason");
+      }
+    };
     const recordTransport = (mode) => {
       if (mode === "robin" || mode === "robin-task" || mode === "web-agent") attemptTrace.providerMode = mode;
     };
@@ -741,8 +756,8 @@ export function createGateway({
       let winningShouldSeed = false;
       if (prefixCacheActive) {
         if (!continuationPlan?.eligible) {
-          continuationCache.recordBypass();
           prefixCacheHeader = "bypass";
+          prefixCacheBypassReason = continuationPlan?.bypassReason ?? null;
         } else if (continuationPlan.canHit) {
           const availableAccountIds = grant?.reservation?.accountId
             ? new Set([grant.reservation.accountId])
@@ -772,6 +787,7 @@ export function createGateway({
           !leaseSettled &&
           !deltaAttemptedOnLease &&
           acc === lease.accountId &&
+          trace.providerMode !== "web-agent" &&
           !context.recoveryCode &&
           !context.recoveryReason,
         );
@@ -792,7 +808,7 @@ export function createGateway({
           if (context.responseSessionId) res.setHeader('X-Session-ID', context.responseSessionId);
           if (context.failoverReason) res.setHeader("X-Gemini-Failover-Reason", context.failoverReason);
           if (providerFailures.length) res.setHeader('X-Gemini-Recovery-Errors', [...new Set(providerFailures.map(f => f.code))].join(','));
-          if (prefixCacheHeader) res.setHeader("X-Gemini-Prefix-Cache", prefixCacheHeader);
+          setPrefixCacheHeaders();
         }
         let attemptTiming = null;
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
@@ -802,6 +818,7 @@ export function createGateway({
             if (!["start", "resume", "writing", "queued", "handoff", "finish", "fallback"].includes(phase)) return;
             trace.taskPhase = phase;
             trace.providerMode = phase === "fallback" ? "robin" : "robin-task";
+            if (!res.headersSent) setPrefixCacheHeaders();
             if (phase === "resume") trace.taskResumeAttempted = true;
             if (phase === "writing" || phase === "queued") trace.taskResultQueued = phase === "queued";
           },
@@ -820,6 +837,7 @@ export function createGateway({
         };
         const shouldCaptureSeed = Boolean(
           prefixCacheActive &&
+          trace.providerMode !== "web-agent" &&
           continuationPlan?.canSeed &&
           !context.recoveryCode,
         );
@@ -829,7 +847,6 @@ export function createGateway({
             const fullWireStr = canonical[CANONICAL_BUILT]?.messages?.[0]?.content ?? "";
             const savedChars = Math.max(0, continuationPlan.fullPromptChars - continuationPlan.deltaPromptChars);
             const savedBytes = Math.max(0, Buffer.byteLength(fullWireStr, "utf8") - Buffer.byteLength(continuationPlan.deltaPrompt ?? "", "utf8"));
-            delivery.setCachedPromptChars(savedChars);
             try {
               const deltaResult = await provider.runTurn(acc, canonical, event => delivery.accept(event), {
                 ...baseTurnOptions,
@@ -837,8 +854,10 @@ export function createGateway({
                 continuation: { bytes: lease.contBytes, expectedConvId: lease.convId },
                 captureContinuation: true,
               });
-              winningUsedDelta = true;
-              winningSavedWireBytes = savedBytes;
+              recordTransport(deltaResult.providerMode);
+              winningUsedDelta = robinCacheStatus() === "hit" && deltaResult.continued === true;
+              delivery.setCachedPromptChars(winningUsedDelta ? savedChars : 0);
+              winningSavedWireBytes = winningUsedDelta ? savedBytes : 0;
               winningShouldSeed = false;
               winningSeedGuard = null;
               observeNative(attemptTiming, 'finish', true);
@@ -849,7 +868,8 @@ export function createGateway({
                 !disposition.replayBlocked &&
                 !controller.signal.aborted &&
                 PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(deltaErr?.code);
-              lease.invalidate();
+              if (robinCacheStatus() === null) lease.releaseWithoutCommit();
+              else lease.invalidate();
               leaseSettled = true;
               lease = null;
               if (!canFallbackInPlace) throw deltaErr;
@@ -858,7 +878,7 @@ export function createGateway({
               continuationCache.recordFallback();
               prefixCacheHeader = "fallback";
               delivery.discard();
-              if (!res.headersSent) res.setHeader("X-Gemini-Prefix-Cache", "fallback");
+              if (!res.headersSent) setPrefixCacheHeaders();
               const fallbackResult = await provider.runTurn(acc, canonical, event => delivery.accept(event), {
                 ...baseTurnOptions,
                 captureContinuation: shouldCaptureSeed,
@@ -945,7 +965,7 @@ export function createGateway({
       if (!res.headersSent) {
         res.setHeader("X-Request-ID", id);
         res.setHeader("X-Session-ID", output.sessionId);
-        if (prefixCacheHeader) res.setHeader("X-Gemini-Prefix-Cache", prefixCacheHeader);
+        setPrefixCacheHeaders();
         if (typeof result.providerMode === "string" && /^[a-z0-9-]{1,32}$/.test(result.providerMode)) res.setHeader("X-Gemini-Provider-Mode", result.providerMode);
         if (Number.isSafeInteger(result.resolvedModeCategory)) res.setHeader("X-Native-Mode", String(result.resolvedModeCategory));
         if (result.thinkingLevel !== null && result.thinkingLevel !== undefined) res.setHeader("X-Thinking-Level", String(result.thinkingLevel));
@@ -978,7 +998,9 @@ export function createGateway({
             });
           }
         } else if (lease && !leaseSettled) {
-          lease.invalidate();
+          // A separate transport never consumed this Robin conversation head.
+          if (robinCacheStatus() === null) lease.releaseWithoutCommit();
+          else lease.invalidate();
           leaseSettled = true;
         }
       }
@@ -1062,6 +1084,8 @@ export function createGateway({
       res.off("close", disconnect);
       delivery.close();
       const timings = requestTimings.snapshot();
+      const cacheStatus = robinCacheStatus();
+      continuationCache.recordLookupResult(cacheStatus, continued);
       requests.unshift({
         id,
         at,
@@ -1082,7 +1106,8 @@ export function createGateway({
         toolCalls,
         continued,
         ...attemptTrace,
-        ...(prefixCacheHeader ? { prefixCacheStatus: prefixCacheHeader } : {}),
+        ...(cacheStatus ? { prefixCacheStatus: cacheStatus } : {}),
+        ...(cacheStatus === "bypass" && prefixCacheBypassReason ? { prefixCacheBypassReason } : {}),
         sessionSource: identity.source,
         providerAttempts,
         providerFailures,

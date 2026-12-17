@@ -140,6 +140,10 @@ HTTP server bounds: at most `128` concurrent sockets, `64` headers, `30s` reques
 
 最多 `128` 條並行 socket、`64` 個 headers；HTTP body 接收逾時 `30` 秒、headers `15` 秒。同一 session 可並行處理不同請求，受全局與每帳戶 `2` 個並行上限約束。近期請求與容錯紀錄僅保留於記憶體，重啟即清除。
 
+### Robin prefix reuse
+
+Enable it in Admin → Settings or set the default with `GATEWAY_PREFIX_CACHE=1` (a saved Admin setting takes precedence). Clients still send their complete message history to the gateway; on a verified hit only the new turn is sent to Robin. This also works with `store: false`, not `store: true` (HTTP 400). Temporary Robin cursors live in RAM for up to 25 minutes idle / 60 minutes total; cursors are never shared across API keys, accounts or distinct session IDs. This is not a stored Responses API or a provider billing/discount guarantee. Look for `seed` then `hit` in `X-Gemini-Prefix-Cache` on consecutive Robin turns; `bypass` can include a fixed `X-Gemini-Prefix-Cache-Reason`. Early keepalive headers omit tentative values; check the final Admin request record. Web Agent and Native Tasks have separate continuation mechanisms; their own continued turns do not count as Robin prefix hits.
+
 ### Client stream-idle timeouts and retry behavior
 
 Long reasoning turns on `gemini-argon` defer downstream SSE bytes until the first `2,048` bytes of text, first validated tool call, or turn completion arrives (the gateway never emits fake heartbeat tokens). Ensure your IDE, SDK, or reverse-proxy stream-idle timeout exceeds your configured gateway `timeoutMs` (default `180,000 ms`). For example, if using PI-Desktop with a 5-minute (`300,000 ms`) gateway timeout, quit any running instance and launch with a matching sidecar idle ceiling:
@@ -149,6 +153,7 @@ open -a PI-Desktop --env PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS=360000
 ```
 
 Client retries remain caller-controlled: the gateway never records a local replay ban on failed prompts, sends `X-Should-Retry: false` only on exhausted zero-output `GENERATION_FAILED` responses (Chat `422` / Responses `400`), and treats account preference as soft affinity rather than a hard session lock. Account management actions (rename, toggle, delete, quota/subscription refresh, terms acceptance) remain available even while generation is in flight.
+
 
 ## Docker — Linux, loopback publishing / Linux Docker 本機發佈
 

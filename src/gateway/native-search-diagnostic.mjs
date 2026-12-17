@@ -13,7 +13,11 @@ import {
 import { attachmentKindForMime } from "../../native-wire/robin-current.mjs";
 import { protocolError } from "../tool-protocol.mjs";
 import { decodeNativeSearchMetadata } from "./native-search-metadata.mjs";
-import { mapNativeSearchAnnotations, extractNativeSearchSources } from "./native-search-citations.mjs";
+import {
+  INTERNAL_RAW_ANSWER,
+  mapNativeSearchAnnotations,
+  extractNativeSearchSources,
+} from "./native-search-citations.mjs";
 import { deleteNativeConversation, isValidConversationId } from "./native-conversation-cleanup.mjs";
 
 const MAX_FRAMES = 4096;
@@ -61,6 +65,45 @@ function one(fields, n, wire = 2) {
     throw Object.assign(new Error(), { code: "INVALID_NATIVE_RESPONSE" });
   return found[0];
 }
+const MAX_THOUGHT_SUMMARY_BYTES = 16384;
+const rawAnswerDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+// Gemini 4 Neon emits non-tool thought-summary entries on field 6/8 when answering
+// without invoking a tool: strictly { 1: <utf8 text>, 6: { 1: <identical utf8 text> } }
+// with no field-2 ToolInvocation. Recognize only that exact benign shape in google mode.
+function isThoughtSummaryStatus(statusFields) {
+  if (!Array.isArray(statusFields) || statusFields.length !== 2) return false;
+  const label = statusFields.find((field) => field.number === 1 && field.wire === 2);
+  const wrapper = statusFields.find((field) => field.number === 6 && field.wire === 2);
+  if (
+    !label ||
+    !wrapper ||
+    label.payload.length === 0 ||
+    label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
+    wrapper.payload.length > label.payload.length + 16
+  ) {
+    return false;
+  }
+  try {
+    const text = strictUtf8.decode(label.payload);
+    if (
+      !text.trim() ||
+      !Buffer.from(text, "utf8").equals(label.payload) ||
+      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u.test(text) ||
+      !/[^\s\p{Cf}]/u.test(text)
+    ) {
+      return false;
+    }
+    const wrapped = parse(wrapper.payload);
+    return (
+      wrapped.length === 1 &&
+      wrapped[0].number === 1 &&
+      wrapped[0].wire === 2 &&
+      wrapped[0].payload.equals(label.payload)
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** Bounded diagnostic over the same validation path as product native turns.
  * Requires explicit model completion and stable response identity for whole-text updates.
@@ -102,6 +145,9 @@ export async function runNativeSearchDiagnostic({
   if (signal?.aborted) return fail("NATIVE_TURN_ABORTED");
 
   const isYoutubeMode = toolMode === "youtube_tool";
+  // Only the Google Search path can identify these as upstream grounding markers.
+  // Product delivery still requires a verified Google invocation below.
+  const stripGroundingSpans = allowNativeTools && !isYoutubeMode;
   const expectedToolId = isYoutubeMode ? "youtube_tool" : "google";
   const metadataFrames = [];
   const matchedToolEvents = [];
@@ -109,6 +155,7 @@ export async function runNativeSearchDiagnostic({
     otherToolStatusCount = 0;
   let frameCount = 0;
   let lastTextFrameIndex = 0;
+  let lastRawTextPayload = null;
   let totalBytes = 0;
   let citationCount = 0;
   let sourceCount = 0;
@@ -126,6 +173,7 @@ export async function runNativeSearchDiagnostic({
     otherToolStatusCount = 0;
     frameCount = 0;
     lastTextFrameIndex = 0;
+    lastRawTextPayload = null;
     totalBytes = 0;
     citationCount = 0;
     sourceCount = 0;
@@ -217,9 +265,15 @@ export async function runNativeSearchDiagnostic({
                     throw Object.assign(new Error(), {
                       code: "NATIVE_TOOL_STATUS_LIMIT",
                     });
-                  const processing = one(parse(status.payload), 2);
+                  const statusFields = parse(status.payload);
+                  const processing = one(statusFields, 2);
                   if (!processing) {
-                    if (status.number === 8) otherToolStatusCount++;
+                    if (status.number === 8) {
+                      const benignSummary =
+                        toolMode === "google" &&
+                        isThoughtSummaryStatus(statusFields);
+                      if (!benignSummary) otherToolStatusCount++;
+                    }
                     continue;
                   }
                   const toolFields = parse(processing.payload),
@@ -229,9 +283,13 @@ export async function runNativeSearchDiagnostic({
                     throw Object.assign(new Error(), {
                       code: "INVALID_NATIVE_RESPONSE",
                     });
-                  const toolId = idField
+                  const decodedToolId = idField
                     ? strictUtf8.decode(idField.payload)
                     : null;
+                  const toolId =
+                    decodedToolId !== null && Buffer.from(decodedToolId, "utf8").equals(idField.payload)
+                      ? decodedToolId
+                      : null;
                   let stateEnum = null;
                   if (stateField) {
                     let value = 0n,
@@ -269,6 +327,7 @@ export async function runNativeSearchDiagnostic({
                       displayText.payload.length > 0
                     ) {
                       lastTextFrameIndex = frameCount;
+                      if (stripGroundingSpans) lastRawTextPayload = displayText.payload;
                     }
                   }
                   if (!isYoutubeMode) {
@@ -316,7 +375,7 @@ export async function runNativeSearchDiagnostic({
   let report;
   try {
     const result = typeof executeTurn === "function"
-      ? await executeTurn({ openTurn: diagnosticTransport, timeoutMs, signal, timing })
+      ? await executeTurn({ openTurn: diagnosticTransport, timeoutMs, signal, timing, stripGroundingSpans })
       : await new NativeDirectProvider(authManager, {
           openTurn: diagnosticTransport,
           timeoutMs,
@@ -329,7 +388,7 @@ export async function runNativeSearchDiagnostic({
             thinking_level: thinkingLevel,
           },
           () => {},
-          { signal, ...(timing ? { timing } : {}) },
+          { signal, stripGroundingSpans, ...(timing ? { timing } : {}) },
         );
     const expectedMode = Object.hasOwn(MODEL_MODES, model) ? MODEL_MODES[model] : null;
     // Upstream may promote thinking_level 0 to 1 on allowed native tool modes
@@ -391,6 +450,20 @@ export async function runNativeSearchDiagnostic({
         ),
         quotaObservation: result.quotaObservation,
       };
+      if (lastRawTextPayload) {
+        let rawAnswer = null;
+        try {
+          rawAnswer = rawAnswerDecoder.decode(lastRawTextPayload);
+        } catch {
+          rawAnswer = null;
+        }
+        if (typeof rawAnswer === "string" && rawAnswer !== result.content) {
+          Object.defineProperty(report, INTERNAL_RAW_ANSWER, {
+            value: rawAnswer,
+            enumerable: false,
+          });
+        }
+      }
     }
   } catch (error) {
     const foreignToolSticky = otherToolStatusCount > 0;
@@ -473,7 +546,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
     timeoutMs: effectiveTimeoutMs,
     signal: context.signal,
     ...(context.timing ? { timing: context.timing } : {}),
-    executeTurn: ({ openTurn: wrappedOpenTurn, timeoutMs: turnTimeoutMs, signal, timing }) =>
+    executeTurn: ({ openTurn: wrappedOpenTurn, timeoutMs: turnTimeoutMs, signal, timing, stripGroundingSpans }) =>
       provider[EXECUTE_NATIVE_TURN](accountId, body, () => {}, {
         timeoutMs: turnTimeoutMs,
         signal,
@@ -482,6 +555,7 @@ export async function runNativeToolTurn({ provider, accountId, body, onDelta, co
         ...(context.accountTest === true ? { accountTest: true } : {}),
         openTurn: wrappedOpenTurn,
         allowTextSnapshotReplacement: true,
+        stripGroundingSpans,
         incremental: false,
       }),
   });

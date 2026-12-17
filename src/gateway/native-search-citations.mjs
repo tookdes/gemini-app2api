@@ -1,4 +1,7 @@
 import { canonicalWebUrlKey, isSafeWebUrl } from './native-search-metadata.mjs';
+import { stripGroundingSpanMarkers } from '../tool-protocol.mjs';
+
+export const INTERNAL_RAW_ANSWER = Symbol('nativeSearchInternalRawAnswer');
 
 export const CITATION_LIMITS = Object.freeze({
   MAX_ANNOTATIONS: 64,
@@ -91,7 +94,47 @@ function resolveTitle(url, { sourceTitles, directTitle, untrustedHtmlTitle } = {
     || hostnameFallback(url);
 }
 
-function resolveSpan(answerText, answerBuf, citation, url) {
+function buildRawSpanMapper(answerText, report) {
+  const rawAnswer = report?.[INTERNAL_RAW_ANSWER];
+  if (typeof rawAnswer !== 'string' || rawAnswer === answerText) {
+    return { mode: 'identity', remap: null };
+  }
+  let stripped;
+  try {
+    stripped = stripGroundingSpanMarkers(rawAnswer);
+  } catch {
+    return { mode: 'unmappable', remap: null };
+  }
+  if (stripped.text !== answerText || !stripped.strippedRanges.length) {
+    return { mode: 'unmappable', remap: null };
+  }
+  const rawBuf = Buffer.from(rawAnswer, 'utf8');
+  const rawByteLen = rawBuf.length;
+  const ranges = stripped.strippedRanges;
+  const isUtf8Boundary = (offset) => offset === 0 || offset === rawByteLen || (rawBuf[offset] & 0xc0) !== 0x80;
+  const mapRawChar = (rawIdx) => {
+    let removed = 0;
+    for (const [rStart, rEnd] of ranges) {
+      if (rStart >= rawIdx) break;
+      removed += (rawIdx < rEnd ? rawIdx : rEnd) - rStart;
+    }
+    return rawIdx - removed;
+  };
+  return {
+    mode: 'mapped',
+    remap(start, end) {
+      if (end > rawByteLen || !isUtf8Boundary(start) || !isUtf8Boundary(end)) return null;
+      const rawStartChar = rawBuf.subarray(0, start).toString('utf8').length;
+      const rawEndChar = rawBuf.subarray(0, end).toString('utf8').length;
+      const startUtf16 = mapRawChar(rawStartChar);
+      const endUtf16 = mapRawChar(rawEndChar);
+      if (startUtf16 < 0 || endUtf16 < startUtf16 || endUtf16 > answerText.length) return null;
+      return [startUtf16, endUtf16];
+    },
+  };
+}
+
+function resolveSpan(answerText, answerBuf, citation, url, spanMapper = null) {
   const literalIndex = answerText.indexOf(url);
   const fallback = literalIndex >= 0
     ? [literalIndex, literalIndex + url.length]
@@ -101,6 +144,13 @@ function resolveSpan(answerText, answerBuf, citation, url) {
   const end = citation?.endIndex;
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
     return fallback;
+  }
+
+  if (spanMapper?.mode === 'unmappable') {
+    return fallback;
+  }
+  if (spanMapper?.mode === 'mapped') {
+    return spanMapper.remap(start, end) ?? fallback;
   }
 
   const byteLen = answerBuf.length;
@@ -123,6 +173,7 @@ export function mapNativeSearchAnnotations(answerText, report) {
   const text = typeof answerText === 'string' ? answerText : '';
   const answerBuf = Buffer.from(text, 'utf8');
   const { citations, webSources, sourceTitles } = filterReportMetadata(report);
+  const spanMapper = citations.length ? buildRawSpanMapper(text, report) : null;
 
   const out = [];
   const seen = new Set();
@@ -146,7 +197,7 @@ export function mapNativeSearchAnnotations(answerText, report) {
       directTitle: citation.title,
       untrustedHtmlTitle: citation.untrustedHtmlTitle,
     });
-    pushAnnotation(url, title, resolveSpan(text, answerBuf, citation, url));
+    pushAnnotation(url, title, resolveSpan(text, answerBuf, citation, url, spanMapper));
   }
 
   for (const src of webSources) {

@@ -75,3 +75,66 @@ test('explicit OAuth consent accepts only returned main terms; failure/cancel re
   assert.equal(calls.length, 6); assert.equal(calls.at(-1).path, TERMS_VERSION_RPC);
   assert.deepEqual(f.store.data.accounts[0], prior); assert.equal(f.seen.length, 0);
 });
+
+
+
+test('termsRpc distinguishes underlying socket early close (TOS_STREAM_CLOSED_EARLY) from peer HTTP/2 RST_STREAM (TOS_STREAM_RESET + rstCode) (#35)', async () => {
+  // 1. Peer RST_STREAM (rstCode = 8, socket NOT closed early) -> TOS_STREAM_RESET with operation + rstCode
+  const connectPeerReset = () => {
+    const client = new EventEmitter();
+    client.socket = new EventEmitter();
+    client.destroy = () => {};
+    client.request = () => {
+      const req = new EventEmitter();
+      req.close = () => {};
+      req.rstCode = 0;
+      req.end = () => {
+        queueMicrotask(() => {
+          req.rstCode = 8;
+          req.emit('close');
+        });
+      };
+      return req;
+    };
+    return client;
+  };
+  await assert.rejects(
+    () => termsRpc('synthetic-token', TERMS_VERSION_RPC, Buffer.alloc(0), { connect: connectPeerReset }),
+    (err) => {
+      assert.equal(err.code, 'TOS_STREAM_RESET');
+      assert.equal(err.termsEvidence?.operation, 'version');
+      assert.equal(err.termsEvidence?.rstCode, 8);
+      return true;
+    },
+  );
+
+  // 2. Underlying TCP/TLS socket closes early (e.g. proxy/WSL drop) BEFORE Node sets local rstCode=8 -> TOS_STREAM_CLOSED_EARLY
+  const connectSocketDrop = () => {
+    const client = new EventEmitter();
+    client.socket = new EventEmitter();
+    client.destroy = () => {};
+    client.request = () => {
+      const req = new EventEmitter();
+      req.close = () => {};
+      req.rstCode = 0;
+      req.end = () => {
+        queueMicrotask(() => {
+          client.socket.emit('close');
+          req.rstCode = 8; // synthetic NGHTTP2_CANCEL from Node socketOnClose
+          req.emit('close');
+        });
+      };
+      return req;
+    };
+    return client;
+  };
+  await assert.rejects(
+    () => termsRpc('synthetic-token', TERMS_ACCEPT_RPC, Buffer.alloc(0), { connect: connectSocketDrop }),
+    (err) => {
+      assert.equal(err.code, 'TOS_STREAM_CLOSED_EARLY');
+      assert.equal(err.termsEvidence?.operation, 'accept');
+      assert.equal(err.termsEvidence?.rstCode, undefined);
+      return true;
+    },
+  );
+});

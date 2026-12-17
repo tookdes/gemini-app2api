@@ -141,15 +141,24 @@ export function createConnectTunnel(
   const onAbort = () => tunnel.destroy(proxyError('PROXY_CONNECT_ABORTED'));
   signal?.addEventListener('abort', onAbort, { once: true });
 
-  const transport = proxyUrl.protocol === 'https:' ? https : http;
+  const secureProxy = proxyUrl.protocol === 'https:';
+  const transport = secureProxy ? https : http;
+  const proxyHost = stripBrackets(proxyUrl.hostname);
   const req = transport.request({
-    host: stripBrackets(proxyUrl.hostname),
+    host: proxyHost,
     port: Number(proxyUrl.port) || Number(defaultPort(proxyUrl.protocol)),
     method: 'CONNECT',
     path: authority,
     headers,
     timeout: timeoutMs,
-    ...(proxyUrl.protocol === 'https:' ? { rejectUnauthorized, ...(ca ? { ca } : {}) } : {}),
+    ...(secureProxy ? {
+      agent: false,
+      // The CONNECT Host header names the target, but this TLS hop authenticates the proxy.
+      // An IP literal suppresses SNI and is still checked against the certificate's IP SAN.
+      servername: net.isIP(proxyHost) ? '' : proxyHost,
+      rejectUnauthorized,
+      ...(ca ? { ca } : {}),
+    } : {}),
   });
 
   req.on('connect', (res, socket, head) => {
@@ -303,6 +312,11 @@ export async function fetchWithProxy(url, init = {}, {
       rejectUnauthorized: tlsOptions.rejectUnauthorized ?? true,
       ...(tlsOptions.ca ? { ca: tlsOptions.ca } : {}),
     }) : null;
+    tunnel?.on('error', done);
+    socket?.on('error', done);
+    socket?.on('close', () => {
+      if (!settled) done(proxyError('PROXY_SOCKET_CLOSED'));
+    });
     const req = https.request({
       host: targetHost,
       port: targetPort,

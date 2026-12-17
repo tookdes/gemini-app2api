@@ -926,3 +926,106 @@ test("fetchWithProxy routes HTTP/1 HTTPS strictly through CONNECT tunnel, handle
     new Promise((_, rej) => setTimeout(() => rej(new Error("tunnel socket stayed open after mid-body abort")), 2000)),
   ]);
 });
+
+
+
+test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS + IP literal) instead of CONNECT target (#36)", { timeout: 10_000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "https-proxy-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const makeCert = (prefix, cn, san) => {
+    const keyPath = path.join(dir, `${prefix}-key.pem`);
+    const certPath = path.join(dir, `${prefix}-cert.pem`);
+    const gen = spawnSync("openssl", [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+      "-keyout", keyPath, "-out", certPath, "-days", "1",
+      "-subj", `/CN=${cn}`,
+      "-addext", `subjectAltName=${san}`,
+    ], { encoding: "utf8" });
+    if (gen.status !== 0) return null;
+    return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
+  };
+
+  const proxyCert = makeCert("proxy", "localhost", "DNS:localhost,IP:127.0.0.1");
+  const targetCert = makeCert("target", "proxy-only.invalid", "DNS:proxy-only.invalid");
+  if (!proxyCert || !targetCert) {
+    t.skip("openssl unavailable");
+    return;
+  }
+
+  const target = https.createServer({ key: targetCert.key, cert: targetCert.cert }, (req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("via-https-proxy");
+  });
+  await new Promise((r) => target.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => { target.close(r); target.closeAllConnections?.(); }));
+  const targetPort = target.address().port;
+
+  const seenSnis = [];
+  const seenAuths = [];
+  const proxy = https.createServer({ key: proxyCert.key, cert: proxyCert.cert });
+  proxy.on("tlsClientError", () => {});
+  proxy.on("secureConnection", (tlsSocket) => {
+    tlsSocket.on("error", () => {});
+    seenSnis.push(tlsSocket.servername ?? null);
+  });
+  proxy.on("connect", (req, clientSocket, head) => {
+    seenAuths.push(req.headers["proxy-authorization"] || null);
+    if (req.url !== "proxy-only.invalid:443") {
+      clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      clientSocket.destroy();
+      return;
+    }
+    const upstream = net.connect(targetPort, "127.0.0.1", () => {
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on("error", () => clientSocket.destroy());
+    upstream.on("close", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstream.destroy());
+    clientSocket.on("close", () => upstream.destroy());
+  });
+  await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+  t.after(() => { proxy.closeAllConnections?.(); proxy.close(); });
+  const proxyPort = proxy.address().port;
+
+  const tlsOptions = { proxyCa: proxyCert.cert, ca: targetCert.cert, rejectUnauthorized: true };
+
+  // 1. DNS hostname https:// proxy validates proxy cert against `localhost` (not `proxy-only.invalid`)
+  const resDns = await fetchWithProxy("https://proxy-only.invalid/ok", { signal: AbortSignal.timeout(2000) }, {
+    env: { HTTPS_PROXY: `https://alice:secret@localhost:${proxyPort}` },
+    tlsOptions,
+  });
+  assert.equal(resDns.status, 200);
+  assert.equal(await resDns.text(), "via-https-proxy");
+  assert.equal(seenSnis[0], "localhost");
+  assert.equal(seenAuths[0], "Basic " + Buffer.from("alice:secret").toString("base64"));
+
+  // 2. IPv4 literal https:// proxy disables SNI (RFC 6066) while still verifying IP SAN against 127.0.0.1
+  const resIp = await fetchWithProxy("https://proxy-only.invalid/ok", { signal: AbortSignal.timeout(2000) }, {
+    env: { HTTPS_PROXY: `https://alice:secret@127.0.0.1:${proxyPort}` },
+    tlsOptions,
+  });
+  assert.equal(resIp.status, 200);
+  assert.equal(await resIp.text(), "via-https-proxy");
+  assert.equal(seenSnis[1], false, "IP literal proxy must not send SNI servername");
+
+  // 3. Proxy cert mismatch still fails closed (targetCert is NOT valid for localhost)
+  await assert.rejects(
+    () => fetchWithProxy("https://proxy-only.invalid/ok", { signal: AbortSignal.timeout(2000) }, {
+      env: { HTTPS_PROXY: `https://localhost:${proxyPort}` },
+      tlsOptions: { proxyCa: targetCert.cert, ca: targetCert.cert, rejectUnauthorized: true },
+    }),
+  );
+
+  // Trusting a certificate is not enough: it must name the HTTPS proxy too.
+  await assert.rejects(
+    () => fetchWithProxy("https://proxy-only.invalid/ok", { signal: AbortSignal.timeout(2000) }, {
+      env: { HTTPS_PROXY: `https://127.0.0.1:${targetPort}` },
+      tlsOptions: { proxyCa: targetCert.cert, ca: targetCert.cert },
+    }),
+    { code: "ERR_TLS_CERT_ALTNAME_INVALID" },
+  );
+});

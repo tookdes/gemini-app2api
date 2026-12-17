@@ -18,9 +18,11 @@ import {
   buildCanonicalPrompt,
 } from "../src/openai-contract.mjs";
 import {
+  INTERNAL_RAW_ANSWER,
   mapNativeSearchAnnotations,
   extractNativeSearchSources,
 } from "../src/gateway/native-search-citations.mjs";
+import { NativeDirectProvider } from "../src/native-provider.mjs";
 const str = (n, value) => m(n, Buffer.from(value));
 const citationMsg = ({ url, start, end, title } = {}) =>
   m(
@@ -1337,4 +1339,374 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
   assert.equal(rOver.status, 413);
   assert.equal((await rOver.json()).error.code, "NATIVE_SEARCH_PROMPT_TOO_LARGE");
   assert.equal(openCalls, opBeforeOver);
+});
+
+test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] stripping, url_citation remapping, and incremental NativeDirectProvider monotonicity", async (t) => {
+  const thoughtSummaryStatus = (text) => {
+    const buf = Buffer.from(text, "utf8");
+    return m(8, Buffer.concat([m(1, buf), m(6, m(1, buf))]));
+  };
+  const googleFinalStatus = m(8, m(2, Buffer.concat([m(1, Buffer.from("google")), v(3, 2)])));
+
+  const buildCustomFrame = ({ text, mode = 3, thinking = 1, attribution = "Used 4 Neon model", statuses = [], modelExtra = [], complete = true }) =>
+    m(
+      1003,
+      m(
+        1,
+        Buffer.concat([
+          m(1, Buffer.concat([m(1, Buffer.from("resp-29-30")), m(2, m(1, Buffer.from(text))), ...modelExtra])),
+          ...statuses,
+          m(30, Buffer.from(attribution)),
+          v(9, complete ? 1 : 0),
+          v(11, 0),
+          v(31, 0),
+          v(41, mode),
+          v(42, thinking),
+        ]),
+      ),
+    );
+
+  // 1. Unit-check 3-state citation mapper: unmappable rawAnswer falls back safely (never uses shifted raw indices)
+  const unmappableReport = {
+    lastTextFrameIndex: 1,
+    citations: [{ frameIndex: 1, link: "https://example.org/u", startIndex: 0, endIndex: 12, title: "Doc" }],
+    webSources: [],
+  };
+  Object.defineProperty(unmappableReport, INTERNAL_RAW_ANSWER, {
+    value: "Completely different raw text without matching stripped output",
+    enumerable: false,
+  });
+  // Verify non-enumerable Symbol does not copy on object spread
+  assert.equal({ ...unmappableReport }[INTERNAL_RAW_ANSWER], undefined);
+  const unmappableAnns = mapNativeSearchAnnotations("Clean final text", unmappableReport);
+  assert.deepEqual(unmappableAnns, [
+    { type: "url_citation", url: "https://example.org/u", title: "Doc", start_index: 16, end_index: 16 },
+  ]);
+
+  // 2. HTTP Gateway tests for #30 (Neon field-8 thought summary) and #29 ([span_N] stripping + citation alignment)
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "native-search-29-30-"));
+  const store = new StateStore({ directory: dir, adminPassword: "synthetic-29-30-pw" });
+  store.data.profile = { clientId: "synthetic-client", clientSecret: "synthetic-secret", scopes: [] };
+  store.data.accounts = [{ id: "acc-29-30", enabled: true, status: "ready", refreshToken: "r1", providerMode: "robin" }];
+  store.save();
+
+  let scenario = "neon_thought_only";
+  const rawSpanText = "[span_0](start_span)中文🎉 Release notes:[span_0](end_span) keep `[span_9](start_span)` and [span_1](start_span)updated API.[span_1](end_span)";
+  const expectedCleanText = "中文🎉 Release notes: keep `[span_9](start_span)` and updated API.";
+  const rawSpanBuf = Buffer.from(rawSpanText, "utf8");
+  const citeStartByte = rawSpanBuf.indexOf(Buffer.from("[span_1](start_span)", "utf8"));
+  const citeEndByte = rawSpanBuf.length;
+
+  const app = createGateway({
+    store,
+    allowFailover: false,
+    accounts: new Accounts(store, { refresh: async () => ({ accessToken: "synthetic-access", expiresInSeconds: 3600 }) }),
+    openTurn: () => {
+      if (scenario === "neon_thought_only") {
+        return {
+          cancel() {},
+          events: (async function* () {
+            yield {
+              type: "frame",
+              bytes: buildCustomFrame({
+                text: "Secret unsearched answer",
+                statuses: [thoughtSummaryStatus("Thinking through the prompt")],
+              }),
+            };
+            yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+          })(),
+        };
+      }
+      if (scenario === "neon_thought_plus_google") {
+        return {
+          cancel() {},
+          events: (async function* () {
+            yield {
+              type: "frame",
+              bytes: buildCustomFrame({
+                text: "Verified searched answer",
+                statuses: [thoughtSummaryStatus("Thinking through the prompt"), googleFinalStatus],
+              }),
+            };
+            yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+          })(),
+        };
+      }
+      if (scenario === "neon_unclassified_field8") {
+        return {
+          cancel() {},
+          events: (async function* () {
+            yield {
+              type: "frame",
+              bytes: buildCustomFrame({
+                text: "Should stay blocked",
+                statuses: [m(8, m(1, Buffer.from("Bare unknown field 8")))],
+              }),
+            };
+            yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+          })(),
+        };
+      }
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield {
+            type: "frame",
+            bytes: buildCustomFrame({
+              text: rawSpanText,
+              mode: 1,
+              thinking: 1,
+              attribution: "Used 4 Hydrogen model",
+              statuses: scenario === "plain_robin" ? [] : [googleFinalStatus],
+              modelExtra: scenario === "hydrogen_span_markers" ? [
+                citationMsg({ url: "https://example.org/release", start: citeStartByte, end: citeEndByte, title: "Release Notes" }),
+                webSourceMsg({ url: "https://example.org/release", sourceTitle: "Release Notes", forceAccount: false }),
+              ] : [],
+            }),
+          };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+  const base = await app.listen({ host: "127.0.0.1", port: 0 });
+  const key = store.createKey("synthetic");
+  t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const callApi = (api, payload) =>
+    fetch(base + (api === "chat" ? "/v1/chat/completions" : "/v1/responses"), {
+      method: "POST",
+      headers: { Authorization: "Bearer " + key.key, "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+  // #30a: benign field-8 without google invocation -> 502 NATIVE_SEARCH_NOT_OBSERVED with zero text leak (Chat & Responses, JSON & SSE)
+  scenario = "neon_thought_only";
+  for (const [api, stream] of [["chat", false], ["chat", true], ["responses", false], ["responses", true]]) {
+    const res = await callApi(api, {
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: true,
+      stream,
+      ...(api === "chat" ? { messages: [{ role: "user", content: "Rewrite this" }] } : { input: "Rewrite this" }),
+    });
+    assert.equal(res.status, 502);
+    const bodyText = await res.text();
+    assert.equal(JSON.parse(bodyText).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+    assert.doesNotMatch(bodyText, /Secret unsearched answer/);
+  }
+
+  // #30b: benign field-8 + google invocation -> 200 OK
+  scenario = "neon_thought_plus_google";
+  const okRes = await callApi("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "Search something" }],
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal((await okRes.json()).choices[0].message.content, "Verified searched answer");
+
+  // #30c: unclassified field-8 stays 502 UNSUPPORTED_NATIVE_TOOL_REPORT
+  scenario = "neon_unclassified_field8";
+  const badRes = await callApi("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "Check fail closed" }],
+  });
+  assert.equal(badRes.status, 502);
+  assert.equal((await badRes.json()).error.code, "UNSUPPORTED_NATIVE_TOOL_REPORT");
+
+  // #29: Hydrogen level 1 strips [span_N] markers cleanly and aligns url_citation offsets across Chat & Responses (JSON & SSE)
+  scenario = "hydrogen_span_markers";
+  const expectedCiteStart = expectedCleanText.indexOf("updated API.");
+  const expectedCiteEnd = expectedCleanText.length;
+
+  const chatJsonRes = await callApi("chat", {
+    model: "gemini-hydrogen",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "Summarize release notes" }],
+  });
+  assert.equal(chatJsonRes.status, 200);
+  const chatJson = await chatJsonRes.json();
+  assert.equal(chatJson.choices[0].message.content, expectedCleanText);
+  assert.deepEqual(chatJson.choices[0].message.annotations, [{
+    type: "url_citation",
+    url_citation: {
+      url: "https://example.org/release",
+      title: "Release Notes",
+      start_index: expectedCiteStart,
+      end_index: expectedCiteEnd,
+    },
+  }]);
+  assert.equal(chatJson.choices[0].message.content.slice(expectedCiteStart, expectedCiteEnd), "updated API.");
+
+  const respJsonRes = await callApi("responses", {
+    model: "gemini-hydrogen",
+    thinking_level: 1,
+    native_search: true,
+    input: "Summarize release notes",
+  });
+  assert.equal(respJsonRes.status, 200);
+  const respJson = await respJsonRes.json();
+  const respPart = respJson.output[0].content[0];
+  assert.equal(respPart.text, expectedCleanText);
+  assert.deepEqual(respPart.annotations, [{
+    type: "url_citation",
+    url: "https://example.org/release",
+    title: "Release Notes",
+    start_index: expectedCiteStart,
+    end_index: expectedCiteEnd,
+  }]);
+
+  const chatSseRes = await callApi("chat", {
+    model: "gemini-hydrogen",
+    thinking_level: 1,
+    native_search: true,
+    stream: true,
+    messages: [{ role: "user", content: "Summarize release notes" }],
+  });
+  assert.equal(chatSseRes.status, 200);
+  const chatSseText = await chatSseRes.text();
+  assert.doesNotMatch(chatSseText, /\[span_0\]/);
+  assert.doesNotMatch(chatSseText, /\[span_1\]/);
+  assert.match(chatSseText, /`\[span_9\]\(start_span\)`/);
+  assert.match(chatSseText, new RegExp(`"start_index":${expectedCiteStart},"end_index":${expectedCiteEnd}`));
+
+  const respSseRes = await callApi("responses", {
+    model: "gemini-hydrogen",
+    thinking_level: 1,
+    native_search: true,
+    stream: true,
+    input: "Summarize release notes",
+  });
+  assert.equal(respSseRes.status, 200);
+  const respSseText = await respSseRes.text();
+  assert.doesNotMatch(respSseText, /\[span_0\]/);
+  assert.doesNotMatch(respSseText, /\[span_1\]/);
+  assert.match(respSseText, /response\.output_text\.annotation\.added/);
+  assert.match(respSseText, new RegExp(`"start_index":${expectedCiteStart},"end_index":${expectedCiteEnd}`));
+
+  // The reported live reproduction lacked citation metadata. A verified tool
+  // invocation alone is sufficient to identify ordinary prose grounding spans.
+  scenario = "hydrogen_span_markers_no_citations";
+  const withoutCitations = await callApi("chat", {
+    model: "gemini-hydrogen",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "Summarize release notes" }],
+  });
+  assert.equal(withoutCitations.status, 200);
+  const searchAnswer = (await withoutCitations.json()).choices[0].message;
+  assert.equal(searchAnswer.content, expectedCleanText);
+  assert.deepEqual(searchAnswer.annotations ?? [], []);
+
+  // Identical text outside native Google Search is literal, not grounding data.
+  scenario = "plain_robin";
+  for (const [api, stream] of [["chat", false], ["chat", true], ["responses", false], ["responses", true]]) {
+    const reply = await callApi(api, {
+      model: "gemini-hydrogen", thinking_level: 1, stream,
+      ...(api === "chat" ? { messages: [{ role: "user", content: "Quote the text exactly" }] } : { input: "Quote the text exactly" }),
+    });
+    assert.equal(reply.status, 200);
+    if (!stream) {
+      const result = await reply.json();
+      assert.equal(api === "chat" ? result.choices[0].message.content : result.output[0].content[0].text, rawSpanText);
+      continue;
+    }
+    const packets = (await reply.text()).split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+    assert.equal(packets.map(packet => api === "chat" ? packet.choices[0]?.delta.content :
+      packet.type === "response.output_text.delta" ? packet.delta : "").join(""), rawSpanText);
+  }
+
+  // 2b. BOM-prefixed raw answer preserves exact byte offsets when mapping citations
+  const bomRaw = "\ufeff[span_0](start_span)abcdef";
+  const bomReport = {
+    lastTextFrameIndex: 1,
+    citations: [{ frameIndex: 1, link: "https://example.org/bom", startIndex: 23, endIndex: 26, title: "BOM Doc" }],
+    webSources: [],
+  };
+  Object.defineProperty(bomReport, INTERNAL_RAW_ANSWER, { value: bomRaw, enumerable: false });
+  const bomAnns = mapNativeSearchAnnotations("\ufeffabcdef", bomReport);
+  assert.deepEqual(bomAnns, [
+    { type: "url_citation", url: "https://example.org/bom", title: "BOM Doc", start_index: 1, end_index: 4 },
+  ]);
+
+  // 3. Structured Outputs (response_format: json_object) preserves literal [span_N] inside bare JSON strings
+  const jsonText = '{"markdown":"[span_0](start_span)Release notes[span_0](end_span)"}';
+  const structProvider = new NativeDirectProvider(
+    { getValidAccessToken: async () => "tok" },
+    {
+      openTurn: () => ({
+        cancel() {},
+        events: (async function* () {
+          yield {
+            type: "frame",
+            bytes: buildCustomFrame({
+              text: jsonText,
+              mode: 1,
+              thinking: 1,
+              attribution: "Used 4 Hydrogen model",
+              complete: true,
+            }),
+          };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        })(),
+      }),
+    },
+  );
+  const structRes = await structProvider.runTurn(
+    "acc-json",
+    {
+      model: "gemini-hydrogen",
+      thinking_level: 1,
+      response_format: { type: "json_object" },
+      messages: [{ role: "user", content: "Return JSON" }],
+    },
+    () => {},
+  );
+  assert.equal(structRes.content, jsonText);
+
+  // 4. Direct NativeDirectProvider with incrementalOutput: true streaming cumulative frames split mid-marker
+  const cumulativeSnapshots = [
+    "[span_0](sta",
+    "[span_0](start_span)Hello ",
+    "[span_0](start_span)Hello world[span_0](en",
+    "[span_0](start_span)Hello world[span_0](end_span) and `[span_1](start_span)`",
+    "[span_0](start_span)Hello world[span_0](end_span) and `[span_1](start_span)` done.",
+  ];
+  const provider = new NativeDirectProvider(
+    { getValidAccessToken: async () => "tok" },
+    {
+      openTurn: () => ({
+        cancel() {},
+        events: (async function* () {
+          for (let i = 0; i < cumulativeSnapshots.length; i++) {
+            yield {
+              type: "frame",
+              bytes: buildCustomFrame({
+                text: cumulativeSnapshots[i],
+                mode: 1,
+                thinking: 1,
+                attribution: "Used 4 Hydrogen model",
+                complete: i === cumulativeSnapshots.length - 1,
+              }),
+            };
+          }
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        })(),
+      }),
+    },
+  );
+  const deltas = [];
+  const incResult = await provider.runTurn(
+    "acc-inc",
+    { model: "gemini-hydrogen", thinking_level: 1, messages: [{ role: "user", content: "hi" }] },
+    (delta) => { if (typeof delta?.content === "string" && delta.content) deltas.push(delta.content); },
+    { incrementalOutput: true, stripGroundingSpans: true },
+  );
+  assert.equal(incResult.content, "Hello world and `[span_1](start_span)` done.");
+  assert.equal(deltas.join(""), incResult.content);
+  assert.ok(deltas.length >= 2, "expected incremental streaming deltas across frames");
 });

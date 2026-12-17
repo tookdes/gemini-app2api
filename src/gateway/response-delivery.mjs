@@ -185,6 +185,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       res.removeHeader?.('X-Gemini-Failover-Reason');
       res.removeHeader?.('X-Gemini-Recovery-Errors');
       res.removeHeader?.('X-Gemini-Prefix-Cache');
+      res.removeHeader?.('X-Gemini-Prefix-Cache-Reason');
       writeSseHeaders({ 'X-Gemini-Keepalive-Headers': '1' });
       wirePhase = 'comments_only';
       if (!res.writableNeedDrain) {

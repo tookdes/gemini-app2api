@@ -79,9 +79,10 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
       cancel() {},
     };
   };
-  const offRes = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Hi" }] });
+  const offRes = await sendChat(f, { model: "gemini-neon", store: false, messages: [{ role: "user", content: "Hi" }] });
   assert.equal(offRes.status, 200);
   assert.equal(offRes.headers.get("x-gemini-prefix-cache"), null);
+  assert.equal(offRes.headers.get("x-gemini-prefix-cache-reason"), null);
   assert.equal(seen[0].continuation, undefined);
   assert.equal(f.app.overview().prefixCache.enabled, false);
   assert.equal(f.app.overview().prefixCache.entries, 0);
@@ -132,6 +133,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   // Turn 1: buffered Chat seed
   const r1 = await sendChat(f, {
     model: "gemini-neon",
+    store: false,
     messages: [
       { role: "system", content: bigSystem },
       { role: "user", content: "First question" },
@@ -139,6 +141,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   });
   assert.equal(r1.status, 200);
   assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(r1.headers.get("x-gemini-prefix-cache-reason"), null);
   const j1 = await r1.json();
   assert.equal(j1.choices[0].message.content, "Reply #1");
   assert.equal(j1.usage.prompt_tokens_details, undefined);
@@ -149,6 +152,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   // Turn 2: buffered Chat hit (delta only, full prompt_tokens + cached_tokens > 0!)
   const r2 = await sendChat(f, {
     model: "gemini-neon",
+    store: false,
     messages: [
       { role: "system", content: bigSystem },
       { role: "user", content: "First question" },
@@ -191,6 +195,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   // Turn 4: /v1/responses non-stream hit -> input_tokens_details.cached_tokens populated!
   const r4 = await sendResponses(f, {
     model: "gemini-neon",
+    store: false,
     instructions: bigSystem,
     input: [
       { role: "user", content: "First question" },
@@ -209,6 +214,33 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   assert.ok(j4.usage.input_tokens_details?.cached_tokens > 900);
   assert.equal(f.app.overview().prefixCache.hits, 3);
   assert.ok(f.app.overview().prefixCache.savedWireBytes > 10000);
+  assert.equal(f.app.overview().prefixCache.bypasses, 0);
+
+  // A fresh Responses store:false conversation can also seed and hit on SSE.
+  const options = { model: "gemini-neon", instructions: bigSystem, store: false };
+  const user = { role: "user", content: "Fresh Responses turn" };
+  const seed = await sendResponses(f, { ...options, input: [user] });
+  assert.equal(seed.status, 200);
+  assert.equal(seed.headers.get("x-gemini-prefix-cache"), "seed");
+  const hit = await sendResponses(f, { ...options, stream: true, input: [
+    user, { role: "assistant", content: "Reply #5" }, { role: "user", content: "Continue on SSE" },
+  ] });
+  assert.equal(hit.status, 200);
+  assert.equal(hit.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.match(await hit.text(), /"cached_tokens":\s*[1-9]\d*/);
+  assert.ok(!calls[5].wireText.includes(bigSystem));
+  assert.equal(calls[5].temporaryChat, true);
+  assert.equal(calls[5].hasContinuation, true);
+
+  // The opt-in is only for the cursor. Neither endpoint may accept storage.
+  for (const response of [
+    await sendChat(f, { model: options.model, store: true, messages: [user] }),
+    await sendResponses(f, { model: options.model, store: true, input: [user] }),
+  ]) {
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, "UNSUPPORTED_STORE");
+  }
+  assert.equal(calls.length, 6);
 });
 
 test("parallel same-name prompt tools: content:null normalization, canonical arg key order, reversed call_index+name enrichment, and Tool Protocol Reminder", async (t) => {
@@ -264,6 +296,7 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
 
   const r1 = await sendChat(f, {
     model: "gemini-neon",
+    store: false,
     tools,
     messages: [{ role: "user", content: "Read alpha and beta" }],
   });
@@ -277,6 +310,7 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
   // Turn 2: Client replays content: null (vs ""), reorders JSON argument keys, and returns tool results in REVERSE order!
   const r2 = await sendChat(f, {
     model: "gemini-neon",
+    store: false,
     tools,
     messages: [
       { role: "user", content: "Read alpha and beta" },
@@ -302,6 +336,7 @@ test("parallel same-name prompt tools: content:null normalization, canonical arg
   // Turn 3: Changing tool_choice to "none" alters policy hash -> misses cleanly (Full Replay).
   const r3 = await sendChat(f, {
     model: "gemini-neon",
+    store: false,
     tools,
     tool_choice: "none",
     messages: [
@@ -394,12 +429,12 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   t.after(f.close);
   f.store.updateSettings({ prefixCacheEnabled: true });
 
-  // 1) store: false -> bypass
+  // 1) Structured output is still ineligible, including with store:false.
   f.robin.openTurn = () => ({
     events: {
       async *[Symbol.asyncIterator]() {
         yield { type: "frame", bytes: contFrame("c_bypass_1") };
-        yield { type: "frame", bytes: responseFrame("Bypassed ok", { convId: "c_bypass_1" }) };
+        yield { type: "frame", bytes: responseFrame('{"ok":true}', { convId: "c_bypass_1" }) };
         yield { type: "end", httpStatus: 200, grpcStatus: 0 };
       },
     },
@@ -408,10 +443,13 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   const bypassRes = await sendChat(f, {
     model: "gemini-neon",
     store: false,
-    messages: [{ role: "user", content: "Private no-store turn" }],
+    response_format: { type: "json_object" },
+    messages: [{ role: "user", content: "Structured no-cache turn" }],
   });
   assert.equal(bypassRes.status, 200);
   assert.equal(bypassRes.headers.get("x-gemini-prefix-cache"), "bypass");
+  assert.equal(bypassRes.headers.get("x-gemini-prefix-cache-reason"), "response_format");
+  assert.equal(f.app.overview().prefixCache.bypasses, 1);
   assert.equal(f.app.overview().prefixCache.entries, 0);
 
   // 2) convId mismatch between 1014 and 1003 -> fail-closed non-commit (P1-4)
@@ -927,4 +965,153 @@ test("prefix cache hits across tool-call replay when client strips underscores f
     ],
   });
   assert.equal(aliasCollisionPlan.eligible, false);
+});
+
+test("the continuation planner exposes only fixed bypass reasons", () => {
+  const bypassCases = [
+    [null, "invalid_request"],
+    [{ model: "gemini-neon", messages: [] }, "invalid_request"],
+    [{ model: "gemini-neon", native_search: true, messages: [{ role: "user", content: "q" }] }, "native_search"],
+    [{ model: "gemini-neon", native_youtube: true, messages: [{ role: "user", content: "q" }] }, "native_youtube"],
+    [{ model: "gemini-neon", response_format: { type: "json_object" }, messages: [{ role: "user", content: "q" }] }, "response_format"],
+    [{ model: "gemini-auto", messages: [{ role: "user", content: "q" }] }, "unsupported_model"],
+    [{ model: "gemini-neon", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }] }, "media"],
+    [{ model: "gemini-neon", messages: [{ role: "user", content: "a" }, { role: "assistant", content: "b" }] }, "trailing_assistant"],
+    [{
+      model: "gemini-neon",
+      messages: [
+        { role: "user", content: "collide" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "call_0123456789abcdef01234567", type: "function", function: { name: "f", arguments: "{}" } },
+            { id: "call0123456789abcdef01234567", type: "function", function: { name: "f", arguments: "{}" } },
+          ],
+        },
+        { role: "user", content: "next" },
+      ],
+    }, "tool_id_collision"],
+  ];
+  for (const [input, expectedReason] of bypassCases) {
+    const plan = buildContinuationPlan(input);
+    assert.equal(plan.eligible, false);
+    assert.equal(plan.bypassReason, expectedReason);
+  }
+  const eligiblePlan = buildContinuationPlan({ model: "gemini-neon", messages: [{ role: "user", content: "ok" }] });
+  assert.equal(eligiblePlan.eligible, true);
+  assert.equal(eligiblePlan.bypassReason, null);
+});
+
+test("resumable SSE early keepalive headers strip tentative prefix-cache and attempt headers (#48 P2-1)", async (t) => {
+  const f = await fixture({
+    accountCount: 1,
+    allowAutomaticRecovery: true,
+    keepaliveHeadersDelayMs: 25,
+  });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  const gate = gateControl();
+  t.after(() => gate.release());
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        await gate.promise;
+        yield { type: "frame", bytes: responseFrame('{"ok":true}', { convId: "c_ka_1" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+
+  const res = await sendChat(
+    f,
+    {
+      model: "gemini-neon",
+      stream: true,
+      response_format: { type: "json_object" },
+      messages: [{ role: "user", content: "Delayed structured SSE" }],
+    },
+    { "x-session-id": "resumable-keepalive-48" },
+  );
+  gate.release();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("x-gemini-keepalive-headers"), "1");
+  assert.equal(res.headers.get("x-gemini-prefix-cache"), null);
+  assert.equal(res.headers.get("x-gemini-prefix-cache-reason"), null);
+  assert.equal(res.headers.get("x-gemini-provider-attempts"), null);
+  assert.equal(res.headers.get("x-gemini-failover-count"), null);
+  const wire = await res.text();
+  const recorded = f.app.overview().requests.find(row => row.id === res.headers.get("x-request-id"));
+  assert.equal(recorded?.prefixCacheStatus, "bypass");
+  assert.equal(recorded?.prefixCacheBypassReason, "response_format");
+  assert.match(wire, /\\"ok\\":true/);
+});
+
+test("Web Agent and Native Tasks never claim an ordinary Robin prefix hit or discounted tokens", async (t) => {
+  for (const path of ["web-agent", "robin-task"]) {
+    let phase = "ordinary";
+    const alternate = async (_id, body, _onDelta, ctx) => {
+      if (path === "robin-task") {
+        ctx.onTaskPhase("start");
+        if (phase === "fallback") {
+          ctx.onTaskPhase("fallback");
+          throw Object.assign(new Error("fixture task unavailable"), { nativeTaskFallbackSafe: true });
+        }
+        ctx.onTaskPhase("finish");
+      }
+      return { id: "chatcmpl-alternate", model: body.model, created: 1, content: "Alternate reply",
+        calls: [], providerMode: path, continued: true };
+    };
+    const f = await fixture({ accountCount: 1,
+      nativeTaskBridge: { canHandle: () => path === "robin-task" && phase !== "ordinary", runTurn: alternate },
+    });
+    t.after(f.close);
+    f.store.updateSettings({ prefixCacheEnabled: true });
+    // Both transports share the same API contract/account; only the mock transport changes.
+    const modeFor = f.app.provider.modeFor.bind(f.app.provider);
+    f.app.provider.modeFor = (...args) => path === "web-agent" && phase === "alternate" ? path : modeFor(...args);
+    f.app.provider.web.runTurn = alternate;
+    f.robin.openTurn = () => ({
+      events: (async function* () {
+        yield { type: "frame", bytes: contFrame("c_transport") };
+        yield { type: "frame", bytes: responseFrame("Ordinary reply", { convId: "c_transport" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      })(), cancel() {},
+    });
+    const body = { model: "gemini-neon", store: false };
+    const history = [{ role: "user", content: "Prefix: " + "A".repeat(800) }];
+    const first = await sendChat(f, { ...body, messages: history });
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get("x-gemini-prefix-cache"), "seed");
+    phase = "alternate";
+    const second = await sendChat(f, { ...body, messages: [
+      ...history, { role: "assistant", content: "Ordinary reply" }, { role: "user", content: "Follow up" },
+    ] });
+    const data = await second.json();
+    assert.equal(second.status, 200, JSON.stringify(data));
+    assert.equal(second.headers.get("x-gemini-provider-mode"), path);
+    assert.equal(second.headers.get("x-gemini-prefix-cache"), null, path);
+    assert.equal(second.headers.get("x-gemini-prefix-cache-reason"), null);
+    assert.equal(data.usage.prompt_tokens_details?.cached_tokens ?? 0, 0);
+    const row = f.app.overview().requests[0];
+    assert.equal(row.providerMode, path);
+    assert.equal(row.continued, true);
+    assert.equal(row.prefixCacheStatus, undefined);
+    assert.equal(f.app.overview().prefixCache.savedWireBytes, 0);
+    assert.equal(f.app.overview().prefixCache.hits, 0);
+    assert.equal(f.app.overview().prefixCache.misses, 0);
+
+    // The alternate transport did not advance the old Robin conversation.
+    // Ordinary Robin (including a safe Task fallback) can still use its head.
+    phase = path === "robin-task" ? "fallback" : "ordinary";
+    const back = await sendChat(f, { ...body, messages: [
+      ...history, { role: "assistant", content: "Ordinary reply" }, { role: "user", content: "Back on Robin" },
+    ] });
+    assert.equal(back.status, 200);
+    assert.equal(back.headers.get("x-gemini-prefix-cache"), "hit");
+    assert.ok((await back.json()).usage.prompt_tokens_details?.cached_tokens > 0);
+    assert.equal(f.app.overview().prefixCache.hits, 1);
+  }
 });

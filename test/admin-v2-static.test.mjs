@@ -1033,6 +1033,10 @@ test('request exports distinguish Task resumption, failed handoffs and prefix hi
   const row = { providerMode: 'robin-task', taskPhase: 'handoff', taskResumeAttempted: true, continued: true };
   assert.deepEqual(plain(requestMetadata({ ...row, callId: 'private', body: 'secret' })), row);
   assert.deepEqual(plain(requestMetadata({ providerMode: 'https://private', taskPhase: 'secret', taskResumeAttempted: 'true', prefixCacheStatus: 'token' })), {});
+  const bypass = { prefixCacheStatus: 'bypass', prefixCacheBypassReason: 'response_format' };
+  assert.deepEqual(plain(requestMetadata(bypass)), bypass);
+  assert.deepEqual(plain(requestMetadata({ ...bypass, prefixCacheBypassReason: 'private user text' })), { prefixCacheStatus: 'bypass' });
+  assert.deepEqual(plain(requestMetadata({ ...bypass, prefixCacheStatus: 'hit' })), { prefixCacheStatus: 'hit' });
   const failedWrite = { ...row, taskPhase: 'writing', taskResultQueued: false, continued: false };
   assert.deepEqual(plain(requestMetadata(failedWrite)), failedWrite);
   for (const nativeEvidence of [

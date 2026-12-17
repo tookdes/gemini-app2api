@@ -63,16 +63,20 @@ function hashContinuationPrefix(policyHash, normalizedMessages) {
  * continuation prefix caching (`temporaryChat: true`, Gateway Only).
  */
 export function buildContinuationPlan(body, { compiledPolicy } = {}) {
-  const ineligible = { eligible: false, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null };
-  if (!body || typeof body !== "object") return ineligible;
-  if (body.store === false || body.native_search || body.native_youtube || body.response_format) return ineligible;
+  const ineligible = (bypassReason) => ({ eligible: false, bypassReason, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null });
+  if (!body || typeof body !== "object") return ineligible("invalid_request");
+  // store:false prohibits retrievable API responses. With explicit gateway opt-in,
+  // it does not prohibit bounded temporaryChat:true continuation cursors in RAM.
+  if (body.native_search) return ineligible("native_search");
+  if (body.native_youtube) return ineligible("native_youtube");
+  if (body.response_format) return ineligible("response_format");
   const resolvedModel = canonicalModel(body.model);
-  if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return ineligible;
-  if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible;
+  if (resolvedModel === "gemini-auto" || !NATIVE_MODELS.includes(resolvedModel)) return ineligible("unsupported_model");
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return ineligible("invalid_request");
   const seenNormalizedCallIds = new Map();
   for (const msg of body.messages) {
     if (Array.isArray(msg?.content)) {
-      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url")) return ineligible;
+      if (msg.content.some((part) => part?.type === "image_url" || part?.type === "input_image" || part?.type === "input_audio" || part?.type === "video_url")) return ineligible("media");
     }
     if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
       for (const call of msg.tool_calls) {
@@ -80,13 +84,13 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
         if (typeof rawId !== "string") continue;
         const normId = normalizeToolCallIdForPrefixKey(rawId);
         const prior = seenNormalizedCallIds.get(normId);
-        if (prior !== undefined && prior !== rawId) return ineligible;
+        if (prior !== undefined && prior !== rawId) return ineligible("tool_id_collision");
         seenNormalizedCallIds.set(normId, rawId);
       }
     }
   }
   const built = body[CANONICAL_BUILT] ?? null;
-  if (built?.images?.length > 0) return ineligible;
+  if (built?.images?.length > 0) return ineligible("media");
 
   let lastAssistantIdx = -1;
   for (let i = body.messages.length - 1; i >= 0; i--) {
@@ -95,7 +99,7 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
       break;
     }
   }
-  if (lastAssistantIdx === body.messages.length - 1) return ineligible;
+  if (lastAssistantIdx === body.messages.length - 1) return ineligible("trailing_assistant");
 
   const policy = isCompiledToolPolicy(compiledPolicy)
     ? compiledPolicy
@@ -160,6 +164,7 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
 
   return {
     eligible: true,
+    bypassReason: null,
     canHit,
     canSeed: true,
     lastAssistantIdx,
@@ -316,7 +321,6 @@ export class ContinuationCache {
    */
   acquireLease({ owner, partition, prefixHash, availableAccountIds }) {
     if (!owner || !prefixHash) {
-      this.#misses++;
       return null;
     }
     const now = this.now();
@@ -324,22 +328,18 @@ export class ContinuationCache {
     const key = this.#hmac(owner, partition, prefixHash);
     const entry = this.#byKey.get(key);
     if (!entry) {
-      this.#misses++;
       return null;
     }
     if (entry.leased) {
       // Concurrent fork on the same prefix: miss immediately, zero lock wait.
-      this.#misses++;
       return null;
     }
     if (this.#isExpired(entry, now)) {
       this.#deleteEntry(entry, true);
-      this.#misses++;
       return null;
     }
     if (availableAccountIds && !availableAccountIds.has(entry.accountId)) {
       // Bound account is busy/disabled/excluded -> failover via Full Replay without blocking.
-      this.#misses++;
       return null;
     }
 
@@ -347,7 +347,6 @@ export class ContinuationCache {
     entry.generation++;
     const generation = entry.generation;
     const leaseGuard = this.captureGuard(owner, entry.accountId);
-    this.#hits++;
 
     let finished = false;
     return {
@@ -472,8 +471,12 @@ export class ContinuationCache {
     this.#fallbacks++;
   }
 
-  recordBypass() {
-    this.#bypasses++;
+  // Account selection can hand a provisional lookup to Web Agent or Native
+  // Tasks. Count only the final Robin path, not a lease that went unused.
+  recordLookupResult(status, continued) {
+    if (status === "hit" && continued) this.#hits++;
+    else if (status === "miss") this.#misses++;
+    else if (status === "bypass") this.#bypasses++;
   }
 
   recordSavedWireBytes(bytes) {

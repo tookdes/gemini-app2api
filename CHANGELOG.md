@@ -2,6 +2,14 @@
 
 Release notes for Gemini App2API.
 
+## Unreleased (fork)
+
+- Suppress keepalive PINGs on active HTTP/2 streams, respect `GATEWAY_HTTP2_PING_INTERVAL_MS` in native and Compose deployments, and distinguish session GOAWAY from per-stream resets ([769309d](https://github.com/ShawTim/gemini-app2api/commit/769309d)).
+- Keep HTTP MCP calls separate from a chat session even when the caller forwards chat affinity headers ([upstream 4fb896e](https://github.com/ShawTim/gemini-app2api/commit/4fb896e)).
+- Keep the gateway responsive while verifying an admin password, with independent bounded login-attempt budgets ([61e6d75](https://github.com/ShawTim/gemini-app2api/commit/61e6d75)).
+- Distinguish OAuth transport, timeout, and token errors without disclosing raw upstream messages; respect the scopes actually granted on refresh and handle bare IPv6 addresses in `NO_PROXY` ([f85dfca](https://github.com/ShawTim/gemini-app2api/commit/f85dfca), [80c95f1](https://github.com/ShawTim/gemini-app2api/commit/80c95f1), [9746313](https://github.com/ShawTim/gemini-app2api/commit/9746313)).
+- Show the current usage window before the weekly one in both API snapshots and the admin UI, preserving provider labels and timestamps. Disabled accounts no longer count toward the MCP active pool quota summary ([1ded5d4](https://github.com/ShawTim/gemini-app2api/commit/1ded5d4), [59d4c0e](https://github.com/ShawTim/gemini-app2api/commit/59d4c0e)).
+
 ## 1.14.3 — 2026-12-13
 
 ### Native `image/gif` Pass-Through with Bounded GIF87a/GIF89a Structural Validation (Fixes #28) (`pi-gemini-app@0.1.25`, `openclaw-gemini-app@0.1.21`, `opencode-gemini-app@0.1.17`, `mcp-gemini-app@0.1.16`, `gemini-app-cli@0.1.10`)

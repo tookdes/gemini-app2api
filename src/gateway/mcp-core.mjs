@@ -465,12 +465,16 @@ export function createCaptureResponse() {
 /** Sanitized pool-level quota summary for Gateway POST /mcp (never exposes emails, labels, tokens, or account IDs). */
 export function formatGatewayPoolQuotaSummary({ overviewData, accountsList = [] } = {}) {
   const avail = overviewData?.availability || {};
+  const enabledAccounts = (Array.isArray(accountsList) ? accountsList : []).filter(
+    acc => acc && typeof acc === 'object' && acc.enabled !== false &&
+      !(typeof acc.status === 'string' && acc.status.trim().toLowerCase() === 'disabled'),
+  );
   const tierCounts = new Map();
   let remainingKnown = 0;
   let remainingSum = 0;
   let snapshotCount = 0;
   let usageRowsAccountCount = 0;
-  for (const acc of accountsList) {
+  for (const acc of enabledAccounts) {
     const tier = acc?.subscription?.tier || 'unknown';
     tierCounts.set(tier, (tierCounts.get(tier) || 0) + 1);
     const q = acc?.quota;
@@ -488,7 +492,7 @@ export function formatGatewayPoolQuotaSummary({ overviewData, accountsList = [] 
   const lines = [
     `Gemini App2API Pool Status (v${overviewData?.version || 'unknown'})`,
     `- Ready: ${overviewData?.ready ? 'yes' : 'no'}`,
-    `- Eligible accounts: ${avail.eligibleAccounts ?? 0} / ${accountsList.length} total (${avail.verifiedAccounts ?? 0} verified)`,
+    `- Eligible accounts: ${avail.eligibleAccounts ?? 0} / ${enabledAccounts.length} total (${avail.verifiedAccounts ?? 0} verified)`,
   ];
   if (tierCounts.size) {
     const tiers = [...tierCounts.entries()]

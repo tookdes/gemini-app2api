@@ -3,6 +3,8 @@ import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.mjs';
 import { NATIVE_MODELS } from '../openai-contract.mjs';
 const bounded = (value, min, max) =>
   Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
+// Fixed protocol reason strings only; arbitrary GOAWAY opaque data is never retained.
+export const KNOWN_GOAWAY_REASONS = new Set(['too_many_pings']);
 const TOOL_PROTOCOL_REASONS = new Set([
   'opening_fence',
   'closing_fence',
@@ -96,6 +98,11 @@ export function safeNativeEvidence(value) {
   const upstreamMessage = sanitizeUpstreamMessage(value.upstreamMessage);
   const http2ResetCode = bounded(value.http2ResetCode, 1, 0xffffffff);
   const streamCloseCode = bounded(value.streamCloseCode, 1, 0xffffffff);
+  // Session-level GOAWAY vs stream-level reset provenance plus keepalive timing.
+  const http2GoawayCode = bounded(value.http2GoawayCode, 0, 0xffffffff);
+  const pingSentCount = bounded(value.pingSentCount, 0, 1_000_000);
+  const lastApplicationDataAgoMs = bounded(value.lastApplicationDataAgoMs, 0, 86_400_000);
+  const transportElapsedMs = bounded(value.transportElapsedMs, 0, 86_400_000);
   const fallback = bounded(value.fallback, 0, 1);
   const downgradeReason = bounded(value.downgradeReason, 0, 0x7fffffff);
   const toolProtocolReason = TOOL_PROTOCOL_REASONS.has(value.toolProtocolReason) ? value.toolProtocolReason : null;
@@ -143,6 +150,12 @@ export function safeNativeEvidence(value) {
       .filter(key => typeof value[key] === 'boolean').map(key => [key, value[key]])),
     ...(upstreamMessage ? { upstreamMessage } : {}),
     ...(http2ResetCode !== null ? { http2ResetCode } : {}),
+    ...(http2GoawayCode !== null ? { http2GoawayCode } : {}),
+    ...(value.http2GoawayReason && KNOWN_GOAWAY_REASONS.has(value.http2GoawayReason) ? { http2GoawayReason: value.http2GoawayReason } : {}),
+    ...(['session', 'stream', 'connection'].includes(value.http2FailureScope) ? { http2FailureScope: value.http2FailureScope } : {}),
+    ...(pingSentCount !== null ? { pingSentCount } : {}),
+    ...(lastApplicationDataAgoMs !== null ? { lastApplicationDataAgoMs } : {}),
+    ...(transportElapsedMs !== null ? { transportElapsedMs } : {}),
     ...(typeof value.connectionEndObserved === 'boolean' ? { connectionEndObserved: value.connectionEndObserved } : {}),
     ...(streamCloseCode !== null ? { streamCloseCode } : {}),
   };

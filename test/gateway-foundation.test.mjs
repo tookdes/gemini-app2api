@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { StateStore, DEFAULT_OAUTH_PROFILE, defaults } from "../src/gateway/state.mjs";
-import { Security } from "../src/gateway/security.mjs";
+import { Security, LOGIN_MAX_ATTEMPTS, LOGIN_MAX_TRACKED_ADDRESSES } from "../src/gateway/security.mjs";
 import { Accounts } from "../src/gateway/accounts.mjs";
 import { AccountPool } from "../src/gateway/pool.mjs";
 const root = () =>
@@ -30,7 +30,7 @@ const syntheticProfile = {
   scopes: ["https://www.googleapis.com/auth/assistant"],
 };
 
-test("new state is private, atomic, idempotent; old config never read", (t) => {
+test("new state is private, atomic, idempotent; old config never read", async (t) => {
   const s = storeFor(t);
   assert.equal(fs.statSync(s.file).mode & 0o777, 0o600);
   assert.equal(fs.statSync(s.directory).mode & 0o777, 0o700);
@@ -42,21 +42,21 @@ test("new state is private, atomic, idempotent; old config never read", (t) => {
   });
   assert.deepEqual(fs.readFileSync(s.file), before);
   assert.equal(again.settings().maxConcurrent, 4);
-  assert.equal(again.verifyPassword("fixture-password-not-real"), true);
-  assert.equal(again.verifyPassword("not-the-original-password"), false);
+  assert.equal(await again.verifyPassword("fixture-password-not-real"), true);
+  assert.equal(await again.verifyPassword("not-the-original-password"), false);
   assert.throws(
     () => s.updateSettings({ host: "0.0.0.0" }),
     (e) => e.code === "UNSUPPORTED_SETTING",
   );
   assert.throws(() => s.updateSettings({ maxConcurrent: 0 }));
 });
-test("missing admin password creates local state without a generated default credential", (t) => {
+test("missing admin password creates local state without a generated default credential", async (t) => {
   const d = root();
   t.after(() => fs.rmSync(d, { recursive: true, force: true }));
   const store = new StateStore({directory:d, adminPassword:""});
   assert.equal(store.data.admin, null);
   assert.equal(store.runtimeAdminRequired, false);
-  assert.equal(store.verifyPassword("any-default-password"), false);
+  assert.equal(await store.verifyPassword("any-default-password"), false);
   assert.equal(fs.existsSync(path.join(d,"state.json")), true);
 });
 test("state rejects symlink/hardlink and unsafe permissions", (t) => {
@@ -127,11 +127,11 @@ test("API keys are copyable from local 0600 state via revealKey, hashed for look
   assert.equal(listed[1].preview, null);
   assert.doesNotMatch(JSON.stringify(listed), /"hash"|"key"/);
 });
-test("admin cookie csrf origin logout expiry and throttling", (t) => {
+test("admin cookie csrf origin logout expiry and throttling", async (t) => {
   const s = storeFor(t);
   let now = 1000;
   const auth = new Security(s, { now: () => now });
-  const login = auth.login("fixture-password-not-real", "fixture-ip");
+  const login = await auth.login("fixture-password-not-real", "fixture-ip");
   const req = {
     headers: {
       cookie: auth.cookie(login.token).split(";")[0],
@@ -159,13 +159,112 @@ test("admin cookie csrf origin logout expiry and throttling", (t) => {
   auth.logout(auth.requireAdmin(req));
   assert.equal(auth.session(req), null);
   for (let i = 0; i < 8; i++)
-    assert.throws(() => auth.login("wrong", "attacker"));
-  assert.throws(
+    await assert.rejects(() => auth.login("wrong", "attacker"));
+  await assert.rejects(
     () => auth.login("fixture-password-not-real", "attacker"),
     (e) => e.code === "LOGIN_RATE_LIMITED",
   );
   now += 61000;
-  assert.ok(auth.login("fixture-password-not-real", "attacker"));
+  assert.ok(await auth.login("fixture-password-not-real", "attacker"));
+});
+// Stubbed store: hundreds of failures through the real store would spend the whole
+// test in scrypt and test nothing about the throttle state machine.
+const failingLoginStore = {
+  runtimeAdminRequired: true,
+  verifyRuntimePassword: async (value) => value === "fixture-password-not-real",
+};
+const floodFailingLogins = async (auth, prefix, count) => {
+  for (let i = 0; i < count; i++)
+    await assert.rejects(() => auth.login("wrong", `${prefix}-${i}`), {
+      code: "INVALID_ADMIN_LOGIN",
+    });
+};
+test("saturated login attempt tracking never locks out an unrelated address", async () => {
+  let now = 1000;
+  const auth = new Security(failingLoginStore, { now: () => now });
+  const cap = LOGIN_MAX_TRACKED_ADDRESSES;
+
+  await floodFailingLogins(auth, "attacker", cap * 2);
+  assert.ok(auth.attempts.size <= cap);
+  // The table is saturated, yet neither a new address nor the correct password is refused.
+  assert.ok((await auth.login("fixture-password-not-real", "legit-admin")).token);
+
+  // Interleave the flood so the counter only survives when eviction follows the
+  // most recent failure: cap/2 new addresses between the halves, cap/2 after the
+  // 8th failure. A first-sight (FIFO) table drops it right at the last insert.
+  for (let i = 0; i < 4; i++)
+    await assert.rejects(() => auth.login("wrong", "sustained"), {
+      code: "INVALID_ADMIN_LOGIN",
+    });
+  await floodFailingLogins(auth, "between", Math.floor(cap / 2));
+  for (let i = 0; i < 4; i++)
+    await assert.rejects(() => auth.login("wrong", "sustained"), {
+      code: "INVALID_ADMIN_LOGIN",
+    });
+  await floodFailingLogins(auth, "after", Math.floor(cap / 2));
+  assert.equal(auth.attempts.get("sustained")?.count, 8);
+  // ...while the per-address budget stays enforced for an address that keeps failing.
+  await assert.rejects(() => auth.login("wrong", "sustained"), { code: "LOGIN_RATE_LIMITED" });
+  await assert.rejects(() => auth.login("fixture-password-not-real", "sustained"), {
+    code: "LOGIN_RATE_LIMITED",
+  });
+  // The tracking window still expires on its own.
+  now += 60001;
+  assert.ok((await auth.login("fixture-password-not-real", "sustained")).token);
+});
+test("concurrent admin login guesses share one per-address budget", async () => {
+  let derivations = 0;
+  let release;
+  const barrier = new Promise((resolve) => { release = resolve; });
+  const auth = new Security(
+    {
+      runtimeAdminRequired: true,
+      // Parks every call inside the derivation until the barrier lifts, so the
+      // remaining guesses arrive while the first ones are still in flight.
+      verifyRuntimePassword: async () => {
+        derivations++;
+        await barrier;
+        return false;
+      },
+    },
+    { now: () => 1000 },
+  );
+
+  const results = Promise.allSettled(
+    Array.from({ length: 20 }, () => auth.login("wrong", "1.2.3.4")),
+  );
+  // The budget is reserved synchronously: 12 guesses never start a derivation.
+  assert.equal(derivations, LOGIN_MAX_ATTEMPTS);
+  assert.equal(auth.attempts.get("1.2.3.4")?.count, LOGIN_MAX_ATTEMPTS);
+  release();
+  const codes = (await results).map((settled) => settled.reason.code);
+  assert.equal(codes.filter((c) => c === "INVALID_ADMIN_LOGIN").length, LOGIN_MAX_ATTEMPTS);
+  assert.equal(
+    codes.filter((c) => c === "LOGIN_RATE_LIMITED").length,
+    20 - LOGIN_MAX_ATTEMPTS,
+  );
+  assert.equal(auth.attempts.get("1.2.3.4")?.count, LOGIN_MAX_ATTEMPTS);
+});
+test("a throttled address keeps its login budget while it keeps hammering", async () => {
+  let now = 1000;
+  const auth = new Security(failingLoginStore, { now: () => now });
+  const cap = LOGIN_MAX_TRACKED_ADDRESSES;
+  for (let i = 0; i < 8; i++)
+    await assert.rejects(() => auth.login("wrong", "sustained"), {
+      code: "INVALID_ADMIN_LOGIN",
+    });
+  assert.equal(auth.attempts.size, 1);
+  await floodFailingLogins(auth, "noise", Math.floor(cap / 2));
+  // A throttled hit is still the most recent failure, so it must refresh eviction order.
+  await assert.rejects(() => auth.login("wrong", "sustained"), { code: "LOGIN_RATE_LIMITED" });
+  await floodFailingLogins(auth, "noise-2", Math.floor(cap / 2));
+  assert.equal(auth.attempts.get("sustained")?.count, 8);
+  await assert.rejects(() => auth.login("wrong", "sustained"), { code: "LOGIN_RATE_LIMITED" });
+  await assert.rejects(() => auth.login("fixture-password-not-real", "sustained"), {
+    code: "LOGIN_RATE_LIMITED",
+  });
+  now += 60001;
+  assert.ok((await auth.login("fixture-password-not-real", "sustained")).token);
 });
 test("account refresh is deduplicated and secrets never appear in public list", async (t) => {
   const s = storeFor(t);
@@ -476,27 +575,27 @@ test("sticky TTL/capacity eviction and in-flight capacity never attach old routi
   assert.equal(p.sessions.size, 1);
 });
 
-test("valid admin logins do not self-lockout, reset prior failed counts, and session() skips stale duplicate cookies", (t) => {
+test("valid admin logins do not self-lockout, reset prior failed counts, and session() skips stale duplicate cookies", async (t) => {
   const s = storeFor(t);
   let now = 5000;
   const auth = new Security(s, { now: () => now });
   for (let i = 0; i < 12; i++) {
-    const res = auth.login("fixture-password-not-real", "legit-admin");
+    const res = await auth.login("fixture-password-not-real", "legit-admin");
     assert.ok(res.token);
   }
   assert.equal(auth.attempts.has("legit-admin"), false);
 
   for (let i = 0; i < 7; i++) {
-    assert.throws(() => auth.login("wrong-password", "mixed-ip"), { code: "INVALID_ADMIN_LOGIN" });
+    await assert.rejects(() => auth.login("wrong-password", "mixed-ip"), { code: "INVALID_ADMIN_LOGIN" });
   }
   assert.equal(auth.attempts.get("mixed-ip")?.count, 7);
-  const valid = auth.login("fixture-password-not-real", "mixed-ip");
+  const valid = await auth.login("fixture-password-not-real", "mixed-ip");
   assert.equal(auth.attempts.has("mixed-ip"), false);
   for (let i = 0; i < 7; i++) {
-    assert.throws(() => auth.login("wrong-password", "mixed-ip"), { code: "INVALID_ADMIN_LOGIN" });
+    await assert.rejects(() => auth.login("wrong-password", "mixed-ip"), { code: "INVALID_ADMIN_LOGIN" });
   }
-  assert.throws(() => auth.login("wrong-password", "mixed-ip"), { code: "INVALID_ADMIN_LOGIN" });
-  assert.throws(() => auth.login("fixture-password-not-real", "mixed-ip"), { code: "LOGIN_RATE_LIMITED" });
+  await assert.rejects(() => auth.login("wrong-password", "mixed-ip"), { code: "INVALID_ADMIN_LOGIN" });
+  await assert.rejects(() => auth.login("fixture-password-not-real", "mixed-ip"), { code: "LOGIN_RATE_LIMITED" });
 
   const validCookie = auth.cookie(valid.token).split(";")[0];
   const resolved = auth.session({

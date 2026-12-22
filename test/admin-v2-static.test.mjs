@@ -39,7 +39,7 @@ function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected netwo
     window: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} }, fetch: fetchImpl,
   };
   const context = vm.createContext(sandbox);
-  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, continuationLabel, setAccountProviderMode, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession };', context, { timeout: 2000 });
+  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, continuationLabel, setAccountProviderMode, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession, upstreamErrorView };', context, { timeout: 2000 });
   return { ...sandbox.subject, nodesById, createdTexts, location: sandbox.location };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -890,6 +890,40 @@ test('overviewModelTelemetry and accountModelTelemetryView render bilingual meta
   assert.match(zhJoined, /僅統計中繼資料 · 零提示詞日誌/);
   assert.match(zhJoined, /各模型流量與錯誤分佈/);
   assert.match(zhJoined, /軟錯誤/);
+});
+
+test("upstream error evidence shows GOAWAY provenance without an undefined reset code", () => {
+  const f = fixture();
+  f.S.lang = "en";
+  // Session GOAWAY(0) draining past our stream: no RST_STREAM code exists at all.
+  f.createdTexts.length = 0;
+  f.upstreamErrorView({ upstreamHttpStatus: 200, grpcStatus: null, http2GoawayCode: 0, http2FailureScope: "session" }, 502);
+  const goawayOnly = f.createdTexts.join("\n");
+  assert.match(goawayOnly, /HTTP\/2 GOAWAY 0/);
+  assert.doesNotMatch(goawayOnly, /undefined/);
+  assert.match(goawayOnly, /Session-level GOAWAY/);
+
+  // Bare stream reset keeps the existing RST_STREAM contract and DOM hook.
+  f.createdTexts.length = 0;
+  f.upstreamErrorView({ upstreamHttpStatus: 200, grpcStatus: null, http2ResetCode: 11, http2FailureScope: "stream" }, 502);
+  const streamReset = f.createdTexts.join("\n");
+  assert.match(streamReset, /HTTP\/2 RST_STREAM 11/);
+  assert.doesNotMatch(streamReset, /GOAWAY/);
+
+  // A prior graceful GOAWAY is not the cause of a later stream reset.
+  f.createdTexts.length = 0;
+  f.upstreamErrorView({ upstreamHttpStatus: 200, http2GoawayCode: 0, http2ResetCode: 8, http2FailureScope: "stream" }, 502);
+  assert.match(f.createdTexts.join("\n"), /HTTP\/2 RST_STREAM 8/);
+  assert.doesNotMatch(f.createdTexts.join("\n"), /HTTP\/2 GOAWAY 0/);
+
+  // Session GOAWAY with a reset code prefers the session-level provenance.
+  f.createdTexts.length = 0;
+  f.upstreamErrorView({ upstreamHttpStatus: 200, grpcStatus: null, http2ResetCode: 11, http2GoawayCode: 11, http2GoawayReason: "too_many_pings", http2FailureScope: "session", pingSentCount: 23, lastApplicationDataAgoMs: 58000, transportElapsedMs: 345000 }, 502);
+  const session = f.createdTexts.join("\n");
+  assert.match(session, /HTTP\/2 GOAWAY 11/);
+  assert.doesNotMatch(session, /RST_STREAM/);
+  assert.match(session, /23/);
+  assert.match(session, /too_many_pings/);
 });
 
 test('versionTag reads overview.version dynamically without stale hardcoded fallback', () => {

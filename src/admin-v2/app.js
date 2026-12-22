@@ -272,6 +272,16 @@ function safeError(error) {
     INVALID_LOGIN_STATE: L('This callback URL does not match the current sign-in flow. Copy the redirect URL from the latest Google sign-in tab and try again.', '此回呼網址與目前的登入流程不符，請複製最新 Google 登入分頁的重新導向網址再試。', '此回调网址与当前的登录流程不符，请复制最新 Google 登录标签页的重定向网址再试。'),
     LOGIN_ALREADY_USED: L('This sign-in flow has already received a callback. Checking completion status now.', '此登入流程已收到回呼，正在確認完成狀態。', '此登录流程已收到回调，正在确认完成状态。'),
     LOGIN_DECLINED: L('Google sign-in was declined or cancelled in the authorization tab.', 'Google 登入已在授權分頁中被拒絕或取消。', 'Google 登录已在授权标签页中被拒绝或取消。'),
+    OAUTH_ACCESS_DENIED: L('Google rejected authorization for this account or OAuth client. Check account eligibility and Google policies.', 'Google 拒絕了此帳戶或 OAuth 用戶端的授權。請檢查帳戶資格及 Google 政策設定。', 'Google 拒绝了此账号或 OAuth 客户端的授权。请检查账号资格及 Google 政策设置。'),
+    OAUTH_INVALID_GRANT: L('The Google authorization code was rejected or expired. Start sign-in again.', 'Google 授權碼已被拒絕或已過期，請重新開始登入。', 'Google 授权码已被拒绝或已过期，请重新开始登录。'),
+    OAUTH_INVALID_CLIENT: L('The OAuth client configuration was rejected by Google.', 'OAuth 用戶端設定被 Google 拒絕。', 'OAuth 客户端配置被 Google 拒绝。'),
+    OAUTH_UNAUTHORIZED_CLIENT: L('This OAuth client is not authorized for the requested sign-in flow.', '此 OAuth 用戶端未獲授權執行此登入流程。', '此 OAuth 客户端未获授权执行此登录流程。'),
+    OAUTH_INVALID_SCOPE: L('Google rejected the requested OAuth scopes for this account.', 'Google 拒絕了此帳戶所請求的 OAuth 權限範圍。', 'Google 拒绝了此账号所请求的 OAuth 权限范围。'),
+    OAUTH_REJECTED: L('Google rejected the OAuth token exchange.', 'Google 拒絕了 OAuth 權杖交換。', 'Google 拒绝了 OAuth 令牌交换。'),
+    OAUTH_TIMEOUT: L('Google token exchange timed out. Check network or proxy settings (HTTPS_PROXY) and retry.', 'Google 權杖交換逾時，請檢查網路或代理設定（HTTPS_PROXY）後重試。', 'Google 令牌交换超时，请检查网络或代理设置（HTTPS_PROXY）后重试。'),
+    OAUTH_PROXY_ERROR: L('Google token exchange failed through the configured proxy. Check proxy settings and retry.', '經由代理伺服器進行 Google 權杖交換失敗，請檢查代理設定後重試。', '通过代理服务器进行 Google 令牌交换失败，请检查代理设置后重试。'),
+    OAUTH_NETWORK_ERROR: L('Could not reach Google to complete token exchange. Check network or proxy settings and retry.', '無法連線至 Google 完成權杖交換，請檢查網路或代理設定後重試。', '无法连接至 Google 完成令牌交换，请检查网络或代理设置后重试。'),
+    OAUTH_INVALID_RESPONSE: L('Google returned an invalid token response. Check network or proxy interception and retry.', 'Google 回傳了無效的權杖回應，請檢查網路或代理攔截設定後重試。', 'Google 返回了无效的令牌响应，请检查网络或代理拦截设置后重试。'),
     OAUTH_FLOW_EXPIRED: L('This sign-in flow has expired. Start Google sign-in again.', '此登入流程已到期，請重新開始 Google 登入。', '此登录流程已过期，请重新开始 Google 登录。'),
     OAUTH_FLOW_NOT_PENDING: L('This sign-in flow is no longer waiting for a callback. Checking latest status.', '此登入流程已不再等候回呼，正在確認最新狀態。', '此登录流程已不再等待回调，正在确认最新状态。'),
     ACCOUNT_LIMIT: L('Maximum of 64 accounts reached. Remove an unused account before adding a new one.', '已達 64 個帳戶上限，請先移除未使用的帳戶再新增。', '已达 64 个账号上限，请先移除未使用的账号再添加。'),
@@ -778,9 +788,14 @@ const quotaPending = new Set();
 const quotaPercentLabel = (q, row) => q.source === 'official' && q.provider === 'google-robin' && row.percentMeaning === 'used' ? L('Used', '已用') : L('Provider percentage (meaning unspecified)', '供應商百分比（未指明含義）');
 const quotaTimestampLabel = (q, row) => q.source === 'official' && q.provider === 'google-robin' && row.timestampMeaning === 'window_refresh' ? L('Usage window refreshes: ', '用量視窗更新時間：') : L('Google quota time: ', 'Google 配額時間：');
 const isQuotaRefreshError = id => quotaRefreshErrors.has(id) && quotaRefreshErrors.get(id)?.code !== 'QUOTA_REFRESH_THROTTLED';
+function orderedQuotaRows(rows) {
+  if (!Array.isArray(rows) || rows.length <= 1) return Array.isArray(rows) ? [...rows] : [];
+  const rank = row => { const id = quotaRowIdentity(row); return id === 'current' ? 0 : id === 'weekly' ? 1 : 2; };
+  return rows.map((row, index) => ({ row, index, rank: rank(row) })).sort((a, b) => (a.rank - b.rank) || (a.index - b.index)).map(entry => entry.row);
+}
 function quotaView(account, detailed = false) {
   if (detailed) return accountQuotaView(account);
-  const q = account.quota || {}, rows = (q.usageRows || []).slice(0, 2), budgets = (q.budgets || []).slice(0, 1), known = q.source === 'official';
+  const q = account.quota || {}, rows = orderedQuotaRows(q.usageRows).slice(0, 2), budgets = (q.budgets || []).slice(0, 1), known = q.source === 'official';
   const failed = q.status === 'error' || isQuotaRefreshError(account.id);
   return el('div', { class: 'overview-quota', 'data-quota': account.id },
     el('div', { class: 'overview-quota-head' }, el('strong', {}, L('Usage', '用量')), failed && el('span', { class: 'help' }, L('Update failed', '更新失敗'))),
@@ -820,13 +835,14 @@ function bulkResultView(a) {
   return el('p', { class: 'help', 'data-bulk-account-result': a.id }, L('Last Refresh all: ', '上次全部更新：'), status, reason ? ` · ${reason}` : '', result.reason && !reason && /^[A-Z0-9_]{1,64}$/.test(result.reason) ? ` · ${result.reason}` : '');
 }
 function accountRawRowIdentities(a) {
-  return (a.quota?.usageRows || []).some(r => r.sourcePath)
-    ? fold(`quota-paths-${a.id}`, L('Raw row identities', '原始資料列識別'), definition((a.quota.usageRows || []).map(r => [r.label || t('unknown'), mono(r.sourcePath || L('Not supplied', '未提供'))])))
+  const rows = orderedQuotaRows(a.quota?.usageRows);
+  return rows.some(r => r.sourcePath)
+    ? fold(`quota-paths-${a.id}`, L('Raw row identities', '原始資料列識別'), definition(rows.map(r => [r.label || t('unknown'), mono(r.sourcePath || L('Not supplied', '未提供'))])))
     : null;
 }
 function accountQuotaView(a) {
   const q = a.quota || {}, known = q.source === 'official', pending = quotaPending.has(a.id);
-  const rows = (q.usageRows || []).slice(0, 32), budgets = (q.budgets || []).slice(0, 32), refills = (q.refills || []).slice(0, 32);
+  const rows = orderedQuotaRows(q.usageRows).slice(0, 32), budgets = (q.budgets || []).slice(0, 32), refills = (q.refills || []).slice(0, 32);
   const stamp = (label, value, attrs = {}) => el('span', { class: 'quota-time', ...attrs }, label, value ? el('time', { datetime: value, title: value }, date(value)) : '—');
   const blocked = quotaRefreshBlockReason(a), hasData = rows.length > 0 || budgets.length > 0 || refills.length > 0;
   const quotaErr = quotaRefreshErrors.get(a.id);
@@ -1052,11 +1068,14 @@ function overviewPage() {
       fold('overview-monitoring', L('Process metrics, latency & audit', '程序數據、延遲與稽核'), el('div', { class: 'stack' }, el('div', { class: 'metrics', id: 'overview-metrics' }, metric(t('requestsCount'), num(m.requests), L('Since process start', '自程序啟動起'), 'requests'), metric(L('Success rate', '成功率'), m.requests > 0 && finite(m.successRate) ? num(m.successRate) : L('No samples', '未有樣本'), L(`${num(m.errors)} recorded errors`, `已記錄 ${num(m.errors)} 個錯誤`), 'check', m.requests > 0 && finite(m.successRate) ? '%' : ''), metric(L('P50 latency', 'P50 延遲'), samples && finite(m.p50Ms) ? num(m.p50Ms) : L('No samples', '未有樣本'), samples ? L(`P95 ${duration(m.p95Ms)}`, `P95 ${duration(m.p95Ms)}`) : L('Measured request durations only', '只使用已量度請求耗時'), 'clock', samples && finite(m.p50Ms) ? 'ms' : ''), metric(L('Active requests', '執行中請求'), num(m.active), L('Reported by this process', '由此程序回報'), 'sessions')), panel(L('Request latency', '請求延遲'), null, latencyChart(o.requests)), panel(L('Audit trail', '稽核紀錄'), null, body((o.audit || []).length ? o.audit.slice(0, 5).map(a => el('div', { class: 'audit-item' }, mono(a.action), el('p', {}, a.target || '—'), el('time', { datetime: a.at }, date(a.at)))) : empty()))), false, { class: 'panel section-fold' })), false, { class: 'panel section-fold' })];
 }
 function upstreamErrorView(evidence, status) {
-  if (!evidence || (evidence.upstreamHttpStatus == null && evidence.grpcStatus == null && evidence.http2ResetCode == null && !evidence.upstreamMessage)) return null;
+  if (!evidence || (evidence.upstreamHttpStatus == null && evidence.grpcStatus == null && evidence.http2ResetCode == null && evidence.http2GoawayCode == null && !evidence.upstreamMessage)) return null;
+  // A graceful connection drain may precede an independent RST_STREAM.
+  const http2SessionGoaway = Number.isSafeInteger(evidence.http2GoawayCode) &&
+    !(evidence.http2FailureScope === 'stream' && Number.isSafeInteger(evidence.http2ResetCode));
   return el('div', { class: 'form-stack', 'data-upstream-error': '' },
     el('div', { class: 'row' }, mono(`Gateway HTTP ${status ?? '—'} · Google HTTP ${evidence.upstreamHttpStatus ?? '—'} · gRPC ${evidence.grpcStatus ?? '—'}`)),
-    Number.isSafeInteger(evidence.http2ResetCode) && el('div', { class: 'row', 'data-http2-reset': '' }, mono(`HTTP/2 RST_STREAM ${evidence.http2ResetCode}`), el('span', { class: 'help' }, L('Transport reset code, not gRPC status.', '傳輸重設碼，並非 gRPC 狀態。'))),
-    definition([[L('Native completion flag (not task completion)', '原生完成標記（並非任務完成）'), typeof evidence.modelCompleted === 'boolean' ? String(evidence.modelCompleted) : L('Not supplied', '未提供')], [L('Resolved native mode', '實際原生模式'), evidence.observedMode ?? L('Not supplied', '未提供')], [L('Resolved thinking level', '實際 Thinking level'), evidence.observedThinking ?? L('Not supplied', '未提供')], ...(Number.isSafeInteger(evidence.nativeCompletenessState) ? [[L('Model field19 (raw enum)', '模型欄位19（原始 enum）'), evidence.nativeCompletenessState]] : [])]),
+    (Number.isSafeInteger(evidence.http2ResetCode) || http2SessionGoaway) && el('div', { class: 'row', 'data-http2-reset': '' }, mono(http2SessionGoaway ? `HTTP/2 GOAWAY ${evidence.http2GoawayCode}` : `HTTP/2 RST_STREAM ${evidence.http2ResetCode}`), el('span', { class: 'help' }, http2SessionGoaway ? L('Session-level GOAWAY, not a stream reset or gRPC status.', '連線層級 GOAWAY，並非串流重設或 gRPC 狀態。') : L('Transport reset code, not gRPC status.', '傳輸重設碼，並非 gRPC 狀態。'))),
+    definition([[L('Native completion flag (not task completion)', '原生完成標記（並非任務完成）'), typeof evidence.modelCompleted === 'boolean' ? String(evidence.modelCompleted) : L('Not supplied', '未提供')], [L('Resolved native mode', '實際原生模式'), evidence.observedMode ?? L('Not supplied', '未提供')], [L('Resolved thinking level', '實際 Thinking level'), evidence.observedThinking ?? L('Not supplied', '未提供')], ...(Number.isSafeInteger(evidence.nativeCompletenessState) ? [[L('Model field19 (raw enum)', '模型欄位19（原始 enum）'), evidence.nativeCompletenessState]] : []), ...(Number.isSafeInteger(evidence.pingSentCount) ? [[L('Keepalive PING sent', '已發送 keepalive PING'), `${evidence.pingSentCount} · ${L('last DATA', '最後 DATA')} ${Math.round((evidence.lastApplicationDataAgoMs ?? 0) / 1000)}s ${L('ago', '前')} · ${Math.round((evidence.transportElapsedMs ?? 0) / 1000)}s ${L('elapsed', '已用')}`]] : []), ...(['session', 'stream', 'connection'].includes(evidence.http2FailureScope) ? [[L('HTTP/2 failure scope', 'HTTP/2 失敗範圍'), evidence.http2FailureScope + (evidence.http2GoawayReason ? ' · ' + evidence.http2GoawayReason : '')]] : [])]),
     evidence.outputFailureSource === 'exact_text_signature' && notice(L('Gateway output check: known whole-answer error text. This is a gateway text-signature rule, not a Google error status.', '閘道輸出檢查：已知整段錯誤正文。呢個係閘道文字簽名規則，並非 Google 錯誤狀態。'), 'amber', { 'data-output-failure-source': evidence.outputFailureSource }),
     (Number(status) >= 400 || evidence.upstreamMessage) && el('strong', {}, L('Google error message (original)', 'Google 錯誤原文')),
     (Number(status) >= 400 || evidence.upstreamMessage) ? el('pre', { tabindex: '0', 'data-upstream-message': '', style: 'white-space:pre-wrap;overflow-wrap:anywhere;max-width:40rem' }, evidence.upstreamMessage || L('Google did not return an error message.', 'Google 未回傳錯誤文字。')) : el('p', { class: 'help', 'data-native-verification': '' }, L('Native protocol verification recorded. This does not certify that the requested task was completed.', '已記錄原生協議驗證，並不證明請求嘅任務已完成。')));
@@ -2358,7 +2377,14 @@ async function pollOAuth(attempt) {
       S.accountNotice = accepted ? L('Google sign-in and Gemini terms completed. Use Test to check a model.', 'Google 登入及 Gemini 條款處理已完成。可按 Test 檢查模型。') : L('Google sign-in completed. No terms acceptance was requested. Check the account terms status before use.', 'Google 登入已完成，今次未要求接受條款。使用前請查看帳戶條款狀態。');
       toast(accepted ? L('Sign-in and Gemini terms completed.', '登入及 Gemini 條款處理已完成。') : L('Google sign-in completed.', 'Google 登入已完成。')); await refresh(); if (S.route !== 'accounts') goto('accounts'); return;
     }
-    if (result.status === 'failed') { if (result.errorCode?.startsWith('TOS_')) await refresh(); oauthFailure(attempt, result.errorCode || 'OAUTH_FAILED', '', result.termsEvidence); return; }
+    if (result.status === 'failed') {
+      if (result.errorCode?.startsWith('TOS_')) await refresh();
+      const failedCode = result.errorCode || 'OAUTH_FAILED';
+      const upstream = Number.isSafeInteger(result.upstreamHttpStatus) && result.upstreamHttpStatus >= 100 && result.upstreamHttpStatus <= 599 ? result.upstreamHttpStatus : null;
+      const detail = !failedCode.startsWith('TOS_') && upstream !== null ? `${safeError({ code: failedCode })} · Google HTTP ${upstream}` : '';
+      oauthFailure(attempt, failedCode, detail, result.termsEvidence);
+      return;
+    }
     if (result.status === 'cancelled') { oauthFailure(attempt, 'OAUTH_CANCELLED'); return; }
     if (result.status !== 'pending') throw { code: 'INVALID_RESPONSE' };
     if (result.expiresAt) {

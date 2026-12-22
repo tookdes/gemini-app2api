@@ -698,8 +698,8 @@ test("per-account quota display and explicit refresh do not query other accounts
   await expect(a).not.toContainText(/Google reported|Stale|Cached/);
   await expect(a).toContainText("Weekly limit");
   await expect(a).toContainText("Current usage");
-  await expect(a.locator('[data-quota-percent]').nth(0)).toHaveText("25%");
-  await expect(a.locator('[data-quota-percent]').nth(1)).toHaveText("0%");
+  await expect(a.locator('[data-quota-percent]').nth(0)).toHaveText("0%");
+  await expect(a.locator('[data-quota-percent]').nth(1)).toHaveText("25%");
   await expect(a.locator('[data-quota-provider-time] time').first()).toHaveAttribute("datetime", next);
   await a.locator('[data-quota-details] > summary').click();
   await expect(a).toContainText("Your usage over a 5-hour window.");

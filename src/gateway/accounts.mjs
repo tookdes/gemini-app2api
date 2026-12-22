@@ -11,6 +11,13 @@ import {
 import { fault } from "./state.mjs";
 import { ensureConnectAttemptTimeout } from "./native-transport.mjs";
 import { identifyGoogleAccount, validateIdentity } from "./oauth-identity.mjs";
+import {
+  FLEXIBLE_API_SCOPE,
+  boundedUpstreamHttpStatus,
+  classifyOAuthTokenError,
+  deriveStoredGrantedScopes,
+  resolveRefreshScopes,
+} from "./oauth-login-policy.mjs";
 import { safeAccountError } from "./native-evidence.mjs";
 import {
   ACCOUNT_MODELS,
@@ -148,7 +155,7 @@ export class Accounts {
     return {
       clientId: p.clientId,
       clientSecret: p.clientSecret,
-      scopes: ["https://www.googleapis.com/auth/flexible-api"],
+      scopes: [FLEXIBLE_API_SCOPE],
       refreshScopes: p.scopes,
       nativeLoopback: true,
       redirectHost: "localhost",
@@ -342,6 +349,7 @@ export class Accounts {
           createdAt: Date.now(),
         };
         const previous = { ...account };
+        const grantedScopes = deriveStoredGrantedScopes(tokens.scope, config.refreshScopes);
         if (existing) {
           Object.assign(account, {
             label: typeof existing.label === "string" && existing.label.trim() ? existing.label : identity.email,
@@ -358,6 +366,8 @@ export class Accounts {
             refreshToken: tokens.refreshToken,
           });
         }
+        if (grantedScopes === undefined) delete account.grantedScopes;
+        else account.grantedScopes = grantedScopes;
         if (!existing) this.store.data.accounts.push(account);
         try {
           this.store.save();
@@ -404,8 +414,14 @@ export class Accounts {
       .catch((error) => {
         if (controller.status !== "pending") return;
         controller.status = "failed";
+        const oauthError = classifyOAuthTokenError(error);
+        if (oauthError) {
+          controller.errorCode = oauthError.code;
+          controller.upstreamHttpStatus = oauthError.upstreamHttpStatus;
+          return;
+        }
+        controller.upstreamHttpStatus = boundedUpstreamHttpStatus(error?.upstreamHttpStatus);
         controller.errorCode = typeof error?.code === "string" && error.code.startsWith("TOS_") ? termsFailureCode(error) : [
-          "LOGIN_DECLINED",
           "REFRESH_TOKEN_REQUIRED",
           "GOOGLE_VERIFIED_EMAIL_REQUIRED",
           "GOOGLE_IDENTITY_UNAVAILABLE",
@@ -541,6 +557,9 @@ export class Accounts {
       phase: f.phase || "oauth",
       expiresAt: f.expiresAt,
       errorCode: f.errorCode ?? null,
+      ...(boundedUpstreamHttpStatus(f.upstreamHttpStatus) !== null
+        ? { upstreamHttpStatus: boundedUpstreamHttpStatus(f.upstreamHttpStatus) }
+        : {}),
       acceptTerms: f.acceptTerms === true,
       termsStatus: f.termsStatus || 'unknown',
       termsEvidence: safeTermsEvidence(f.termsEvidence),
@@ -577,13 +596,18 @@ export class Accounts {
         f.callbackSubmitted = false;
         throw fault(code, 400);
       }
-      if (code === "LOGIN_DECLINED") throw fault("LOGIN_DECLINED", 400);
       if (code === "LOGIN_ALREADY_USED") throw fault("LOGIN_ALREADY_USED", 409);
       if (code === "OAUTH_FLOW_NOT_PENDING" || code === "OAUTH_FLOW_EXPIRED") throw fault(code, 409);
       if (code === "OAUTH_LISTENER_UNAVAILABLE") throw fault(code, 503);
       if (this.closed) throw fault("OAUTH_LISTENER_UNAVAILABLE", 503);
       if (f.status === "cancelled") throw fault("OAUTH_FLOW_NOT_PENDING", 409);
       if (f.expiresAt <= Date.now()) throw fault("OAUTH_FLOW_EXPIRED", 409);
+      const oauthError = classifyOAuthTokenError(error);
+      if (oauthError) {
+        const failure = fault(oauthError.code, oauthError.status);
+        if (oauthError.upstreamHttpStatus !== null) failure.upstreamHttpStatus = oauthError.upstreamHttpStatus;
+        throw failure;
+      }
       throw fault("OAUTH_LOGIN_FAILED", 502);
     }
   }
@@ -764,7 +788,14 @@ export class Accounts {
     if (current && current.expiresAt > Date.now() + 60000) return current.token;
     if (this.pending.has(id)) return this.pending.get(id);
     if (!a.refreshToken) throw fault("ACCOUNT_LOGIN_REQUIRED", 401);
-    const config = this.config(), refreshToken = a.refreshToken;
+    const baseConfig = this.config(), refreshToken = a.refreshToken;
+    const scopeResolution = resolveRefreshScopes(a, baseConfig.refreshScopes);
+    if (scopeResolution.incompatible) {
+      throw fault("OAUTH_INVALID_SCOPE", 502);
+    }
+    const config = scopeResolution.scopes === baseConfig.refreshScopes
+      ? baseConfig
+      : { ...baseConfig, refreshScopes: scopeResolution.scopes };
     const ownsCurrentGrant = () => !this.closed && this.store.data.accounts.includes(a) && a.refreshToken === refreshToken;
     const AUTH_REVOKED_CODES = ["invalid_grant", "invalid_client", "unauthorized_client", "access_denied"];
     const task = (async () => {
@@ -786,9 +817,13 @@ export class Accounts {
               if (ownsCurrentGrant()) { a.status = "auth_error"; this.access.delete(id); this.store.save(); }
               throw fault("NATIVE_PERMISSION_OR_AUTH", 401);
             }
+            const upstreamStatus = boundedUpstreamHttpStatus(e?.upstreamHttpStatus);
+            const nonRetryableHttp = upstreamStatus !== null
+              ? (upstreamStatus >= 400 && upstreamStatus < 500 && upstreamStatus !== 408 && upstreamStatus !== 429)
+              : /\(HTTP 4(?:0[0-79]|1\d|2[0-8]|[3-9]\d)\)/.test(String(e?.message ?? ""));
             const nonRetryable = e?.code === "invalid_scope" ||
               e?.code === "INVALID_REFRESH_RESPONSE" ||
-              /\(HTTP 4(?:0[0-79]|1\d|2[0-8]|[3-9]\d)\)/.test(String(e?.message ?? ""));
+              nonRetryableHttp;
             if (nonRetryable || attempt === 1 || this.closed || this.shutdownController.signal.aborted || !ownsCurrentGrant()) {
               throw fault("OAUTH_REFRESH_FAILED", 502);
             }

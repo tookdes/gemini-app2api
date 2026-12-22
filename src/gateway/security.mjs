@@ -1,5 +1,13 @@
 import crypto from "node:crypto";
 import { fault } from "./state.mjs";
+// Per-address failure budget inside a fixed window. Reaching the budget throttles
+// only that address; it never affects any other caller.
+export const LOGIN_MAX_ATTEMPTS = 8;
+export const LOGIN_ATTEMPT_WINDOW_MS = 60000;
+// The tracking table is bounded for memory safety, but saturation must never
+// become an admission decision: the least recently failed address is forgotten
+// instead of refusing logins for everyone else.
+export const LOGIN_MAX_TRACKED_ADDRESSES = 1024;
 const equal = (a, b) => {
   if (typeof a !== "string" || typeof b !== "string") return false;
   const left = Buffer.from(a),
@@ -25,21 +33,38 @@ export class Security {
     this.sessions.set(token, { csrf, expiresAt: now + 8 * 3600000 });
     return { token, csrf };
   }
-  login(password, address) {
+  /**
+   * Favor recently attempted addresses, not whichever address first arrived.
+   * At capacity the least-recently attempted address may be evicted. The entry
+   * (including its fixed window) is never modified here.
+   */
+  touchAttempt(address, entry) {
+    this.attempts.delete(address);
+    this.attempts.set(address, entry);
+    // Fail open on saturation: forgetting an old address can only weaken the
+    // throttle for that address, never lock an unrelated caller out.
+    while (this.attempts.size > LOGIN_MAX_TRACKED_ADDRESSES)
+      this.attempts.delete(this.attempts.keys().next().value);
+  }
+  async login(password, address) {
     const now = this.now();
     for (const [k, v] of this.attempts)
       if (v.until <= now) this.attempts.delete(k);
     const prior = this.attempts.get(address);
-    if (prior && prior.count >= 8) throw fault("LOGIN_RATE_LIMITED", 429);
-    if (!prior && this.attempts.size >= 1024)
+    if (prior && prior.count >= LOGIN_MAX_ATTEMPTS) {
+      // A throttled address that keeps hammering is still the most recent failure.
+      this.touchAttempt(address, prior);
       throw fault("LOGIN_RATE_LIMITED", 429);
-    if (!this.store.verifyRuntimePassword(password)) {
-      const next = prior ?? { count: 0, until: now + 60000 };
-      next.count++;
-      this.attempts.set(address, next);
-      throw fault("INVALID_ADMIN_LOGIN", 401);
     }
-    this.attempts.delete(address);
+    // Reserve the attempt before the awaited password derivation: otherwise
+    // concurrent guesses from one address could all pass the budget check while
+    // scrypt is still in flight on the thread pool.
+    const next = prior ?? { count: 0, until: now + LOGIN_ATTEMPT_WINDOW_MS };
+    next.count++;
+    this.touchAttempt(address, next);
+    if (!(await this.store.verifyRuntimePassword(password)))
+      throw fault("INVALID_ADMIN_LOGIN", 401);
+    if (this.attempts.get(address) === next) this.attempts.delete(address);
     return this.issueSession(address);
   }
   sweep() {

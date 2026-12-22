@@ -116,7 +116,7 @@ test("passwordless bootstrap rejects cross-site, wrong Origin and rebinding Host
   assert.equal(good.status, 200);
   assert.equal((await good.json()).authRequired, false);
 });
-test("runtime password supersedes persisted hash; unset config ignores legacy hash without altering state", (t) => {
+test("runtime password supersedes persisted hash; unset config ignores legacy hash without altering state", async (t) => {
   const { directory, store } = state(t, "synthetic-first-password"),
     before = fs.readFileSync(store.file);
   assert.equal(store.data.admin.hash.length, 128);
@@ -126,18 +126,18 @@ test("runtime password supersedes persisted hash; unset config ignores legacy ha
   );
   const unset = new StateStore({ directory, adminPassword: "" });
   assert.equal(unset.runtimeAdminRequired, false);
-  assert.equal(unset.verifyRuntimePassword("synthetic-first-password"), false);
-  assert.equal(unset.verifyPassword("synthetic-first-password"), true);
+  assert.equal(await unset.verifyRuntimePassword("synthetic-first-password"), false);
+  assert.equal(await unset.verifyPassword("synthetic-first-password"), true);
   const changed = new StateStore({
     directory,
     adminPassword: "synthetic-second-password",
   });
   assert.equal(
-    changed.verifyRuntimePassword("synthetic-first-password"),
+    await changed.verifyRuntimePassword("synthetic-first-password"),
     false,
   );
   assert.equal(
-    changed.verifyRuntimePassword("synthetic-second-password"),
+    await changed.verifyRuntimePassword("synthetic-second-password"),
     true,
   );
   assert.deepEqual(fs.readFileSync(store.file), before);

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { deflateSync } from 'node:zlib';
-import { fixture } from './gateway-fixture.mjs';
+import { formatGatewayPoolQuotaSummary } from '../src/gateway/mcp-core.mjs';
+import { fixture, textFrame } from './gateway-fixture.mjs';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
 
 const PACKAGE_VERSION = JSON.parse(
@@ -406,4 +407,98 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   const emptyObjRes = await f.api('/mcp', { method: 'POST', body: {} });
   assert.equal(emptyObjRes.status, 200);
   assert.equal((await emptyObjRes.json()).error.code, -32600);
+});
+
+test('Gateway POST /mcp is session-less: session headers are ignored and the chat session record is untouched', async (t) => {
+  const reply = (label) => () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'frame', bytes: textFrame(label, 3, 2) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const f = await fixture({ accountCount: 2, queueWaitMs: 5000, queueMaxPending: 16 });
+  t.after(f.close);
+  f.app.provider.openTurn = reply('Sessionless MCP reply');
+
+  const session = { 'X-Session-ID': 'mcp_sessionless_probe' };
+  const chat = (content) => f.api('/v1/chat/completions', {
+    method: 'POST',
+    headers: session,
+    body: { model: 'gemini-neon', messages: [{ role: 'user', content }] },
+  });
+  const mcp = () => f.api('/mcp', {
+    method: 'POST',
+    headers: session,
+    body: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'ask_gemini', arguments: { prompt: 'mcp session probe', model: 'gemini-neon' } },
+    },
+  });
+
+  // 1. A chat turn establishes the session affinity and its session record.
+  const r1 = await chat('first chat turn');
+  assert.equal(r1.status, 200);
+  await r1.text();
+  const affinityAccount = f.app.overview().requests[0].accountId;
+  const sessionBefore = f.app.pool.listSessions();
+  assert.equal(sessionBefore.length, 1);
+  assert.equal(sessionBefore[0].accountId, affinityAccount);
+  const failoversBefore = f.app.pool.failovers.length;
+
+  // 2. /mcp carrying the SAME session header must neither join nor mutate that record.
+  //    With queueing on, a header-derived identity routed the admission reservation to the
+  //    round-robin account and logged a bogus account_unavailable failover against chat affinity.
+  const r2 = await mcp();
+  assert.equal(r2.status, 200);
+  assert.equal((await r2.json()).result.isError, undefined);
+  assert.equal(f.app.overview().requests[0].sessionSource, 'mcp');
+  assert.equal(f.app.pool.failovers.length, failoversBefore);
+  const sessionAfter = f.app.pool.listSessions();
+  assert.equal(sessionAfter.length, 1);
+  assert.equal(sessionAfter[0].accountId, affinityAccount);
+  assert.equal(sessionAfter[0].turns, sessionBefore[0].turns);
+  assert.equal(sessionAfter[0].lastUsedAt, sessionBefore[0].lastUsedAt);
+
+  // 3. The next chat turn still lands on the sticky account.
+  const r3 = await chat('second chat turn');
+  assert.equal(r3.status, 200);
+  await r3.text();
+  assert.equal(f.app.overview().requests[0].accountId, affinityAccount);
+
+  // 4. MCP-only traffic carrying a session header creates no session record at all.
+  const f2 = await fixture({ accountCount: 2, queueWaitMs: 5000, queueMaxPending: 16 });
+  t.after(f2.close);
+  f2.app.provider.openTurn = reply('MCP only reply');
+  const r4 = await f2.api('/mcp', {
+    method: 'POST',
+    headers: { 'X-Session-ID': 'mcp_only_session' },
+    body: {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'ask_gemini', arguments: { prompt: 'mcp only', model: 'gemini-neon' } },
+    },
+  });
+  assert.equal(r4.status, 200);
+  assert.equal((await r4.json()).result.isError, undefined);
+  assert.equal(f2.app.pool.listSessions().length, 0);
+});
+
+test('gemini_quota omits disabled accounts and their stale snapshots from active pool totals', () => {
+  const summary = formatGatewayPoolQuotaSummary({
+    overviewData: { availability: { eligibleAccounts: 1, verifiedAccounts: 1 } },
+    accountsList: [
+      { enabled: true, subscription: { tier: 'pro' }, quota: { remainingPercent: 20 } },
+      { enabled: false, subscription: { tier: 'other' }, quota: { remainingPercent: 100 } },
+      { status: ' Disabled ', email: 'private@fixture.invalid', quota: { remainingPercent: 100 } },
+    ],
+  });
+  assert.match(summary, /1 \/ 1 total \(1 verified\)/);
+  assert.match(summary, /1 account\(s\)\): 20%/);
+  assert.doesNotMatch(summary, /other|private@|100%/);
 });

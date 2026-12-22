@@ -23,6 +23,7 @@ async function resetFixture(
     code = 8,
     output = textFrame("Synthetic complete reply"),
     hang = false,
+    goaway = null,
   } = {},
 ) {
   const sessions = new Set(),
@@ -75,14 +76,27 @@ async function resetFixture(
           frame[3] === 0 &&
           frame.readUInt32BE(5) === 1 &&
           !injected &&
-          code !== null
+          (code !== null || goaway)
         ) {
-          const reset = Buffer.alloc(13);
-          reset.writeUIntBE(4, 0, 3);
-          reset[3] = 3;
-          reset.writeUInt32BE(1, 5);
-          reset.writeUInt32BE(code, 9);
-          down.write(reset);
+          if (goaway) {
+            // Session-level GOAWAY frame (type 0x7) with optional debug data.
+            const data = Buffer.from(goaway.data ?? "", "utf8");
+            const frameBytes = Buffer.alloc(17 + data.length);
+            frameBytes.writeUIntBE(8 + data.length, 0, 3);
+            frameBytes[3] = 7;
+            frameBytes.writeUInt32BE(0, 5);
+            frameBytes.writeUInt32BE(goaway.lastStreamId ?? 1, 9);
+            frameBytes.writeUInt32BE(goaway.code, 13);
+            data.copy(frameBytes, 17);
+            down.write(frameBytes);
+          } else {
+            const reset = Buffer.alloc(13);
+            reset.writeUIntBE(4, 0, 3);
+            reset[3] = 3;
+            reset.writeUInt32BE(1, 5);
+            reset.writeUInt32BE(code, 9);
+            down.write(reset);
+          }
           injected = true;
           injections++;
         }
@@ -139,6 +153,12 @@ for (const code of [8, 2, 7]) {
         assert.equal(error.code, "NATIVE_STREAM_RESET");
         assert.equal(error.status, 502);
         assert.equal(error.nativeEvidence.http2ResetCode, code);
+        assert.equal(
+          error.nativeEvidence.http2FailureScope,
+          "stream",
+          "a bare RST_STREAM is stream-scoped and must not claim a session GOAWAY",
+        );
+        assert.equal(error.nativeEvidence.http2GoawayCode, undefined);
         assert.equal(error.nativeEvidence.grpcStatus, null);
         assert.equal(error.nativeEvidence.wireEnded, false);
         assert.equal(
@@ -164,6 +184,70 @@ for (const code of [8, 2, 7]) {
     assert.equal(names.slice(0, names.indexOf('peer_reset')).includes('local_signal_abort'), false);
   });
 }
+
+test("session GOAWAY 11 is session-scoped evidence, never indistinguishable from a stream reset", async (t) => {
+  const wire = await resetFixture(t, { code: null, hang: true, goaway: { code: 11, data: "too_many_pings" } });
+  const provider = new NativeDirectProvider(
+    { getValidAccessToken: async () => "synthetic-token" },
+    { openTurn: wire.openTurn, timeoutMs: 1000 },
+  );
+  await assert.rejects(
+    provider.runTurn("synthetic-account", chat, () => {}),
+    (error) => {
+      assert.equal(error.code, "NATIVE_STREAM_RESET");
+      assert.equal(error.nativeEvidence.http2GoawayCode, 11);
+      assert.equal(error.nativeEvidence.http2GoawayReason, "too_many_pings");
+      assert.equal(error.nativeEvidence.http2FailureScope, "session");
+      assert.equal(error.nativeEvidence.http2ResetCode, 11);
+      return true;
+    },
+  );
+  const status = wire.turn.getSafeStatus();
+  assert.equal(status.http2GoawayCode, 11);
+  assert.equal(status.http2GoawayReason, "too_many_pings");
+  assert.equal(status.http2FailureScope, "session");
+  assert.equal(status.pingSentCount, 0, "no PING was sent before the peer GOAWAY");
+  for (const key of ["transportElapsedMs", "lastApplicationDataAgoMs"]) {
+    assert.ok(Number.isSafeInteger(status[key]) && status[key] >= 0, key);
+  }
+});
+
+test("arbitrary GOAWAY debug data is never retained, only fixed protocol reasons", async (t) => {
+  const wire = await resetFixture(t, { code: null, hang: true, goaway: { code: 11, data: "acct-private@example.invalid" } });
+  const provider = new NativeDirectProvider(
+    { getValidAccessToken: async () => "synthetic-token" },
+    { openTurn: wire.openTurn, timeoutMs: 1000 },
+  );
+  await assert.rejects(
+    provider.runTurn("synthetic-account", chat, () => {}),
+    (error) => {
+      assert.equal(error.nativeEvidence.http2GoawayCode, 11);
+      assert.equal(error.nativeEvidence.http2GoawayReason, undefined);
+      assert.doesNotMatch(JSON.stringify(error.nativeEvidence), /example\.invalid/);
+      return true;
+    },
+  );
+  assert.equal(wire.turn.getSafeStatus().http2GoawayReason, undefined);
+});
+
+test("GOAWAY 0 draining past our stream is still session-scoped, not a stream reset", async (t) => {
+  // GOAWAY(NO_ERROR) with lastStreamID 0 refuses in-flight stream 1 without any
+  // RST_STREAM frame; Node synthesises rstCode 7 (REFUSED_STREAM) for it.
+  const wire = await resetFixture(t, { code: null, hang: true, goaway: { code: 0, data: "", lastStreamId: 0 } });
+  const provider = new NativeDirectProvider(
+    { getValidAccessToken: async () => "synthetic-token" },
+    { openTurn: wire.openTurn, timeoutMs: 1000 },
+  );
+  await assert.rejects(
+    provider.runTurn("synthetic-account", chat, () => {}),
+    (error) => {
+      assert.equal(error.nativeEvidence.http2GoawayCode, 0);
+      assert.equal(error.nativeEvidence.http2FailureScope, "session");
+      return true;
+    },
+  );
+  assert.equal(wire.turn.getSafeStatus().http2FailureScope, "session");
+});
 
 test("reset of an empty initialization is a transport failure, not a successful HTTP end", async (t) => {
   const wire = await resetFixture(t, { output: m(1003, Buffer.alloc(0)) });

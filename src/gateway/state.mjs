@@ -855,20 +855,25 @@ export class StateStore {
     }
   }
   verifyRuntimePassword(value) {
-    if (!this.runtimeAdmin || typeof value !== "string" || value.length > 256)
-      return false;
-    return equal(
-      crypto.scryptSync(value, this.runtimeAdmin.salt, 64).toString("hex"),
-      this.runtimeAdmin.hash,
-    );
+    if (!this.runtimeAdmin) return Promise.resolve(false);
+    return this.verifyPasswordRecord(this.runtimeAdmin, value);
   }
   verifyPassword(value) {
-    if (!this.data.admin || typeof value !== "string" || value.length > 256)
-      return false;
-    return equal(
-      crypto.scryptSync(value, this.data.admin.salt, 64).toString("hex"),
-      this.data.admin.hash,
-    );
+    return this.verifyPasswordRecord(this.data.admin, value);
+  }
+  /**
+   * Password checks run on the libuv pool via `crypto.scrypt`: a synchronous
+   * derivation would stall the whole event loop (every streaming response) for
+   * the length of one hash on each unauthenticated admin login attempt.
+   */
+  async verifyPasswordRecord(record, value) {
+    if (!record || typeof value !== "string" || value.length > 256) return false;
+    const derived = await new Promise((resolve, reject) => {
+      crypto.scrypt(value, record.salt, 64, (error, key) =>
+        error ? reject(error) : resolve(key),
+      );
+    });
+    return equal(derived.toString("hex"), record.hash);
   }
   setPassword(value) {
     this.data.admin = passwordRecord(value);

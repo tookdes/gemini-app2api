@@ -12,6 +12,10 @@ import {
   openDirectTurn,
   NATIVE_COMPATIBILITY_VERSION,
   DEFAULT_HTTP2_PING_INTERVAL_MS,
+  MAX_HTTP2_PING_INTERVAL_MS,
+  HTTP2_PING_INTERVAL_ENV,
+  parseHttp2PingIntervalEnv,
+  resolveHttp2PingIntervalMs,
   ensureConnectAttemptTimeout,
   MIN_CONNECT_ATTEMPT_TIMEOUT_MS,
 } from "../src/gateway/native-transport.mjs";
@@ -451,6 +455,94 @@ test("native HTTP/2 transport sends periodic PING keepalive frames during silent
   assert.ok(pingsReceived >= 2, `Expected >= 2 HTTP/2 PING keepalives during silent turn, got ${pingsReceived}`);
 });
 
+test("keepalive PING is idle-gated: active inbound DATA suppresses periodic PINGs", async (t) => {
+  let pingsReceived = 0;
+  const server = http2.createServer();
+  server.on("session", (session) => {
+    session.on("ping", () => { pingsReceived++; });
+  });
+  server.on("stream", (stream) => {
+    stream.resume();
+    stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+    let chunks = 0;
+    const ticker = setInterval(() => {
+      chunks++;
+      // One frame every 10ms keeps application traffic inside the 25ms PING window.
+      stream.write(frameGrpcMessage(m(1003, Buffer.from("Alive " + chunks))));
+      if (chunks < 8) return;
+      clearInterval(ticker);
+      stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      stream.end();
+    }, 10);
+    stream.on("close", () => clearInterval(ticker));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => server.close(r)));
+
+  const connect = () => http2.connect(`http://127.0.0.1:${server.address().port}`);
+  const turn = openDirectTurn(
+    "synthetic-token",
+    { messages: [{ role: "user", content: "hi" }], pingIntervalMs: 25, timeoutMs: 4000 },
+    { connect },
+  );
+  try {
+    for await (const _event of turn.events) void _event;
+  } finally {
+    turn.cancel();
+  }
+  assert.equal(pingsReceived, 0, "inbound application DATA must suppress keepalive PINGs");
+  assert.ok(turn.getSafeStatus().pingSentCount === 0, "no PING was sent while data flowed");
+});
+
+test("GATEWAY_HTTP2_PING_INTERVAL_MS is bounded, validated and 0 disables keepalive PING", async (t) => {
+  assert.equal(DEFAULT_HTTP2_PING_INTERVAL_MS, 15_000);
+  assert.equal(resolveHttp2PingIntervalMs({}), 15_000);
+  assert.equal(resolveHttp2PingIntervalMs({ [HTTP2_PING_INTERVAL_ENV]: "0" }), 0);
+  assert.equal(resolveHttp2PingIntervalMs({ [HTTP2_PING_INTERVAL_ENV]: "60000" }), 60_000);
+  assert.equal(resolveHttp2PingIntervalMs({ [HTTP2_PING_INTERVAL_ENV]: " 300000 " }), MAX_HTTP2_PING_INTERVAL_MS);
+  assert.equal(resolveHttp2PingIntervalMs({ [HTTP2_PING_INTERVAL_ENV]: "1000" }), 1_000);
+  for (const bad of ["-1", "1.5", "abc", "15s", "15", "30", "999", "300001", "9999999", " "]) {
+    assert.throws(() => parseHttp2PingIntervalEnv(bad), { code: "INVALID_HTTP2_PING_INTERVAL" }, bad);
+  }
+  assert.equal(parseHttp2PingIntervalEnv(undefined), undefined);
+  assert.equal(parseHttp2PingIntervalEnv(""), undefined);
+
+  // The override reaches a real turn: 0 removes every keepalive PING on a silent stream.
+  let pingsReceived = 0;
+  const server = http2.createServer();
+  server.on("session", (session) => {
+    session.on("ping", () => { pingsReceived++; });
+  });
+  server.on("stream", (stream) => {
+    stream.resume();
+    stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+    setTimeout(() => {
+      stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      stream.end(frameGrpcMessage(m(1003, m(1, Buffer.from("Alive")))));
+    }, 120);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const previous = process.env[HTTP2_PING_INTERVAL_ENV];
+  process.env[HTTP2_PING_INTERVAL_ENV] = "0";
+  t.after(() => {
+    if (previous === undefined) delete process.env[HTTP2_PING_INTERVAL_ENV];
+    else process.env[HTTP2_PING_INTERVAL_ENV] = previous;
+  });
+  const connect = () => http2.connect(`http://127.0.0.1:${server.address().port}`);
+  const turn = openDirectTurn(
+    "synthetic-token",
+    { messages: [{ role: "user", content: "hi" }], timeoutMs: 2000 },
+    { connect },
+  );
+  try {
+    for await (const _event of turn.events) void _event;
+  } finally {
+    turn.cancel();
+  }
+  assert.equal(pingsReceived, 0, "GATEWAY_HTTP2_PING_INTERVAL_MS=0 disables periodic PINGs");
+});
+
 test("native HTTP/2 PING ACK watchdog fails unresponsive peers, ignores local ping()=false, and respects active inbound data", async () => {
   const { EventEmitter } = await import("node:events");
   const makeFakeClient = (pingImpl) => {
@@ -597,6 +689,28 @@ test("outbound proxy resolver honors HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, and NO_
   assert.equal(
     resolveOutboundProxy("https://robinfrontend-pa.googleapis.com", { HTTPS_PROXY: "socks5://127.0.0.1:1080" }),
     null,
+  );
+  // Bare IPv6 literals in NO_PROXY (e.g. ::1) must not be mis-parsed as host:port.
+  assert.equal(
+    resolveOutboundProxy("https://[::1]:8443/v1/models", {
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      NO_PROXY: "localhost,::1",
+    }),
+    null,
+  );
+  assert.equal(
+    resolveOutboundProxy("https://[2001:db8::1]/v1/models", {
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      NO_PROXY: "2001:db8::1",
+    }),
+    null,
+  );
+  assert.equal(
+    resolveOutboundProxy("https://[::1]:8443/v1/models", {
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      NO_PROXY: "[::1]:443",
+    })?.port,
+    "7890",
   );
 });
 

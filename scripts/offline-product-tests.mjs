@@ -16,6 +16,7 @@ export const productTests = Object.freeze([
   'test/gateway-historical-tools.test.mjs',
   'test/gateway-http.test.mjs',
   'test/gateway-identity.test.mjs',
+  'test/gateway-oauth-diagnostics-and-scopes.test.mjs',
   'test/gateway-ignored-options.test.mjs',
   'test/gateway-image-download.test.mjs',
   'test/gateway-image-input.test.mjs',

@@ -1,4 +1,4 @@
-import { decodeGrpcMessage } from "./native-evidence.mjs";
+import { decodeGrpcMessage, KNOWN_GOAWAY_REASONS } from "./native-evidence.mjs";
 /** Product-only native HTTP2 transport. No App, IPC, research ledger or retry.
  * Prompt tools finish one generation; caller results are new checked API turns.
  */
@@ -25,6 +25,24 @@ import { observeNative } from './native-diagnostic.mjs';
 import { connectHttp2 } from './outbound-proxy.mjs';
 export const DEFAULT_HTTP2_PING_INTERVAL_MS = 15_000;
 export const DEFAULT_HTTP2_PING_TIMEOUT_MS = 30_000;
+export const MAX_HTTP2_PING_INTERVAL_MS = 300_000;
+export const MIN_HTTP2_PING_INTERVAL_MS = 1_000;
+export const HTTP2_PING_INTERVAL_ENV = "GATEWAY_HTTP2_PING_INTERVAL_MS";
+// Operator override for the keepalive PING cadence. `0` disables periodic PING
+// entirely. Sub-second values and anything above MAX_HTTP2_PING_INTERVAL_MS are
+// rejected rather than silently clamped: `=15` (seconds typo) would otherwise
+// blast ~67 PINGs/s and trip upstream `too_many_pings` on the first silent turn.
+export function parseHttp2PingIntervalEnv(raw) {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !/^\d{1,6}$/.test(raw.trim())) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value > MAX_HTTP2_PING_INTERVAL_MS) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  if (value > 0 && value < MIN_HTTP2_PING_INTERVAL_MS) throw fault("INVALID_HTTP2_PING_INTERVAL");
+  return value;
+}
+export function resolveHttp2PingIntervalMs(env = process.env) {
+  return parseHttp2PingIntervalEnv(env[HTTP2_PING_INTERVAL_ENV]) ?? DEFAULT_HTTP2_PING_INTERVAL_MS;
+}
 export const MIN_CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
 // Node v22 defaults Happy Eyeballs per-family attempt timeout to 250ms, which aborts
 // IPv4 connects over high-RTT VPN tunnels when IPv6 returns immediate EHOSTUNREACH.
@@ -90,7 +108,7 @@ export function openDirectTurn(
     temporaryChat = true,
     continuation,
     timeoutMs = 180000,
-    pingIntervalMs = DEFAULT_HTTP2_PING_INTERVAL_MS,
+    pingIntervalMs,
     pingTimeoutMs = DEFAULT_HTTP2_PING_TIMEOUT_MS,
     signal,
     allowNativeTools = false,
@@ -126,6 +144,9 @@ export function openDirectTurn(
     throw fault("INVALID_NATIVE_INPUT");
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000)
     throw fault("INVALID_TIMEOUT");
+  // Resolved lazily so the transport keeps a single keepalive policy source while
+  // callers (and tests) may still pass an explicit cadence.
+  if (pingIntervalMs === undefined) pingIntervalMs = resolveHttp2PingIntervalMs();
   if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
   const text = messages[0].content;
   if (Buffer.byteLength(text, "utf8") > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
@@ -171,7 +192,15 @@ export function openDirectTurn(
     pingTimer = null,
     pingAckTimer = null,
     pingInFlight = false,
-    lastInboundAt = Date.now(),
+    transportStartedAt = Date.now(),
+    lastInboundAt = transportStartedAt,
+    // Keepalive reads this, not lastInboundAt: a PING ACK must not count as
+    // application liveness or the idle gate would starve the next PING.
+    lastApplicationInboundAt = transportStartedAt,
+    pingSentCount = 0,
+    goawayCode = null,
+    goawayReason = null,
+    goawayUnprocessed = false,
     closed = false,
     ended = false,
     error = null,
@@ -205,7 +234,7 @@ export function openDirectTurn(
   const socketClose = () => connectionEnded('close');
   const stopPing = () => {
     if (pingTimer) {
-      clearInterval(pingTimer);
+      clearTimeout(pingTimer);
       pingTimer = null;
     }
     if (pingAckTimer) {
@@ -357,65 +386,99 @@ export function openDirectTurn(
       detachSocketListeners();
     }
     client.on("error", () => fail("NATIVE_CONNECTION_FAILED"));
-    if (diagnostic) client.on('goaway', code => note('peer_goaway', { goawayCode: code }));
+    // Record GOAWAY unconditionally: Node forwards a non-zero session error code
+    // into request.rstCode, so without this a session GOAWAY is indistinguishable
+    // from a peer RST_STREAM on the admin surface.
+    client.on("goaway", (code, lastStreamID, opaqueData) => {
+      note('peer_goaway', { goawayCode: code });
+      // A GOAWAY observed after this turn already settled is teardown noise, not
+      // peer evidence for the recorded failure.
+      if (closed || ended) return;
+      if (Number.isInteger(code) && code >= 0 && code <= 0xffffffff) goawayCode = code;
+      if (Number.isInteger(lastStreamID) && Number.isInteger(request?.id) && request.id > lastStreamID) goawayUnprocessed = true;
+      if (Buffer.isBuffer(opaqueData) && opaqueData.length > 0 && opaqueData.length <= 64) {
+        const reason = opaqueData.toString("utf8");
+        if (KNOWN_GOAWAY_REASONS.has(reason)) goawayReason = reason;
+      }
+    });
     if (Number.isInteger(pingIntervalMs) && pingIntervalMs > 0 && typeof client.ping === "function") {
       let pingSeq = 0, activePingSeq = 0;
-      pingTimer = setInterval(() => {
-        if (closed || ended || client.closed || client.destroyed || client.connecting || pingInFlight) return;
-        const seq = ++pingSeq;
-        activePingSeq = seq;
-        const pingStartedAt = Date.now();
-        pingInFlight = true;
-        let pingQueued = true;
-        let sent = false;
-        try {
-          sent = client.ping((err) => {
-            if (!pingQueued || seq !== activePingSeq) return;
-            if (pingAckTimer) {
-              clearTimeout(pingAckTimer);
-              pingAckTimer = null;
-            }
-            pingInFlight = false;
-            if (closed || ended) return;
-            if (err) {
-              if (err.code === 'ERR_HTTP2_PING_CANCEL') return;
-              note('transport_ping_timeout');
-              fail('NATIVE_CONNECTION_FAILED');
-              return;
-            }
-            lastInboundAt = Date.now();
-          });
-        } catch {
-          pingQueued = false;
-          if (activePingSeq === seq) activePingSeq = 0;
-          pingInFlight = false;
-          return;
-        }
-        if (sent === false) {
-          pingQueued = false;
-          if (activePingSeq === seq) activePingSeq = 0;
-          pingInFlight = false;
-          return;
-        }
-        if (Number.isInteger(pingTimeoutMs) && pingTimeoutMs > 0 && !closed && !ended && pingInFlight && activePingSeq === seq) {
-          const armAckWatchdog = (delayMs) => {
-            pingAckTimer = setTimeout(() => {
-              pingAckTimer = null;
-              if (closed || ended || !pingInFlight || activePingSeq !== seq) return;
-              const idleSinceInbound = Date.now() - lastInboundAt;
-              if (lastInboundAt >= pingStartedAt && idleSinceInbound < pingTimeoutMs) {
-                armAckWatchdog(Math.max(1, pingTimeoutMs - idleSinceInbound));
+      // Self-rescheduling timeout, not a fixed-phase setInterval: after headers or a
+      // DATA chunk arriving mid-interval, a fixed tick would delay the first keepalive
+      // PING by up to a full extra interval (2x the documented silence budget).
+      const armPingTimer = (delayMs) => {
+        pingTimer = setTimeout(() => {
+          pingTimer = null;
+          if (closed || ended) return;
+          if (client.closed || client.destroyed || client.connecting || pingInFlight) {
+            armPingTimer(pingIntervalMs);
+            return;
+          }
+          // Idle-gated keepalive: inbound application traffic already proves the
+          // connection is alive, so PING only during silent thinking/prefill gaps.
+          const idleMs = Date.now() - lastApplicationInboundAt;
+          if (idleMs < pingIntervalMs) {
+            armPingTimer(Math.max(1, pingIntervalMs - idleMs));
+            return;
+          }
+          armPingTimer(pingIntervalMs);
+          const seq = ++pingSeq;
+          activePingSeq = seq;
+          const pingStartedAt = Date.now();
+          pingInFlight = true;
+          let pingQueued = true;
+          let sent = false;
+          try {
+            sent = client.ping((err) => {
+              if (!pingQueued || seq !== activePingSeq) return;
+              if (pingAckTimer) {
+                clearTimeout(pingAckTimer);
+                pingAckTimer = null;
+              }
+              pingInFlight = false;
+              if (closed || ended) return;
+              if (err) {
+                if (err.code === "ERR_HTTP2_PING_CANCEL") return;
+                note("transport_ping_timeout");
+                fail("NATIVE_CONNECTION_FAILED");
                 return;
               }
-              note('transport_ping_timeout');
-              fail('NATIVE_CONNECTION_FAILED');
-            }, delayMs);
-            pingAckTimer.unref();
-          };
-          armAckWatchdog(pingTimeoutMs);
-        }
-      }, pingIntervalMs);
-      pingTimer.unref();
+              lastInboundAt = Date.now();
+            });
+          } catch {
+            pingQueued = false;
+            if (activePingSeq === seq) activePingSeq = 0;
+            pingInFlight = false;
+            return;
+          }
+          if (sent === false) {
+            pingQueued = false;
+            if (activePingSeq === seq) activePingSeq = 0;
+            pingInFlight = false;
+            return;
+          }
+          pingSentCount++;
+          if (Number.isInteger(pingTimeoutMs) && pingTimeoutMs > 0 && !closed && !ended && pingInFlight && activePingSeq === seq) {
+            const armAckWatchdog = (delayMs) => {
+              pingAckTimer = setTimeout(() => {
+                pingAckTimer = null;
+                if (closed || ended || !pingInFlight || activePingSeq !== seq) return;
+                const idleSinceInbound = Date.now() - lastInboundAt;
+                if (lastInboundAt >= pingStartedAt && idleSinceInbound < pingTimeoutMs) {
+                  armAckWatchdog(Math.max(1, pingTimeoutMs - idleSinceInbound));
+                  return;
+                }
+                note("transport_ping_timeout");
+                fail("NATIVE_CONNECTION_FAILED");
+              }, delayMs);
+              pingAckTimer.unref();
+            };
+            armAckWatchdog(pingTimeoutMs);
+          }
+        }, delayMs);
+        pingTimer.unref();
+      };
+      armPingTimer(pingIntervalMs);
     }
     request = client.request({
       ":method": "POST",
@@ -428,6 +491,7 @@ export function openDirectTurn(
     });
     request.on("response", headers => {
       lastInboundAt = Date.now();
+      if (!closed) lastApplicationInboundAt = lastInboundAt;
       note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
       if (typeof onHeaders === 'function') try { onHeaders(); } catch {}
       status(headers);
@@ -446,6 +510,7 @@ export function openDirectTurn(
     request.on("data", (chunk) => {
       if (closed) return;
       lastInboundAt = Date.now();
+      lastApplicationInboundAt = lastInboundAt;
       note('peer_data', { bytes: chunk.length });
       try {
         received += chunk.length;
@@ -460,6 +525,7 @@ export function openDirectTurn(
     });
     request.on("end", () => {
       lastInboundAt = Date.now();
+      // Not an inbound application payload: keep the last DATA age honest for evidence.
       note('stream_end', { rstCode: request?.rstCode });
       if (closed) return;
       // Node may emit readable 'end' for RST_STREAM(CANCEL). That is not a successful end.
@@ -485,16 +551,37 @@ export function openDirectTurn(
   return {
     events,
     cancel,
-    getSafeStatus: () => ({
-      httpStatus,
-      grpcStatus,
-      ...(grpcMessage ? { grpcMessage } : {}),
-      ...(http2ResetCode !== null ? { http2ResetCode } : {}),
-      ...(connectionEnd ? { connectionEndObserved: true } : {}),
-      ...(streamCloseCode !== null ? { streamCloseCode } : {}),
-      ended,
-      receivedBytes: received,
-      requestBytes,
-    }),
+    getSafeStatus: () => {
+      const now = Date.now();
+      // Provenance: Node forwards a non-zero session GOAWAY code into request.rstCode,
+      // and a GOAWAY(0) whose lastStreamID excludes our stream also fails it
+      // (REFUSED_STREAM). Both are session-level, not per-stream resets.
+      const sessionGoawayFailed = goawayCode !== null && (goawayCode !== 0 || goawayUnprocessed);
+      const failureScope =
+        sessionGoawayFailed
+          ? "session"
+          : http2ResetCode !== null
+            ? "stream"
+            : streamCloseCode !== null || connectionEnd
+              ? "connection"
+              : null;
+      return {
+        httpStatus,
+        grpcStatus,
+        ...(grpcMessage ? { grpcMessage } : {}),
+        ...(http2ResetCode !== null ? { http2ResetCode } : {}),
+        ...(goawayCode !== null ? { http2GoawayCode: goawayCode } : {}),
+        ...(goawayReason ? { http2GoawayReason: goawayReason } : {}),
+        ...(failureScope ? { http2FailureScope: failureScope } : {}),
+        ...(connectionEnd ? { connectionEndObserved: true } : {}),
+        ...(streamCloseCode !== null ? { streamCloseCode } : {}),
+        pingSentCount,
+        lastApplicationDataAgoMs: Math.max(0, now - lastApplicationInboundAt),
+        transportElapsedMs: Math.max(0, now - transportStartedAt),
+        ended,
+        receivedBytes: received,
+        requestBytes,
+      };
+    },
   };
 }

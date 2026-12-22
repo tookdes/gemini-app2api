@@ -179,6 +179,7 @@ export class Accounts {
             ? "signed_in"
             : "login_required",
       providerMode: ["auto", "robin", "web-agent"].includes(a.providerMode) ? a.providerMode : "auto",
+      manualModelTemporaryChat: typeof a.manualModelTemporaryChat === "boolean" ? a.manualModelTemporaryChat : null,
       modelStates: modelStates(a),
       createdAt: a.createdAt,
       quota: safeQuota(a.quota),
@@ -626,8 +627,10 @@ export class Accounts {
       !input ||
       typeof input !== "object" ||
       Array.isArray(input) ||
-      Object.keys(input).some((k) => !["label", "enabled", "providerMode"].includes(k))
+      Object.keys(input).some((k) => !["label", "enabled", "providerMode", "manualModelTemporaryChat"].includes(k))
     )
+      throw fault("INVALID_ACCOUNT_UPDATE");
+    if (Object.hasOwn(input, "manualModelTemporaryChat") && input.manualModelTemporaryChat !== null && typeof input.manualModelTemporaryChat !== "boolean")
       throw fault("INVALID_ACCOUNT_UPDATE");
     if (input.enabled !== undefined && typeof input.enabled !== "boolean")
       throw fault("INVALID_ACCOUNT_UPDATE");
@@ -640,13 +643,28 @@ export class Accounts {
         input.label.length > 80)
     )
       throw fault("INVALID_ACCOUNT_LABEL");
+    const before = { ...a };
+    if (Object.hasOwn(input, "manualModelTemporaryChat")) {
+      if (input.manualModelTemporaryChat === null) delete a.manualModelTemporaryChat;
+      else a.manualModelTemporaryChat = input.manualModelTemporaryChat;
+    }
     if (input.enabled !== undefined) a.enabled = input.enabled;
     if (input.label !== undefined) a.label = input.label.trim();
     if (input.providerMode !== undefined) {
       if (input.providerMode === "auto") delete a.providerMode;
       else a.providerMode = input.providerMode;
     }
-    this.store.save();
+    try {
+      this.store.save();
+    } catch (error) {
+      if (!error?.stateCommitted) {
+        for (const key of Object.keys(input)) {
+          if (Object.hasOwn(before, key)) a[key] = before[key];
+          else delete a[key];
+        }
+      }
+      throw error;
+    }
   }
   remove(id) {
     this.record(id);

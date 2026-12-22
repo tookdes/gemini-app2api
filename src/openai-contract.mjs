@@ -21,6 +21,13 @@ export const NATIVE_MODELS = Object.freeze(['gemini-neon', 'gemini-carbon', 'gem
 export const MODEL_ALIASES = Object.freeze({ 'gemini-argon': 'gemini-neon' });
 // Native ModeCategory wire values: PRO=3 (Gemini 4 Neon), ULTRA=8 (Gemini 4 Carbon, eligible Google AI Pro / Ultra accounts), FAST=1 (Gemini 4 Hydrogen), FLASH_LITE=6. Never auto/Plus.
 export const MODEL_MODES = Object.freeze({ 'gemini-neon': 3, 'gemini-carbon': 8, 'gemini-hydrogen': 1, 'gemini-flash-lite': 6 });
+// Auto and Flash Lite retain the transport's existing mode; never infer ordinary chat
+// from an absent account preference, plan, quota, or an upstream response.
+export function temporaryChatForAccountModel(account, model, transportDefault = true) {
+  if ([1, 3, 8].includes(MODEL_MODES[canonicalModel(model)]) && typeof account?.manualModelTemporaryChat === 'boolean')
+    return account.manualModelTemporaryChat;
+  return transportDefault;
+}
 export const NATIVE_SEARCH_THINKING_LEVELS = Object.freeze({
   'gemini-neon': Object.freeze([0, 1, 2]),
   'gemini-hydrogen': Object.freeze([0, 1, 2]),

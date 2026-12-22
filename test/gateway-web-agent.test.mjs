@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountProviderRouter, buildWebAgentExtensionHeader, decodeGraphQLStreamItems, detectWebAgentGraphqlSignature, detectWebAgentLocale, GraphQLArrayStreamParser, extractWebAgentSnapshot, isAcceptableResolvedMode, summarizeWebAgentItems, webAgentErrorCode, webAgentSummaryFailureCode, WebAgentProvider, WebAgentTransport } from '../src/gateway/web-agent-provider.mjs';
 import { WebAgentCredentialManager, WebCookieJar, isGoogleCredentialHost } from '../src/gateway/web-agent-auth.mjs';
+import { parse } from '../native-wire/protobuf.mjs';
+import { temporaryChatForAccountModel } from '../src/openai-contract.mjs';
 import { fixture } from './gateway-fixture.mjs';
 import { EventEmitter } from 'node:events';
 import { createResponseDelivery } from '../src/gateway/response-delivery.mjs';
@@ -220,7 +222,7 @@ const progress = (phase, markdownResponse, extra = {}) => ({
   } } },
 });
 function simulatedWeb(...replies) {
-  const posts = [], credential = {};
+  const posts = [], headers = [], credential = {};
   const transport = new WebAgentTransport({ credentialManager: {
     get: async () => credential,
     invalidate() {},
@@ -231,6 +233,7 @@ function simulatedWeb(...replies) {
     async fetchWithCredential(_, url, options) {
       if (options.method !== 'POST') return new Response('mock-xsrf');
       posts.push(JSON.parse(options.body).variables.input.request);
+      headers.push(options.headers);
       const reply = replies.shift();
       assert.notEqual(reply, undefined, 'unexpected retry');
       return reply instanceof Response ? reply : new Response(typeof reply === 'string' ? reply : JSON.stringify(reply));
@@ -239,7 +242,7 @@ function simulatedWeb(...replies) {
   const provider = new WebAgentProvider(fakeAccounts(), { transport });
   const run = (extra = {}, onDelta = () => {}) => provider.runTurn(webAccount.id,
     base([{ role: 'user', content: 'ping' }], extra), onDelta, { owner: 'worker' });
-  return { run, posts, provider };
+  return { run, posts, headers, provider };
 }
 
 test('incomplete Web streams cannot publish progress text, release calls, or seed the cursor', async () => {
@@ -998,4 +1001,24 @@ test('Web Agent records a post-header transport failure without leaking raw erro
     assert.doesNotMatch(JSON.stringify(e.nativeEvidence), /sample-private-detail/);
     return true;
   });
+});
+
+test('Web Agent writes consistent account policy to payload and header; keeps the deployment default when unset', async () => {
+  const {run,provider,posts,headers}=simulatedWeb(...Array.from({length:4},()=>[progress('COMPLETED','ok')]));
+  const rec={...webAccount};
+  provider.accounts.records.set(rec.id,rec);
+  provider.t.temporaryChat=false; // a deployment with a non-default legacy Web setting
+  for(const [override,expected] of [[undefined,false],[true,true],[false,false],[null,false]]) {
+    rec.manualModelTemporaryChat=override;
+    provider.clearSessions(rec.id); // mirrors the admin account action
+    await run();
+    const wire=parse(Buffer.from(headers.at(-1)['x-goog-ext-525001261-bin'],'base64'));
+    assert.equal(wire.some(f=>f.number===8 && f.payload[0]===1),expected);
+    assert.equal(posts.at(-1).isTemporaryChat===true,expected);
+    assert.deepEqual(posts.at(-1).identifiers,{});
+  }
+  for(const model of ['gemini-auto','gemini-flash-lite']) {
+    assert.equal(temporaryChatForAccountModel({manualModelTemporaryChat:false},model),true);
+    assert.equal(temporaryChatForAccountModel({manualModelTemporaryChat:true},model,false),false);
+  }
 });

@@ -60,13 +60,13 @@ function hashContinuationPrefix(policyHash, normalizedMessages) {
 
 /**
  * Shared single-source-of-truth planner for opt-in stateless-client Robin
- * continuation prefix caching (`temporaryChat: true`, Gateway Only).
+ * continuation prefix caching (account-scoped, Gateway Only).
  */
 export function buildContinuationPlan(body, { compiledPolicy } = {}) {
   const ineligible = (bypassReason) => ({ eligible: false, bypassReason, canHit: false, canSeed: false, lastAssistantIdx: -1, prefixHash: null, deltaMessages: null, deltaPrompt: null, fullPromptChars: 0, deltaPromptChars: 0, computeNextPrefixHash: () => null });
   if (!body || typeof body !== "object") return ineligible("invalid_request");
   // store:false prohibits retrievable API responses. With explicit gateway opt-in,
-  // it does not prohibit bounded temporaryChat:true continuation cursors in RAM.
+  // it does not prohibit bounded account-scoped continuation cursors in RAM.
   if (body.native_search) return ineligible("native_search");
   if (body.native_youtube) return ineligible("native_youtube");
   if (body.response_format) return ineligible("response_format");
@@ -193,7 +193,7 @@ function validHandle(convId, contBytes) {
 
 /**
  * RAM-only, bounded LRU single-writer leased conversation cursor store for
- * stateless-client Robin continuation prefix caching (`temporaryChat: true`).
+ * stateless-client Robin continuation prefix caching (account-scoped).
  *
  * Security & correctness invariants:
  * - Keys are process-local HMAC-SHA256 digests over (owner, partition, prefixHash).
@@ -355,6 +355,8 @@ export class ContinuationCache {
       contBytes: Buffer.from(entry.contBytes),
       turns: entry.turns,
       epoch: leaseGuard.epoch,
+      isCurrent: () => !finished && entry.alive && entry.generation === generation &&
+        this.#guardValid(leaseGuard, owner, entry.accountId),
       commit: ({ nextPrefixHash, nextContBytes, nextConvId, savedWireBytes = 0 } = {}) => {
         if (finished) return false;
         finished = true;

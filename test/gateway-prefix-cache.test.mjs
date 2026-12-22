@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fixture } from "./gateway-fixture.mjs";
+import { fixture, tools, toolBlock } from "./gateway-fixture.mjs";
 import { StateStore, parsePrefixCacheEnv } from "../src/gateway/state.mjs";
 import { ContinuationCache, buildContinuationPlan } from "../src/gateway/continuation-cache.mjs";
 import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.mjs";
@@ -1114,4 +1114,90 @@ test("Web Agent and Native Tasks never claim an ordinary Robin prefix hit or dis
     assert.ok((await back.json()).usage.prompt_tokens_details?.cached_tokens > 0);
     assert.equal(f.app.overview().prefixCache.hits, 1);
   }
+});
+
+test("per-account manual-model privacy persists, isolates accounts and protects model verification", async t => {
+  const turns = [];
+  let taskEligible = false;
+  const f = await fixture({ accountCount: 2, turns, nativeTaskBridge: {
+    canHandle() { return taskEligible; }, runTurn() { throw Error("ordinary chat must not enable Google native tools"); }, clear() {},
+  } });
+  t.after(f.close);
+  const set = (id, value) => f.admin(`accounts/${id}`, { method: "PATCH", body: { manualModelTemporaryChat: value } });
+  const check = async (id, model) => {
+    const res = await f.admin(`accounts/${id}/test`, { method: "POST", body: { model } });
+    const json = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(json));
+    return f.seen.at(-1).temporaryChat;
+  };
+  assert.equal(await check("acc-0", "gemini-neon"), true);
+  assert.equal((await set("acc-0", "false")).status, 400);
+  assert.equal((await set("acc-0", false)).status, 200);
+  const rows = (await (await f.admin("accounts")).json()).accounts;
+  assert.equal(rows.find(a => a.id === "acc-0").manualModelTemporaryChat, false);
+  assert.equal(rows.find(a => a.id === "acc-1").manualModelTemporaryChat, null);
+  const disk = JSON.parse(fs.readFileSync(f.store.file));
+  assert.equal(disk.accounts.find(a => a.id === "acc-0").manualModelTemporaryChat, false);
+  assert.equal(Object.hasOwn(disk.accounts.find(a => a.id === "acc-1"), "manualModelTemporaryChat"), false);
+  for (const model of ["gemini-neon", "gemini-argon", "gemini-hydrogen", "gemini-carbon"])
+    assert.equal(await check("acc-0", model), false, model);
+  assert.equal(await check("acc-0", "gemini-flash-lite"), true);
+  assert.equal(await check("acc-1", "gemini-neon"), true);
+  // Use a deterministic single account for the caller-tool test.
+  assert.equal((await f.admin("accounts/acc-1", { method: "PATCH", body: { enabled: false } })).status, 200);
+  taskEligible = true;
+  const messages = [{role:"user",content:"Run the test tool."}];
+  turns.push(toolBlock);
+  const r = await sendChat(f, { model:"gemini-neon", messages, tools });
+  const reply = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(reply));
+  assert.equal(reply.choices[0].message.tool_calls[0].function.name,"fixture_lookup");
+  assert.equal(f.seen.at(-1).temporaryChat,false);
+  assert.notEqual(f.seen.at(-1).allowNativeTools,true);
+  const toolResult = await sendChat(f,{model:"gemini-neon",tools,messages:[...messages,reply.choices[0].message,
+    {role:"tool",tool_call_id:reply.choices[0].message.tool_calls[0].id,content:"OK"}]});
+  assert.equal(toolResult.status,200,JSON.stringify(await toolResult.json()));
+  assert.equal(f.seen.at(-1).temporaryChat,false);
+  taskEligible = false;
+  turns.push({ text:"wrong model", mode:6, attribution:"Used auto model selection" });
+  const wrong = await f.admin("accounts/acc-0/test",{method:"POST",body:{model:"gemini-neon"}});
+  assert.equal((await wrong.json()).error.code,"MODEL_DOWNGRADE_REJECTED");
+  assert.equal(wrong.status,502);
+  assert.equal((await set("acc-0", true)).status, 200);
+  assert.equal(await check("acc-0", "gemini-neon"),true);
+  assert.equal((await set("acc-0", null)).status, 200);
+  assert.equal((await (await f.admin("accounts")).json()).accounts[0].manualModelTemporaryChat,null);
+});
+
+test("switching temporary mode never reuses the previous Robin prefix; same-mode reuse still works", async t => {
+  const f=await fixture({accountCount:1});
+  t.after(f.close);
+  const set=async v=>assert.equal((await f.admin("accounts/acc-0",{method:"PATCH",body:{manualModelTemporaryChat:v}})).status,200);
+  f.store.updateSettings({prefixCacheEnabled:true});
+  let seq=0,cid,latest;
+  f.robin.openTurn=(_,opts)=>{
+    latest=opts;
+    if(!opts.continuation)cid="c_policy_"+(++seq);
+    const id=cid;
+    return { events:(async function* () {
+      yield {type:"frame",bytes:contFrame(id)};
+      yield {type:"frame",bytes:responseFrame("OK",{convId:id})};
+      yield {type:"end",httpStatus:200,grpcStatus:0};
+    })(),cancel(){} };
+  };
+  const messages=[{role:"user",content:"First turn"}];
+  const run=async (temp,expectedHit)=>{
+    const r=await sendChat(f,{model:"gemini-neon",store:false,messages});
+    assert.equal(r.status,200,JSON.stringify(await r.json()));
+    assert.equal(latest.temporaryChat,temp);
+    assert.equal(Boolean(latest.continuation),expectedHit);
+    messages.push({role:"assistant",content:"OK"},{role:"user",content:"More details"});
+  };
+  await run(true,false);
+  await set(false);
+  await run(false,false);
+  await run(false,true);
+  await set(true);
+  await run(true,false);
+  await run(true,true);
 });

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   CANONICAL_BUILT, CANONICAL_IMAGE_COUNT, NATIVE_MODELS, buildCanonicalPrompt,
-  canonicalModel, normalizeChatRequest,
+  canonicalModel, normalizeChatRequest, temporaryChatForAccountModel,
 } from "../openai-contract.mjs";
 import {
   compileToolPolicy, createToolCallSplitter, isCompiledToolPolicy,
@@ -380,6 +380,8 @@ export class WebAgentTransport{
   invalidateAccount(accountId){this.invalidateSlot(accountId);this.credentials.invalidate(accountId);}
   close(){this.slots.clear();this.slotLoads.clear();this.credentials.close?.();}
   async runTurn({account,prompt,model,thinkingLevel,identifiers={},signal}){
+    // Snapshot once, before bootstrap can yield and the account settings can change.
+    const temporaryChat=temporaryChatForAccountModel(account,model,this.temporaryChat);
     let cfg;
     try{cfg=await this.#bootstrap(account,signal);}
     catch(error){
@@ -392,10 +394,10 @@ export class WebAgentTransport{
     // Keep the turn ID stable. Recheck *each* response from the start; a
     // rejected refresh must not lose its status or start another retry cycle.
     const turn=crypto.randomUUID();
-    const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,...(this.temporaryChat?{isTemporaryChat:true}:{}),userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
+    const request={query:{text:prompt,isZeroStatePrompt:false},enableTokenStreaming:true,disableQuiz:false,clientCapabilities:["AST","MULTI_MODE_PICKER"],isAgentChat:true,...(temporaryChat?{isTemporaryChat:true}:{}),userSelectedFeatureMode:"FEATURE_MODE_REMY",clientTurnId:turn,identifiers,requestedModeCategory:mm[0]};
     if(th[0]!=="THINKING_LEVEL_UNSPECIFIED")request.requestedThinkingLevel=th[0];
     const body=()=>JSON.stringify({querySignature:cfg.gqlSignature||SIG,variables:{input:{request,clientTurnId:turn},turnConnections:[],sidebarConnections:[],isAgentDirectMessage:false}});
-    const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,locale:cfg.locale,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",temporaryChat:this.temporaryChat})},body:body(),signal});
+    const send=()=>this.credentials.fetchWithCredential(cfg.credential,ORIGIN+cfg.rpc+"/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",{method:"POST",headers:{Origin:ORIGIN,Referer:ORIGIN+"/","Content-Type":"application/json",Accept:"application/json","X-Framework-XSRF-Token":cfg.xsrf,"x-goog-ext-525001261-bin":buildWebAgentExtensionHeader({bl:cfg.bl,locale:cfg.locale,modeCategory:mm[1],thinkingLevel:th[1],modeId:mid,routingVariantId:cfg.routingVariantId,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC",temporaryChat})},body:body(),signal});
     let refreshedAuth = false, refreshedXsrf = false, result;
     const refreshAuth = async () => {
       this.invalidateAccount(account.id);
@@ -580,6 +582,7 @@ export class AccountProviderRouter{
     if(this.modeFor(accountId,body)==="robin")return this.robin.runTurn(accountId,body,onDelta,context);
     try{return await this.web.runTurn(accountId,body,onDelta,context);}catch(error){error.providerMode="web-agent";throw error;}
   }
-  invalidateAccount(accountId){this.web.invalidateAccount(accountId);}
+  invalidateChatPolicy(accountId){this.web.clearSessions?.(accountId);this.robin.nativeTaskBridge?.clear?.(accountId);}
+  invalidateAccount(accountId){this.web.invalidateAccount(accountId);this.robin.nativeTaskBridge?.clear?.(accountId);}
   close(){this.web.close?.();this.robin.close?.();}
 }

@@ -1014,6 +1014,7 @@ export class NativeTaskBridge {
     this.maxPending = maxPending; this.maxPendingPerOwner = maxPendingPerOwner;
     this.terminalGraceMs = terminalGraceMs;
     this.resuming = new Set();
+    this.activeHandoffs = new Set();
     this.accounts = accounts; this.openTurn = openTurn; this.connect = connect;
     this.enabled = enabled; this.registerTtlMs = registerTtlMs; this.pendingTtlMs = pendingTtlMs;
     this.registered = new Map(); this.registering = new Map(); this.pending = new Map(); this.closed = false;
@@ -1128,17 +1129,21 @@ export class NativeTaskBridge {
   }
 
   async runTurn(accountId, body, onDelta = () => {}, context = {}) {
+    const guard = { accountId, current: true };
+    this.activeHandoffs.add(guard);
     try {
-      const result = await this.runTask(accountId, body, context);
+      const result = await this.runTask(accountId, body, context, guard);
       taskPhase(context, result.calls?.length ? "handoff" : "finish");
       return result;
     } catch (error) {
       if (error?.nativeTaskFallbackSafe) taskPhase(context, "fallback");
       throw error;
+    } finally {
+      this.activeHandoffs.delete(guard);
     }
   }
 
-  async runTask(accountId, body, context) {
+  async runTask(accountId, body, context, guard) {
     if (!this.canHandle(body) || typeof context.owner !== "string" || !context.owner) throw taskError("NATIVE_TASK_UNAVAILABLE", 501, true);
     this.prune();
     const policy = isCompiledToolPolicy(body[CANONICAL_BUILT]?.policy)
@@ -1167,7 +1172,7 @@ export class NativeTaskBridge {
         // sendResponses only queues a local HTTP/2 write; it is not an upstream acknowledgement.
         taskPhase(context, "queued");
         const result = await entry.session.advance();
-        if (result.calls?.length) this.storePending(context.owner, accountId, body, policy, plan, entry.session, result);
+        if (result.calls?.length) this.storePending(context.owner, accountId, body, policy, plan, entry.session, result, guard);
         else entry.session.close();
         return result;
       } catch (error) {
@@ -1204,7 +1209,7 @@ export class NativeTaskBridge {
       if (context.signal?.aborted) throw taskError("NATIVE_TURN_ABORTED", 499);
       await session.start();
       const result = await session.advance();
-      if (result.calls?.length) this.storePending(context.owner, accountId, body, policy, plan, session, result);
+      if (result.calls?.length) this.storePending(context.owner, accountId, body, policy, plan, session, result, guard);
       else session.close();
       return result;
     } catch (error) {
@@ -1222,7 +1227,8 @@ export class NativeTaskBridge {
     }
   }
 
-  storePending(owner, accountId, body, policy, plan, session, result) {
+  storePending(owner, accountId, body, policy, plan, session, result, guard) {
+    if (guard?.current === false) throw taskError("NATIVE_TASK_SESSION_CLOSED");
     const hash = plan.computeNextPrefixHash({ role: "assistant", content: result.content ?? "", tool_calls: result.calls ?? [] });
     if (!hash) {
       session.close();
@@ -1248,8 +1254,9 @@ export class NativeTaskBridge {
     this.pending.set(key, entry);
   }
 
-  clear() {
-    for (const key of this.pending.keys()) this.removePending(key);
+  clear(accountId) {
+    for (const guard of this.activeHandoffs) if (!accountId || guard.accountId === accountId) guard.current = false;
+    for (const [key, entry] of this.pending) if (!accountId || entry.accountId === accountId) this.removePending(key);
   }
 
   close() {

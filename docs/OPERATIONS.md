@@ -118,7 +118,7 @@ Open `/admin/` → sign in → **Accounts** → **Google sign-in**, and complete
 | `GATEWAY_HOST` / `PORT` | `127.0.0.1` / `18989` |
 | `GATEWAY_PUBLIC_ORIGIN` | Exact external browser origin (`https://...` or loopback `http://...`, no path/query/credentials) |
 | `GATEWAY_ADMIN_ORIGIN` | Optional exact browser origin for the Admin UI, including its port but no path. Requires an Admin password. Use HTTPS, or HTTP only over a trusted private network such as your Tailnet. Replaces the Admin UI’s default origin without changing API, MCP, probe, or listener settings. |
-| `GATEWAY_WEB_AGENT_TEMPORARY` | Web Agent temporary chat is on by default. Set `0` to use saved web conversations. Compose forwards this setting. |
+| `GATEWAY_WEB_AGENT_TEMPORARY` | Web Agent deployment default (on; `0` uses ordinary web conversations). The per-account explicit-model setting can override it. |
 | `GATEWAY_NATIVE_CALLER_TOOLS` | Native Tasks is on by default for eligible Robin caller tools. Set `0` to use the prompt protocol instead. Compose forwards this setting. |
 | `GATEWAY_NATIVE_DEVICE_NAME` | Optional Native Tasks display name sent to Google for all accounts (trimmed, no control characters, up to 256 UTF-8 bytes). When blank, the first Native Task saves a random name per account in `state.json` before registration. Keep the state volume to reuse it across restarts. No hostname or identifier is used to generate the name. A Compose or environment override does not overwrite the saved name or change the device ID. |
 | `GATEWAY_ALLOW_REMOTE=1` | Explicit opt-in required when binding non-loopback interfaces (`GATEWAY_PUBLIC_ORIGIN` also required) |
@@ -289,3 +289,23 @@ The web console opens directly on **Accounts** (Mission Control view with the **
 
 - **Refresh all / 全部更新**: Starts or joins (`reused: true`) an authenticated read-only Google `GetUsageInfo` batch (`<= 2` concurrent lookups, `15s` per account, `120s` batch deadline, `30s` per-account throttle) with zero model generation, reporting updated, missing, failed, and skipped counts honestly.
 - **Auto refresh every 5 min / 每 5 分鐘自動更新**: Enabled by default while an authenticated `/admin/` tab is visible in the foreground (with an operator toggle to pause it at any time; automatically paused when the tab is hidden or signed out, and purely synthetic in `?demo=1`).
+
+
+### Temporary chat per account
+
+Open **Accounts → More / details → Provider Transport → Temporary chat for explicit models**.
+The choice applies immediately to new gateway requests on that account; no restart is needed.
+Deployment default preserves existing behavior (Robin temporary; Web Agent follows
+`GATEWAY_WEB_AGENT_TEMPORARY`). **Off · ordinary chat** opts into ordinary conversations
+only for explicit Neon (including its Argon alias), Carbon and Hydrogen. **On · temporary chat**
+forces temporary mode for those models. Neither choice changes Auto, Flash Lite, native Search,
+or the separate opt-in native YouTube flow. On ordinary Robin turns caller functions use the
+prompt tool bridge, not Native Tasks; the gateway does not turn on Google native tools on
+these turns. Model and attribution checks remain in force; this is not a model-access guarantee.
+Ordinary chats may be saved or personalized by Google even with caller `store: false`.
+The gateway does not read or change Gemini Apps Activity. Check its setting yourself if Google
+still resolves explicit models to Auto. Changing policy invalidates that account's cached
+conversation handles; it does not erase history at Google.
+
+Authenticated admin API: `PATCH /admin/api/accounts/:id` with
+`{"manualModelTemporaryChat":false}` (ordinary), `true` (temporary), or `null` (reset).

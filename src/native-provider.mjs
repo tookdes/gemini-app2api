@@ -8,7 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { parse } from '../native-wire/protobuf.mjs';
 import { decodeClientGenerateResponseFields, decodeContinuationResponse } from '../native-wire/robin-current.mjs';
 import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
-import { MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
+import { temporaryChatForAccountModel, MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
 import { safeNativeEvidence } from './gateway/native-evidence.mjs';
 import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
@@ -332,14 +332,17 @@ export class NativeDirectProvider {
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
     if (body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
-    if (this.nativeTaskBridge?.canHandle(body) && typeof context.owner === 'string' && context.owner) {
+    const temporaryChat = temporaryChatForAccountModel(this.authManager.record?.(accountId), body.model);
+    // Native Tasks enables Google's native tools; never grant that capability
+    // in an ordinary conversation. Caller functions still use the prompt bridge.
+    if (temporaryChat && this.nativeTaskBridge?.canHandle(body) && typeof context.owner === 'string' && context.owner) {
       try {
         return await this.nativeTaskBridge.runTurn(accountId, body, onDelta, { ...context, timeoutMs });
       } catch (error) {
         if (!error?.nativeTaskFallbackSafe) throw error;
       }
     }
-    return this[EXECUTE_NATIVE_TURN](accountId, body, onDelta, { ...context, timeoutMs });
+    return this[EXECUTE_NATIVE_TURN](accountId, body, onDelta, { ...context, timeoutMs, temporaryChat });
   }
 
   /** Internal turn executor shared by ordinary turns and injected native tool runners without re-dispatching. */
@@ -617,7 +620,7 @@ export class NativeDirectProvider {
         phase = 'open';
         let markOpenHeaders = null;
         try { markOpenHeaders = context.timing?.openStart?.() ?? null; } catch {}
-        turn = openTurn(token, { messages, images: attachments, temporaryChat: true,
+        turn = openTurn(token, { messages, images: attachments, temporaryChat: context.temporaryChat !== false,
           ...(continuationRequest ? { continuation: continuationRequest.bytes } : {}),
           modeCategory: isAutoModel ? null : modeCategory,
           thinkingLevel: isAutoModel ? null : body.thinking_level,

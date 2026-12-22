@@ -26,7 +26,7 @@ import {
   NATIVE_TASK_CONSTANTS,
 } from "../src/gateway/native-task-bridge.mjs";
 import { NativeDirectProvider } from "../src/native-provider.mjs";
-import { buildCanonicalPrompt, normalizeChatRequest, normalizeResponsesRequest } from "../src/openai-contract.mjs";
+import { buildCanonicalPrompt, normalizeChatRequest, normalizeResponsesRequest, temporaryChatForAccountModel } from "../src/openai-contract.mjs";
 import { compileToolPolicy } from "../src/tool-protocol.mjs";
 import { AccountProviderRouter } from "../src/gateway/web-agent-provider.mjs";
 
@@ -622,5 +622,35 @@ test("ordered Tasks: thrown ProcessQuery HTTP 429 or gRPC 8 reaches routing inst
       error => error.status === 429 && error.code === "NATIVE_QUOTA_EXHAUSTED" &&
         error.nativeEvidence?.upstreamHttpStatus === status.httpStatus);
     assert.equal(replays, 0);
+  }
+});
+
+test("per-account privacy invalidation discards pending and late Tasks only for that account", async t => {
+  const {run,bridge}=testTasks(t);
+  const first=await run();
+  assert.equal(bridge.selectionHintFor("owner",replay(first)).preferredAccountId,"acct");
+  bridge.clear("other-account");
+  assert.equal(bridge.pending.size,1);
+  bridge.clear("acct");
+  assert.equal(bridge.pending.size,0);
+  const started=Promise.withResolvers(), release=Promise.withResolvers();
+  const register=bridge.ensureRegistered.bind(bridge);
+  bridge.ensureRegistered=async (...args)=>{started.resolve(); await release.promise; return register(...args);};
+  const late=run();
+  await started.promise;
+  bridge.clear("acct"); release.resolve();
+  await assert.rejects(late,{code:"NATIVE_TASK_SESSION_CLOSED"});
+  assert.equal(bridge.pending.size,0);
+});
+
+test("ordinary manual Robin wire omits field 31 but keeps native tools disabled", () => {
+  for (const [preference, model, expected] of [[false,"gemini-neon",false],[true,"gemini-neon",true],
+     [undefined,"gemini-neon",true],[false,"gemini-flash-lite",true]]) {
+    const temporaryChat=temporaryChatForAccountModel({manualModelTemporaryChat:preference},model);
+    const wire=buildConsumerToolInitial({userText:"synthetic",temporaryChat,
+      modeCategory:model==="gemini-neon" ? 3 : 6, allowNativeTools:false});
+    const template=one(one(one(wire,1000).payload,1001).payload,1).payload;
+    assert.equal(one(template,31)!==null,expected);
+    assert.equal(scalar(one(template,15)),1);
   }
 });

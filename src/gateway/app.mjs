@@ -785,6 +785,7 @@ export function createGateway({
         const canUseDelta = Boolean(
           lease &&
           !leaseSettled &&
+          lease.isCurrent() &&
           !deltaAttemptedOnLease &&
           acc === lease.accountId &&
           trace.providerMode !== "web-agent" &&
@@ -1482,10 +1483,23 @@ export function createGateway({
         if (acc && req.method === "PATCH") {
           const body = await readJson(req, 4096);
           if (req.aborted || res.destroyed) return;
-          accounts.update(acc[1], body);
-          provider.invalidateAccount?.(acc[1]);
-          if (active) settingsInvalidationPending = true;
-          else provider.sessions?.clear();
+          try {
+            accounts.update(acc[1], body);
+          } catch (error) {
+            // A post-rename durability failure can still commit the new policy.
+            if (error?.stateCommitted) {
+              provider.invalidateAccount?.(acc[1]);
+              auditEvent("account.updated", acc[1]);
+            }
+            throw error;
+          }
+          if (Object.keys(body).length === 1 && Object.hasOwn(body, "manualModelTemporaryChat")) {
+            provider.invalidateChatPolicy?.(acc[1]);
+          } else {
+            provider.invalidateAccount?.(acc[1]);
+            if (active) settingsInvalidationPending = true;
+            else provider.sessions?.clear();
+          }
           auditEvent("account.updated", acc[1]);
           return json(res, { ok: true });
         }

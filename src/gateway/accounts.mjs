@@ -233,8 +233,7 @@ export class Accounts {
         providerStates: account.providerStates,
       };
     account.lastError = error;
-    // Persist under the shared wire-identity key so gemini-helium and gemini-helium-low can never
-    // hold contradictory evidence for the same mode-1 Helium request.
+    // Persist under the shared wire-identity key so aliases/variants of a mode hold one record.
     const stateKey = providerStateKey(error.model);
     // modelState() still reads a legacy `gemini-hydrogen` snapshot as the canonical Helium record;
     // a downgrade must tombstone the canonical key whenever either record claims verification,

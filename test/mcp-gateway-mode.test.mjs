@@ -1007,7 +1007,7 @@ test('MCP App UI supports Direct <-> Gateway switching, Save & Test, masked key,
     subscriptionTier: 'pro',
     tierLabel: 'Google AI Pro',
     tierConfirmed: true,
-    availableModels: ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto'],
+    availableModels: ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto'],
     eligibleModels: ['gemini-neon', 'gemini-helium'],
     autoResolvedModel: 'gemini-neon',
     quotaIncluded: false,
@@ -1042,6 +1042,7 @@ test('MCP App UI supports Direct <-> Gateway switching, Save & Test, masked key,
         } else if (msg.method === 'tools/call') {
           toolCalls.push(msg.params);
           const args = msg.params.arguments || {};
+          let customStructuredContent = null;
           if (args.action === 'set_connection_mode') {
             currentMode = args.connection_mode;
           } else if (args.action === 'save_gateway_config') {
@@ -1052,6 +1053,46 @@ test('MCP App UI supports Direct <-> Gateway switching, Save & Test, masked key,
             };
           } else if (args.action === 'clear_gateway_config') {
             savedGw = null;
+          } else if (args.action === 'enable_antigravity_routing') {
+            customStructuredContent = {
+              ...buildMockState({ notice: 'Configured' }),
+              connectionMode: 'gateway',
+              antigravityRouting: {
+                supported: true,
+                enabled: true,
+                managedByPlugin: true,
+                externallyModified: false,
+                unmanagedConflict: false,
+                configCorrupt: false,
+                canEnable: true,
+                urlEligible: true,
+                hasGatewayApiKey: true,
+                gatewayModeActive: true,
+                configuredUrl: 'http://127.0.0.1:49688',
+                defaultModelId: 'gemini-neon',
+                modelIds: ['gemini-neon', 'gemini-helium'],
+                overrides: { hasAdminSettings: false, envVars: [], hasHigherPrecedenceOverride: false },
+              },
+            };
+          } else if (args.action === 'disable_antigravity_routing') {
+            customStructuredContent = {
+              ...buildMockState({ notice: 'Restored' }),
+              connectionMode: 'direct',
+              antigravityRouting: {
+                supported: true,
+                enabled: false,
+                managedByPlugin: false,
+                externallyModified: false,
+                unmanagedConflict: false,
+                configCorrupt: false,
+                canEnable: false,
+                urlEligible: true,
+                hasGatewayApiKey: true,
+                gatewayModeActive: false,
+                modelIds: [],
+                overrides: { hasAdminSettings: false, envVars: [], hasHigherPrecedenceOverride: false },
+              },
+            };
           }
           queueMicrotask(() => {
             winListeners.get('message')?.({
@@ -1060,7 +1101,7 @@ test('MCP App UI supports Direct <-> Gateway switching, Save & Test, masked key,
               data: {
                 jsonrpc: '2.0',
                 id: msg.id,
-                result: { structuredContent: buildMockState({ notice: 'OK' }) },
+                result: { structuredContent: customStructuredContent || buildMockState({ notice: 'OK' }) },
               },
             });
           });
@@ -1219,6 +1260,125 @@ test('MCP App UI supports Direct <-> Gateway switching, Save & Test, masked key,
   });
   assert.match(root.textContent, /重設設定/);
   assert.doesNotMatch(root.textContent, /使用 Google 登入/);
+
+  // 8. Antigravity Model Routing card DOM flow: Enable confirmation -> Disable in Direct Mode -> Force Restore on drift
+  const pushState = (sc) => {
+    winListeners.get('message')({
+      source: mockWindow.parent,
+      origin: 'https://host.local',
+      data: {
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: { structuredContent: sc },
+      },
+    });
+  };
+  pushState({
+    ...buildMockState(),
+    connectionMode: 'gateway',
+    antigravityRouting: {
+      supported: true,
+      enabled: false,
+      managedByPlugin: false,
+      externallyModified: false,
+      unmanagedConflict: false,
+      configCorrupt: false,
+      canEnable: true,
+      urlEligible: true,
+      hasGatewayApiKey: true,
+      gatewayModeActive: true,
+      modelIds: [],
+      overrides: { hasAdminSettings: false, envVars: [], hasHigherPrecedenceOverride: false },
+    },
+  });
+  const agyEnableBtn = root.querySelector('[data-role="antigravity-enable-btn"]');
+  assert.ok(agyEnableBtn, 'expected Antigravity Enable button');
+  agyEnableBtn.click();
+  const agyConfirmBtn = root.querySelector('[data-role="antigravity-confirm-enable-btn"]');
+  assert.ok(agyConfirmBtn, 'expected inline confirmation box before writing config.json');
+  const callsBeforeAgyEnable = toolCalls.length;
+  agyConfirmBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const enableCall = toolCalls.slice(callsBeforeAgyEnable).find((c) => c.arguments?.action === 'enable_antigravity_routing');
+  assert.ok(enableCall, 'expected confirmed enable_antigravity_routing tool call');
+  assert.equal(enableCall.arguments.confirmed, true);
+  assert.ok(root.querySelector('[data-role="agy-top-restart-callout"]'), 'expected top restart callout after enable');
+  assert.ok(root.querySelector('[data-role="agy-restart-stepper"]'), 'expected restart stepper after enable');
+  assert.match(root.textContent, /需要重新啟動/);
+  assert.match(root.textContent, /已寫入路由設定/);
+  assert.doesNotMatch(root.textContent, /[嘅唔喺啲咗佢畀俾嚟咩冇]/);
+  const dismissBtn = root.querySelector('[data-role="agy-restart-dismiss-btn"]');
+  assert.ok(dismissBtn, 'expected dismiss button on top restart callout');
+  dismissBtn.click();
+  assert.equal(root.querySelector('[data-role="agy-top-restart-callout"]'), null, 'expected top restart callout to dismiss');
+  assert.ok(root.querySelector('[data-role="agy-restart-stepper"]'), 'expected restart stepper to remain visible after dismiss');
+
+  // Direct mode with active managed routing still exposes Disable & Restore
+  pushState({
+    ...buildMockState(),
+    connectionMode: 'direct',
+    antigravityRouting: {
+      supported: true,
+      enabled: true,
+      managedByPlugin: true,
+      externallyModified: false,
+      unmanagedConflict: false,
+      configCorrupt: false,
+      canEnable: false,
+      urlEligible: true,
+      hasGatewayApiKey: true,
+      gatewayModeActive: false,
+      configuredUrl: 'http://127.0.0.1:49688',
+      defaultModelId: 'gemini-neon',
+      modelIds: ['gemini-neon', 'gemini-helium'],
+      overrides: { hasAdminSettings: false, envVars: [], hasHigherPrecedenceOverride: false },
+    },
+  });
+  const agyDisableBtn = root.querySelector('[data-role="antigravity-disable-btn"]');
+  assert.ok(agyDisableBtn, 'Disable & Restore must remain available in Direct Mode');
+  assert.ok(root.querySelector('[data-role="agy-cli-tip"]'), 'CLI emergency restore tip must be visible');
+  assert.ok(root.querySelector('[data-role="agy-cli-copy-btn"]'), 'CLI copy button must exist in recovery box');
+  agyDisableBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const restartCalloutAfterDisable = root.querySelector('[data-role="agy-top-restart-callout"]');
+  assert.ok(restartCalloutAfterDisable, 'expected top restart callout to reappear after disable');
+  assert.match(restartCalloutAfterDisable.textContent, /已還原原始設定/);
+  assert.ok(root.querySelector('[data-role="agy-restart-stepper"]'), 'expected restart stepper to remain visible after disable');
+
+  // External drift exposes Force Restore + confirmation
+  pushState({
+    ...buildMockState(),
+    connectionMode: 'direct',
+    antigravityRouting: {
+      supported: true,
+      enabled: true,
+      managedByPlugin: true,
+      externallyModified: true,
+      unmanagedConflict: false,
+      configCorrupt: false,
+      canEnable: false,
+      urlEligible: true,
+      hasGatewayApiKey: true,
+      gatewayModeActive: false,
+      configuredUrl: 'https://edited.example',
+      defaultModelId: 'gemini-neon',
+      modelIds: ['gemini-neon'],
+      overrides: { hasAdminSettings: false, envVars: ['AGY_LLM_GATEWAY_URL'], hasHigherPrecedenceOverride: true },
+    },
+  });
+  assert.ok(root.querySelector('[data-role="agy-override-env"]'), 'env override warning must render');
+  const agyForceBtn = root.querySelector('[data-role="antigravity-force-disable-btn"]');
+  assert.ok(agyForceBtn, 'expected Force Restore button on drift');
+  agyForceBtn.click();
+  const agyConfirmForceBtn = root.querySelector('[data-role="antigravity-confirm-force-disable-btn"]');
+  assert.ok(agyConfirmForceBtn, 'expected Force Restore inline confirmation');
+  const callsBeforeForce = toolCalls.length;
+  agyConfirmForceBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  const forceCall = toolCalls.slice(callsBeforeForce).find((c) => c.arguments?.action === 'disable_antigravity_routing');
+  assert.ok(forceCall, 'expected disable_antigravity_routing force call');
+  assert.equal(forceCall.arguments.force, true);
+  assert.equal(forceCall.arguments.confirmed, true);
 
   // Clean up timers via teardown
   winListeners.get('pagehide')?.();

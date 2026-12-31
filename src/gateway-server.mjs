@@ -6,6 +6,7 @@ import {
   validateSettings,
   parseNativeYoutubeEnv,
   parsePrefixCacheEnv,
+  parseAutoDeleteConversationsEnv,
   parseQueueWaitMsEnv,
   parseQueueMaxPendingEnv,
   parseDowngradeBackoffRetriesEnv,
@@ -49,6 +50,7 @@ try {
   const nativeYoutubeDefault = parseNativeYoutubeEnv(process.env.GATEWAY_NATIVE_YOUTUBE);
   const prefixCacheDefault = parsePrefixCacheEnv(process.env.GATEWAY_PREFIX_CACHE);
   const accountOrder = parseAccountOrder(process.env.GATEWAY_ACCOUNT_ORDER);
+  const autoDeleteConversationsDefault = parseAutoDeleteConversationsEnv(process.env.GATEWAY_AUTO_DELETE_CONVERSATIONS);
   const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
@@ -57,6 +59,7 @@ try {
   store = new StateStore({
     nativeYoutubeDefault,
     prefixCacheDefault,
+    autoDeleteConversationsDefault,
     queueWaitMsDefault,
     queueMaxPendingDefault,
     downgradeBackoffRetriesDefault,

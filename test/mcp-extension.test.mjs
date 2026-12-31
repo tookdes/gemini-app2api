@@ -411,7 +411,7 @@ test('ask_gemini, gemini_search, and gemini_quota work in direct mode and free-t
 
 test('MCP ask_gemini offers gemini-carbon in the direct schema, sends native mode 8 on Ultra, and still routes Free to gemini-auto', async () => {
   const direct = MCP_TOOL_DEFINITIONS.find((x) => x.name === 'ask_gemini').inputSchema.properties.model.enum;
-  assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(direct, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
   // The handlers expose the same direct enum (the standalone extension is direct native HTTP/2 only).
   const handlerEnum = createMcpToolHandlers({ authManager: {} }).tools.find((x) => x.name === 'ask_gemini').inputSchema.properties.model.enum;
   assert.deepEqual(handlerEnum, direct);
@@ -1102,7 +1102,7 @@ test('MCP App account UI resource, non-blocking OAuth login/callback/cancel/logo
   assert.equal(completed.result.structuredContent.subscriptionTier, 'pro');
   assert.equal(completed.result.structuredContent.tierLabel, 'AI Pro');
   assert.match(completed.result.content[0].text, /alice\.test@example\.com/);
-  assert.deepEqual(completed.result.structuredContent.eligibleModels, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(completed.result.structuredContent.eligibleModels, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
   assert.equal(completed.result.structuredContent.quotaRows.length, 1);
   assert.equal(completed.result.structuredContent.quotaRows[0].remainingPercent, 70);
   assert.equal(termsAccepted, 1);
@@ -1233,6 +1233,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
     video: true,
     search: true,
     youtube: false,
+    worker: true,
   });
   assert.equal(agyStore.readState().defaultModel, 'auto');
 
@@ -1248,6 +1249,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
     video: true,
     search: true,
     youtube: false,
+    worker: true,
   });
   assert.equal(defaultStore.readState().defaultModel, 'auto');
   // Fresh store instance reloads persisted profile
@@ -1258,14 +1260,15 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
     video: true,
     search: true,
     youtube: true,
+    worker: true,
   });
   assert.equal(agyReloaded.readState().defaultModel, 'gemini-helium');
   // Invalid defaultModel rejects cleanly
   assert.throws(() => agyStore.setDefaultModel('not-a-model'), { code: 'INVALID_MODEL' });
 
-  // 2. Legacy unknown key (e.g. removed `worker` toggle) is ignored safely; corrupt flag fails closed
+  // 2. Legacy unknown key (e.g. removed `legacy_unknown` toggle) is ignored safely; corrupt flag fails closed
   const raw = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-  raw.profiles.default = { features: { image: false, search: true, youtube: false, worker: false } };
+  raw.profiles.default = { features: { image: false, search: true, youtube: false, legacy_unknown: false } };
   fs.writeFileSync(settingsPath, JSON.stringify(raw, null, 2), { mode: 0o600 });
   assert.equal(defaultStore.readState().corrupt, false);
   assert.equal(defaultStore.readState().features.image, false);
@@ -1275,13 +1278,13 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
 
   const corruptProfileState = agyStore.readState();
   assert.equal(corruptProfileState.corrupt, true);
-  assert.deepEqual(corruptProfileState.features, { image: false, music: false, video: false, search: false, youtube: false });
+  assert.deepEqual(corruptProfileState.features, { image: false, music: false, video: false, search: false, youtube: false, worker: false });
   assert.throws(() => agyStore.setFeature('search', true), { code: 'SETTINGS_CORRUPT' });
   assert.throws(() => agyStore.setDefaultModel('gemini-neon'), { code: 'SETTINGS_CORRUPT' });
   // resetFeatures recovers antigravity (including defaultModel) while preserving valid sibling profile "default"
   const recovered = agyStore.resetFeatures();
   assert.equal(recovered.corrupt, false);
-  assert.deepEqual(recovered.features, { image: true, music: true, video: true, search: true, youtube: false });
+  assert.deepEqual(recovered.features, { image: true, music: true, video: true, search: true, youtube: false, worker: true });
   assert.equal(recovered.defaultModel, 'auto');
   assert.equal(defaultStore.readState().features.image, false);
 
@@ -1289,7 +1292,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   const corruptPayload = '{corrupt json payload';
   fs.writeFileSync(settingsPath, corruptPayload, { mode: 0o600 });
   assert.equal(agyStore.readState().corrupt, true);
-  assert.deepEqual(agyStore.readState().features, { image: false, music: false, video: false, search: false, youtube: false });
+  assert.deepEqual(agyStore.readState().features, { image: false, music: false, video: false, search: false, youtube: false, worker: false });
   assert.throws(() => agyStore.setFeature('image', true), { code: 'SETTINGS_CORRUPT' });
   const resetAfterCorrupt = agyStore.resetFeatures();
   assert.equal(resetAfterCorrupt.corrupt, false);
@@ -1481,7 +1484,8 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   assert.match(html, /account-email/);
   assert.match(html, /role/);
   assert.doesNotMatch(html, /Switch Account/);
-  assert.doesNotMatch(html, /ask_gemini/);
+  assert.match(html, /data-feature-toggle/);
+  assert.match(html, /workerDisabledDesc/);
   assert.doesNotMatch(html, /How to use:/);
   assert.doesNotMatch(html, /TOS_NOT_ACCEPTED/);
   assert.doesNotMatch(html, /innerHTML/);
@@ -1699,7 +1703,7 @@ test('MCP App post-login accept_terms requires explicit UI confirmation, persist
   assert.equal(st0.structuredContent.subscriptionTier, 'plus');
   assert.equal(st0.structuredContent.tierConfirmed, true);
   assert.equal(st0.structuredContent.termsAccepted, false);
-  assert.deepEqual(st0.structuredContent.eligibleModels, ['gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(st0.structuredContent.eligibleModels, ['gemini-helium', 'gemini-auto']);
   assert.equal(st0.structuredContent.eligibleModels.includes('gemini-neon'), false);
   assert.equal(st0.structuredContent.eligibleModels.includes('gemini-carbon'), false);
 
@@ -3023,13 +3027,14 @@ test('ask_gemini defers thinking validation until the effective model is known: 
   t.after(() => handlers.dispose());
 
   // Invalid thinking_level: 3 used to be rejected against the default gemini-neon before the worker
-  // default model resolved to gemini-helium-low (fixed level 1 ignores caller hints).
+  // default model resolved to gemini-auto (via retired gemini-helium-low alias; smart selection ignores caller hints).
   const setRes = await handlers.callTool('gemini_account_ui_action', { action: 'set_default_model', model: 'gemini-helium-low' }, { clientSupportsMcpApps: true });
   assert.equal(setRes.isError, undefined);
   const low = await handlers.callTool('ask_gemini', { prompt: 'hi', thinking_level: 3 });
   assert.equal(low.isError, undefined, low.content?.[0]?.text);
-  assert.equal(seen.at(-1).modeCategory, 1);
-  assert.equal(seen.at(-1).thinkingLevel, 1);
+  assert.equal(seen.at(-1).modeCategory, null);
+  assert.equal(seen.at(-1).smartModelSelection, true);
+  assert.equal(seen.at(-1).thinkingLevel, null);
 
   // Explicit gemini-neon on a Free account resolves to gemini-auto, which also ignores hints.
   activeTier = 'free';
@@ -3677,4 +3682,195 @@ test('MCP App UI hides warning cards in Gateway mode and auto-detects History/Me
   await flush();
   assert.equal(partialAttempt, 2);
   assert.equal(partialHarness.rootEl.querySelector('[data-role="privacy-incomplete-card"]'), null, 'successful Recheck must clear the incomplete-check card');
+});
+
+test('Issue #52: OAuth loopback and MCP auth classify timeout/proxy/network vs rejection and extend callback RPC timeout', async (t) => {
+  const TEST_PROFILE = {
+    clientId: '1234567890-testclient.apps.googleusercontent.com',
+    clientSecret: 'test-secret',
+    scopes: ['https://www.googleapis.com/auth/flexible-api'],
+    redirectHost: 'localhost',
+    nativeLoopback: true,
+  };
+
+  // 1. Loopback HTTP callback classifies TimeoutError (504), proxy errors (502),
+  //    network failures (502), invalid JSON (502), and real Google rejections (400).
+  const cases = [
+    {
+      name: 'timeout',
+      fetchImpl: async () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); },
+      expectedStatus: 504,
+      expectedCode: 'OAUTH_TIMEOUT',
+      bodyMatch: /timed out/i,
+    },
+    {
+      name: 'proxy',
+      fetchImpl: async () => { throw new Error('PROXY_CONNECT_REJECTED_407'); },
+      expectedStatus: 502,
+      expectedCode: 'OAUTH_PROXY_ERROR',
+      bodyMatch: /proxy/i,
+    },
+    {
+      name: 'network',
+      fetchImpl: async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); },
+      expectedStatus: 502,
+      expectedCode: 'OAUTH_NETWORK_ERROR',
+      bodyMatch: /Could not reach Google/i,
+    },
+    {
+      name: 'invalid_json',
+      fetchImpl: async () => new Response('not-json', { status: 502 }),
+      expectedStatus: 502,
+      expectedCode: 'OAUTH_INVALID_RESPONSE',
+      bodyMatch: /invalid token response/i,
+    },
+    {
+      name: 'json_null_shape',
+      fetchImpl: async () => new Response('null', { status: 200, headers: { 'content-type': 'application/json' } }),
+      expectedStatus: 502,
+      expectedCode: 'OAUTH_INVALID_RESPONSE',
+      bodyMatch: /invalid token response/i,
+    },
+    {
+      name: 'body_read_timeout',
+      fetchImpl: async (_url, init) => ({
+        ok: true,
+        status: 200,
+        text: () => new Promise((_resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(init.signal.reason || new DOMException('Aborted', 'TimeoutError'));
+            return;
+          }
+          init?.signal?.addEventListener('abort', () => {
+            reject(init.signal.reason || new DOMException('Aborted', 'TimeoutError'));
+          }, { once: true });
+        }),
+      }),
+      deps: { timeoutMs: 25 },
+      expectedStatus: 504,
+      expectedCode: 'OAUTH_TIMEOUT',
+      bodyMatch: /timed out/i,
+    },
+    {
+      name: 'invalid_grant',
+      fetchImpl: async () => new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'secret-detail' }), { status: 400 }),
+      expectedStatus: 400,
+      expectedCode: 'invalid_grant',
+      bodyMatch: /Token exchange was rejected/i,
+    },
+  ];
+
+  for (const c of cases) {
+    const session = await realStartLoopbackLogin(TEST_PROFILE, { ...(c.deps || {}), fetchImpl: c.fetchImpl });
+    const stateParam = new URL(session.authorizationUrl).searchParams.get('state');
+    const cbRes = await fetch(`${session.redirectUri}/?state=${encodeURIComponent(stateParam)}&code=test-code`);
+    const cbText = await cbRes.text();
+    assert.equal(cbRes.status, c.expectedStatus, `${c.name}: HTTP status`);
+    assert.match(cbText, c.bodyMatch, `${c.name}: response body`);
+    assert.ok(!cbText.includes('secret-detail'), `${c.name}: must never echo upstream body`);
+    await assert.rejects(session.done, (err) => err?.code === c.expectedCode, `${c.name}: error code`);
+  }
+
+  // Caller abort during body read maps to LOGIN_ABORTED (not OAUTH_INVALID_RESPONSE or OAUTH_TIMEOUT).
+  {
+    const callerAc = new AbortController();
+    await assert.rejects(
+      realRefreshNativeCredential(TEST_PROFILE, 'refresh-tok', {
+        signal: callerAc.signal,
+        timeoutMs: 5000,
+        fetchImpl: async (_url, init) => ({
+          ok: true,
+          status: 200,
+          text: () => new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(init.signal.reason || new DOMException('Aborted', 'AbortError'));
+            }, { once: true });
+            setTimeout(() => callerAc.abort(), 15);
+          }),
+        }),
+      }),
+      (err) => err?.code === 'LOGIN_ABORTED',
+      'caller abort during body read',
+    );
+  }
+
+  // 2. MCP authManager surfaces OAUTH_TIMEOUT on completeLoginCallback instead of mislabeling INVALID_CALLBACK_URL.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-issue52-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const authPath = path.join(dir, 'auth.json');
+  const authManager = createMcpAuthManager({
+    authPath,
+    defaultProfile: TEST_PROFILE,
+    startLoopbackLogin: (cfg, opts) =>
+      realStartLoopbackLogin(cfg, {
+        ...opts,
+        fetchImpl: async () => {
+          throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        },
+      }),
+    refreshNativeCredential: async () => { throw new Error('unused'); },
+  });
+  t.after(() => authManager.dispose());
+  const flow = await authManager.beginLogin();
+  const stateParam = new URL(flow.authorizationUrl).searchParams.get('state');
+  await assert.rejects(
+    authManager.completeLoginCallback(flow.flowId, `${flow.redirectUri}/?state=${encodeURIComponent(stateParam)}&code=abc`),
+    (err) => err?.code === 'OAUTH_TIMEOUT' && /HTTPS_PROXY|proxy/i.test(err.message),
+  );
+
+  // 3. MCP account-app uses 45s CALLBACK_RPC_TIMEOUT_MS and matches nativeLoopback root callback path in placeholder.
+  const html = renderAccountAppHtml();
+  assert.match(html, /CALLBACK_RPC_TIMEOUT_MS = 45000/);
+  assert.match(html, /http:\/\/localhost:\.\.\.\/\?state=\.\.\.&code=\.\.\./);
+});
+
+test('Worker Subagent toggle disables ask_gemini, emits toolsChanged, blocks with [FEATURE_DISABLED], and restores cleanly', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-worker-toggle-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, 'settings.json');
+  const store = createMcpFeatureSettingsStore({ settingsPath, profile: 'antigravity' });
+
+  let authCalls = 0;
+  const handlers = createMcpToolHandlers({
+    authManager: {
+      getValidCredential: async () => {
+        authCalls += 1;
+        return { access: 'tok', accountEpoch: 1 };
+      },
+      status: () => ({ signedIn: false }),
+    },
+    featureSettings: store,
+    env: {},
+  });
+  t.after(() => handlers.dispose());
+
+  let toolsChangedCount = 0;
+  handlers.onToolsChanged(() => { toolsChangedCount += 1; });
+
+  assert.equal(handlers.getTools().some((tool) => tool.name === 'ask_gemini'), true);
+
+  const offRes = await handlers.callTool(
+    'gemini_account_ui_action',
+    { action: 'set_feature', feature: 'worker', enabled: false },
+    { clientSupportsMcpApps: true },
+  );
+  assert.equal(offRes.isError, undefined);
+  assert.equal(offRes.structuredContent.features.items.find((f) => f.id === 'worker').enabled, false);
+  assert.equal(toolsChangedCount, 1);
+  assert.equal(handlers.getTools().some((tool) => tool.name === 'ask_gemini'), false);
+
+  const blocked = await handlers.callTool('ask_gemini', { prompt: 'hi' });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /^\[FEATURE_DISABLED\]/);
+  assert.equal(authCalls, 0);
+
+  const onRes = await handlers.callTool(
+    'gemini_account_ui_action',
+    { action: 'set_feature', feature: 'worker', enabled: true },
+    { clientSupportsMcpApps: true },
+  );
+  assert.equal(onRes.isError, undefined);
+  assert.equal(onRes.structuredContent.features.items.find((f) => f.id === 'worker').enabled, true);
+  assert.equal(toolsChangedCount, 2);
+  assert.equal(handlers.getTools().some((tool) => tool.name === 'ask_gemini'), true);
 });

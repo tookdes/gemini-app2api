@@ -32,7 +32,7 @@ const MAX_GATEWAY_API_KEY_LENGTH = 4096;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const PRINTABLE_ASCII_TOKEN_RE = /^[\x21-\x7e]+$/;
 export const SAFE_GATEWAY_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
-const GATEWAY_ENDPOINT_SUFFIX_RE = /\/(?:v1\/(?:chat\/completions|responses|models|images\/generations|music\/generations|videos\/generations)|v1|mcp)$/i;
+const GATEWAY_ENDPOINT_SUFFIX_RE = /\/(?:v1\/(?:chat\/completions|responses|models|images\/generations|music\/generations|videos\/generations)|v1beta|v1|mcp)$/i;
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const LOCK_TIMEOUT_MS = 3_000;
 const LOCK_RETRY_MIN_MS = 5;
@@ -75,6 +75,13 @@ export const FEATURE_DEFINITIONS = Object.freeze([
     label: 'YouTube Summary',
     description: 'Opt-in: summarize public YouTube videos via Gemini App (non-temporary chat with best-effort cleanup; untrusted video content can carry prompt-injection risks when Workspace extensions are connected).',
     defaultEnabled: false,
+  }),
+  Object.freeze({
+    id: 'worker',
+    toolName: 'ask_gemini',
+    label: 'Worker Subagent (ask_gemini)',
+    description: 'Allow gemini-app-worker and ask_gemini offloading on Gemini App quota. Turn OFF to disable completely.',
+    defaultEnabled: true,
   }),
 ]);
 

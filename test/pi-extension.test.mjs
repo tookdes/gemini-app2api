@@ -1198,7 +1198,7 @@ test('/gemini-quota command fetches token via modelRegistry and formats usage ro
   );
 
   assert.equal(registeredProvider.id, 'gemini-app');
-  assert.equal(MODELS.length, 6);
+  assert.equal(MODELS.length, 4);
   assert.ok(registeredCommands.has('gemini-quota'));
 
   await registeredCommands.get('gemini-quota').handler('', {
@@ -1262,7 +1262,7 @@ test('Pi CLI offline smoke test loads ./extensions/pi and registers gemini-app m
   assert.match(result.stdout, /gemini-neon/);
   assert.match(result.stdout, /gemini-carbon/);
   assert.match(result.stdout, /gemini-helium/);
-  assert.match(result.stdout, /gemini-flash-lite/);
+  assert.doesNotMatch(result.stdout, /gemini-flash-lite/);
   assert.match(result.stdout, /gemini-auto/);
 });
 
@@ -1544,7 +1544,7 @@ test('registerGeminiAppExtension falls back to 2-arg registerProvider(id, config
   const { id, config } = registeredByName[0];
   assert.equal(id, 'gemini-app');
   assert.equal(config.api, 'gemini-app-api');
-  assert.equal(config.models.length, 6);
+  assert.equal(config.models.length, 4);
   assert.equal(config.oauth.getApiKey({ access: 'cred-token' }), 'cred-token');
 
   const cred = await config.oauth.login({
@@ -1713,7 +1713,7 @@ test('auth.login and auth.refresh detect subscriptionTier via GetUserStatus with
   const freeCred = await loginPromise;
   assert.equal(freeCred.subscriptionTier, 'free');
   assert.equal(freeCred.subscriptionRpc, 'GetUserStatus');
-  assert.ok(notifications.some((e) => e.type === 'progress' && e.message.includes('Free account (gemini-auto and gemini-helium-low enabled)')));
+  assert.ok(notifications.some((e) => e.type === 'progress' && e.message.includes('Free account (gemini-auto enabled)')));
 
   // Refresh upgrades detected tier to pro
   currentTierWire = 2;
@@ -1768,37 +1768,37 @@ test('filterGeminiModels restricts Free accounts to the free-tier IDs on both cr
   const freeFiltered = filterGeminiModels(mixedModels, { type: 'oauth', subscriptionTier: 'free', subscriptionRpc: 'GetUserStatus' });
   assert.deepEqual(
     freeFiltered.map((m) => `${m.provider}/${m.id}`),
-    ['gemini-app/gemini-auto', 'gemini-app/gemini-helium-low', 'anthropic/claude-sonnet'],
+    ['gemini-app/gemini-auto', 'anthropic/claude-sonnet'],
   );
 
   // Pi starts on the first listed model, so the Free default leads; other providers do not move.
   const [claude] = mixedModels.slice(-1);
   assert.deepEqual(
     filterGeminiModels([claude, ...MODELS, claude], { type: 'oauth', subscriptionTier: 'free', subscriptionRpc: 'GetUserStatus' }).map((m) => m.id),
-    ['claude-sonnet', 'gemini-auto', 'gemini-helium-low', 'claude-sonnet'],
+    ['claude-sonnet', 'gemini-auto', 'claude-sonnet'],
   );
 
   // Confirmed Pro keeps every gemini-app model; confirmed Plus hides gemini-neon & gemini-carbon;
   // legacy credentials missing subscriptionRpc: 'GetUserStatus' keep all models selectable.
   assert.deepEqual(
     filterGeminiModels(MODELS, { type: 'oauth', subscriptionTier: 'pro', subscriptionRpc: 'GetUserStatus' }).map((m) => m.id),
-    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto'],
+    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto'],
   );
   assert.deepEqual(
     filterGeminiModels(MODELS, { type: 'oauth', subscriptionTier: 'plus', subscriptionRpc: 'GetUserStatus' }).map((m) => m.id),
-    ['gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto'],
+    ['gemini-helium', 'gemini-auto'],
   );
   assert.deepEqual(
     filterGeminiModels(MODELS, { type: 'oauth', subscriptionTier: 'plus' }).map((m) => m.id),
-    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto'],
+    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto'],
   );
   assert.deepEqual(
     filterGeminiModels(MODELS, { type: 'oauth', subscriptionTier: 'free' }).map((m) => m.id),
-    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto'],
+    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto'],
   );
   assert.deepEqual(
     filterGeminiModels(MODELS, undefined).map((m) => m.id),
-    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto'],
+    ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto'],
   );
 
   let createdDef = null;
@@ -1809,7 +1809,7 @@ test('filterGeminiModels restricts Free accounts to the free-tier IDs on both cr
   assert.equal(typeof createdDef.filterModels, 'function');
   assert.deepEqual(
     createdDef.filterModels(MODELS, { type: 'oauth', subscriptionTier: 'free', subscriptionRpc: 'GetUserStatus' }).map((m) => m.id),
-    ['gemini-auto', 'gemini-helium-low'],
+    ['gemini-auto'],
   );
 
   let registeredConfig = null;
@@ -1820,13 +1820,13 @@ test('filterGeminiModels restricts Free accounts to the free-tier IDs on both cr
   assert.equal(typeof registeredConfig.oauth?.modifyModels, 'function');
   assert.deepEqual(
     registeredConfig.oauth.modifyModels(mixedModels, { type: 'oauth', subscriptionTier: 'free', subscriptionRpc: 'GetUserStatus' }).map((m) => `${m.provider}/${m.id}`),
-    ['gemini-app/gemini-auto', 'gemini-app/gemini-helium-low', 'anthropic/claude-sonnet'],
+    ['gemini-app/gemini-auto', 'anthropic/claude-sonnet'],
   );
 });
 
 test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from Free and Plus accounts only', () => {
   const ids = MODELS.map((m) => m.id);
-  assert.deepEqual(ids, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(ids, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
   const carbon = MODELS.find((m) => m.id === 'gemini-carbon');
   const neon = MODELS.find((m) => m.id === 'gemini-neon');
   assert.equal(carbon.name, 'Gemini Carbon');
@@ -1849,7 +1849,7 @@ test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from
   // Only gemini-app Neon and Carbon are hidden on confirmed Plus; unconfirmed credentials and other providers are untouched.
   assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'plus', subscriptionRpc: 'GetUserStatus' }), withoutOwnProModels, 'confirmed tier plus');
   assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'plus' }), allIds, 'unconfirmed tier plus keeps all');
-  assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'free', subscriptionRpc: 'GetUserStatus' }), ['gemini-app/gemini-auto', 'gemini-app/gemini-helium-low', 'other-provider/gemini-neon', 'other-provider/gemini-carbon']);
+  assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'free', subscriptionRpc: 'GetUserStatus' }), ['gemini-app/gemini-auto', 'other-provider/gemini-neon', 'other-provider/gemini-carbon']);
   assert.deepEqual(listed({ type: 'oauth', subscriptionTier: 'free' }), allIds, 'unconfirmed tier free keeps all');
   for (const tier of ['pro', 'ultra', 'ultra_neon', 'unknown', undefined]) {
     assert.deepEqual(listed({ type: 'oauth', subscriptionTier: tier, subscriptionRpc: 'GetUserStatus' }), allIds, `tier ${tier}`);
@@ -1899,7 +1899,7 @@ test('/gemini-quota displays detected subscription tier header alongside usage r
     modelRegistry: { getApiKeyForProvider: async () => 'token' },
     ui: { notify: (msg, level) => notifications.push({ msg, level }) },
   });
-  assert.match(notifications.at(-1).msg, /Gemini Subscription: Free \(available models: gemini-auto, gemini-helium-low\)/);
+  assert.match(notifications.at(-1).msg, /Gemini Subscription: Free \(available models: gemini-auto\)/);
   assert.match(notifications.at(-1).msg, /5-hour limit: 80% remaining \(20% used\)/);
 
   tierVarint = 2; // AI Pro

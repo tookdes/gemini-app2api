@@ -273,8 +273,8 @@ test("native opt-in rejects mixed tools/history, invalid modes/types and oversiz
   const f = await setup(t);
   for (const extra of [
     { native_search: "true" },
-    { model: "gemini-flash-lite" },
     { model: "gemini-carbon" },
+    { model: "gemini-flash-lite", thinking_level: 4 },
     { model: "gemini-helium", thinking_level: 4 },
     { thinking_level: 4 },
     { tool_choice: "none" },

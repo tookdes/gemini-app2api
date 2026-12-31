@@ -376,10 +376,10 @@ test("ModelTelemetry measures outputBytes, classifies errors, bounds accounts, a
   assert.equal(snap.byModel["gemini-neon"].errorCounts.quota, 1);
 
   // Bounded account retention evicts idle LRU entry when maxAccounts=2 is exceeded.
-  telemetry.start("acc-3", "gemini-flash-lite");
-  telemetry.succeed("acc-3", "gemini-flash-lite", { content: "ok" });
-  telemetry.start("acc-4", "gemini-flash-lite");
-  telemetry.succeed("acc-4", "gemini-flash-lite", { content: "ok" });
+  telemetry.start("acc-3", "gemini-auto");
+  telemetry.succeed("acc-3", "gemini-auto", { content: "ok" });
+  telemetry.start("acc-4", "gemini-auto");
+  telemetry.succeed("acc-4", "gemini-auto", { content: "ok" });
   assert.equal(telemetry.hasAccount("acc-1"), false);
   assert.equal(telemetry.hasAccount("acc-3"), true);
   assert.equal(telemetry.hasAccount("acc-4"), true);
@@ -419,7 +419,7 @@ test("AccountPool tracks run(), retry failovers, runTest(), and forgetAccount cl
     (e) => e.code === "NATIVE_SOFT_ERROR_RESPONSE",
   );
 
-  await pool.runTest("acc-a", { model: "gemini-flash-lite" }, async () => ({
+  await pool.runTest("acc-a", { model: "gemini-auto" }, async () => ({
     content: "ping",
     calls: [],
   }));
@@ -429,7 +429,7 @@ test("AccountPool tracks run(), retry failovers, runTest(), and forgetAccount cl
   const accB = beforeForget.find((a) => a.id === "acc-b");
   assert.equal(accA.modelTelemetry["gemini-helium"].failures, 1);
   assert.equal(accA.modelTelemetry["gemini-helium"].errorCounts.transient, 1);
-  assert.equal(accA.modelTelemetry["gemini-flash-lite"].successes, 1);
+  assert.equal(accA.modelTelemetry["gemini-auto"].successes, 1);
   assert.equal(accB.modelTelemetry["gemini-helium"].retries, 1);
   assert.equal(accB.modelTelemetry["gemini-helium"].successes, 1);
   assert.equal(accB.modelTelemetry["gemini-helium"].outputBytes, Buffer.byteLength("recovered"));

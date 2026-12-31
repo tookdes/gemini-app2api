@@ -65,6 +65,7 @@ const fixed = [
   "test/openai-contract.test.mjs",
   "test/admin-v2-static.test.mjs",
   "docs/API_SUPPORT.md",
+  "docs/ARCHITECTURE.md",
   "docs/COMPLETION_CONTRACT.md",
   "docs/TEST_EXECUTION_SAFETY.md",
   "docs/ACCOUNT_LIFECYCLE.md",

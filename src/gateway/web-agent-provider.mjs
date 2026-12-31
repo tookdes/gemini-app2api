@@ -28,7 +28,7 @@ const MODE = {
   "gemini-helium-low":["MODE_CATEGORY_FAST",1],
   "gemini-neon":["MODE_CATEGORY_PRO",3],
   "gemini-carbon":["MODE_CATEGORY_ULTRA",8],
-  "gemini-flash-lite":["MODE_CATEGORY_FLASH_LITE",6],
+  "gemini-auto":["MODE_CATEGORY_FLASH_LITE",6],
 };
 const MODE_NUM = {
   MODE_CATEGORY_FAST:1, MODE_CATEGORY_PRO:3, MODE_CATEGORY_FLASH_LITE:6,

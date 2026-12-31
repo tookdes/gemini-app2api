@@ -14,7 +14,7 @@ Give **Claude Code**, **Cursor**, **Codex**, **OpenCode**, **Antigravity**, or a
 
 | Tool | Description |
 |---|---|
-| `ask_gemini` | Ask Gemini (`gemini-neon`, `gemini-carbon` (eligible Google AI Pro / Ultra accounts), `gemini-helium`, `gemini-helium-low` (fast, fixed low thinking, ignores `thinking_level`), `gemini-flash-lite`, or `gemini-auto`) with optional `system` instructions, `thinking_level` (`0`–`2` or `off`–`high`; ignored by `gemini-helium-low` and `gemini-auto`), and up to 16 PNG/JPEG/WebP/GIF images (`path` or `data:` URL; GIFs pass through unchanged with upstream first-frame handling). When `model` is omitted, uses the configured Worker Default Model (or automatic plan-aware default). |
+| `ask_gemini` | Ask Gemini (`gemini-neon`, `gemini-carbon` (eligible Google AI Pro / Ultra accounts), `gemini-helium`, or `gemini-auto` (legacy `gemini-helium-low` and `gemini-flash-lite` alias here)) with optional `system` instructions, `thinking_level` (`0`–`2` or `off`–`high`; ignored by `gemini-auto`), and up to 16 PNG/JPEG/WebP/GIF images (`path` or `data:` URL; GIFs pass through unchanged with upstream first-frame handling). When `model` is omitted, uses the configured Worker Default Model (or automatic plan-aware default). |
 | `gemini_search` | Run a Google Search-grounded query via Gemini Auto (`native_search`, temporary chat) and return the answer with a verified Markdown `Sources` list. |
 | `gemini_generate_image` | Generate or edit images natively via Google Nano Banana (`aspect_ratio`, optional `quality`: `"auto"` / `"high"` / `"hd"` / `"standard"` for account tier routing, not a resolution guarantee, up to 4 reference `images`, and optional create-only `output_path`). |
 | `gemini_generate_music` | Generate full original music tracks natively via Google Lyria 3.5 (`format`: `mp3` or `mp4` with album art, optional `include_cover`, and create-only `output_path` / `cover_output_path`). |
@@ -85,7 +85,11 @@ claude mcp add gemini-app -- npx -y mcp-gemini-app
 npx -y mcp-gemini-app status   # Check auth status & token validity
 npx -y mcp-gemini-app quota    # Print subscription tier & remaining quota
 npx -y mcp-gemini-app logout   # Remove locally stored credentials
+npx -y mcp-gemini-app proxy    # Start local Direct OAuth bridge (127.0.0.1:49690)
+npx -y mcp-gemini-app antigravity-routing enable --direct  # Route Antigravity via Direct Bridge
 ```
+
+- **Antigravity Direct OAuth Bridge**: In Antigravity Direct OAuth mode, clicking **Enable for Antigravity** in the **Antigravity Model Routing** card (`gemini_account`) automatically starts the built-in loopback OpenAI bridge inside `mcp-gemini-app` — no separate terminal process or Gateway required. It auto-starts and stops with Antigravity with automatic leader/follower handoff across windows; click **Disable & Restore** (or run `antigravity-routing disable`) before disabling or removing the plugin so `~/.gemini/config/config.json` is cleanly restored. If you prefer an independent persistent process (or are using CLI routing outside the MCP panel), `npx -y mcp-gemini-app proxy` remains available alongside `npx -y mcp-gemini-app antigravity-routing enable --direct`, `status`, and `disable [--force]`. Bridge port and dedicated loopback bearer key are stored in `~/.gemini-app2api-mcp/direct-bridge.json` (`0600`).
 
 ## Bridge runtime updates
 

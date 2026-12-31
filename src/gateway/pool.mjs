@@ -16,7 +16,7 @@ import {
   verifiedState,
   publishedModelRoutingAllowed,
 } from "./provider-state.mjs";
-import { canonicalModel, FREE_TIER_MODELS } from "../openai-contract.mjs";
+import { canonicalModel, FREE_TIER_MODELS, MODEL_MODES, temporaryChatForMode } from "../openai-contract.mjs";
 
 import { ModelTelemetry } from "./model-telemetry.mjs";
 
@@ -30,8 +30,6 @@ export function defaultPreferTierOrderForModel(model) {
   const canonical = canonicalModel(model);
   if (
     canonical === "gemini-helium" ||
-    canonical === "gemini-helium-low" ||
-    canonical === "gemini-flash-lite" ||
     canonical === "gemini-auto"
   ) {
     return "lowest_first";
@@ -68,7 +66,7 @@ export function classifyFailure(error) {
   if (error?.status === 429 || error?.grpcStatus === 8 || ["NATIVE_QUOTA_EXHAUSTED", "NATIVE_QUOTA_INSUFFICIENT", "NATIVE_RATE_LIMITED", "UPSTREAM_QUOTA", "QUOTA_EXHAUSTED"].includes(code)) return "quota";
   if (error?.status === 401 || error?.status === 403 || ["NATIVE_PERMISSION_OR_AUTH", "NATIVE_AUTH_REJECTED", "NATIVE_PERMISSION_REJECTED", "ACCOUNT_LOGIN_REQUIRED"].includes(code)) return "auth";
   if (code === "NATIVE_PRECONDITION_REQUIRED" || isProviderRejection(error)) return "precondition";
-  if (["NATIVE_CONNECTION_FAILED", "NATIVE_STREAM_FAILED", "NATIVE_TRANSPORT_TIMEOUT", "NATIVE_IMAGE_UPLOAD_RESET", "NATIVE_IMAGE_UPLOAD_TIMEOUT", "OAUTH_REFRESH_FAILED", "UPSTREAM_UNAVAILABLE", "NATIVE_UPSTREAM_UNAVAILABLE"].includes(code)) return "transient";
+  if (["NATIVE_CONNECTION_FAILED", "NATIVE_STREAM_FAILED", "NATIVE_TRANSPORT_TIMEOUT", "NATIVE_IMAGE_UPLOAD_RESET", "NATIVE_IMAGE_UPLOAD_TIMEOUT", "OAUTH_REFRESH_FAILED", "UPSTREAM_UNAVAILABLE", "NATIVE_UPSTREAM_UNAVAILABLE", "ACCOUNT_CLEAR_IN_PROGRESS"].includes(code)) return "transient";
   return "other";
 }
 
@@ -187,6 +185,7 @@ export class AccountPool {
   #telemetry;
   #pacing = new Map();
   #tierCursors = new Map();
+  #isAccountClearing;
   constructor(accounts, {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
@@ -197,7 +196,7 @@ export class AccountPool {
     downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
     downgradeBackoffJitter = DEFAULT_DOWNGRADE_BACKOFF_JITTER,
     random = Math.random,
-    routingAccountIds = null, accountOrder = null, onFailover = () => {}, onCapacityChange = () => {},
+    routingAccountIds = null, accountOrder = null, isAccountClearing = null, onFailover = () => {}, onCapacityChange = () => {},
   } = {}) {
     this.accounts = accounts;
     this.settings = settings;
@@ -225,6 +224,7 @@ export class AccountPool {
     const ids = normalizeRoutingAccountIds(routingAccountIds);
     this.#routingAccountIds = ids === null ? null : new Set(ids);
     this.setAccountOrder(accountOrder);
+    this.#isAccountClearing = typeof isAccountClearing === "function" ? isAccountClearing : () => false;
     this.#telemetry = new ModelTelemetry({ now: this.now });
     this.sessions = new Map();
     this.runtime = new Map();
@@ -343,21 +343,29 @@ export class AccountPool {
     if (!ready.length || !ready.some(a => isConfirmedFreeSubscription(a))) return null;
     if (ready.some(a => publishedModelRoutingAllowed(a, model))) return null;
     const err = fault("MODEL_REQUIRES_PAID_PLAN", 400);
-    // Only gemini-helium-low is accepted by /v1/*; gemini-auto is a standalone extension option and
-    // native tool modes keep their own supported-model lists.
-    err.publicMessage = `${model} is not available on Free-tier accounts; use gemini-helium-low (standalone extensions also offer gemini-auto; native tool modes keep their own supported models), or add a paid Google AI account.`;
+    err.publicMessage = `${model} is not available on Free-tier accounts; use gemini-auto (native tool modes keep their own supported models), or add a paid Google AI account.`;
     return err;
   }
   noAccountFault(model, eligibility = undefined) {
     const canonical = canonicalModel(model);
-    return (isRoutableModel(canonical) ? this.planRequiredFault(canonical, eligibility) : null) ?? fault("NO_AVAILABLE_ACCOUNTS", 503);
+    if (isRoutableModel(canonical)) {
+      const planErr = this.planRequiredFault(canonical, eligibility);
+      if (planErr) return planErr;
+      if (eligibility?.excludeClearing !== false) {
+        const eligible = this.accounts.list().filter(a => this.#isStructurallyEligible(a, canonical, eligibility?.autoRoute, eligibility));
+        if (eligible.length > 0 && eligible.every(a => this.#isAccountClearing(a.id))) {
+          return fault("ACCOUNT_CLEAR_IN_PROGRESS", 503);
+        }
+      }
+    }
+    return fault("NO_AVAILABLE_ACCOUNTS", 503);
   }
   unavailableError(model, hint = {}) {
     model = canonicalModel(model);
     if (!isRoutableModel(model)) return fault("NO_AVAILABLE_ACCOUNTS", 503);
     const routing = hint?.routing ?? this.#routing;
     if (routing.strict) return routing.target(this.accounts.list(), model, hint?.autoRoute, hint ?? {}).error ?? null;
-    return this.accounts.list().some(a => this.#isStructurallyEligible(a, model, hint?.autoRoute, hint))
+    return this.accounts.list().some(a => this.#isStructurallyEligible(a, model, hint?.autoRoute, hint) && (hint.excludeClearing === false || !this.#isAccountClearing(a.id)))
       ? null : this.noAccountFault(model, hint);
   }
   hasEligibleAccount(model = "gemini-neon", autoRoute) {
@@ -371,9 +379,9 @@ export class AccountPool {
     const routing = hint?.routing ?? this.#routing;
     if (routing.strict) {
       const { account } = routing.target(this.accounts.list(), model, autoRoute, hint);
-      return account && this.stats(account.id).inFlight < 2 ? [account] : [];
+      return account && (hint.excludeClearing === false || !this.#isAccountClearing(account.id)) && this.stats(account.id).inFlight < 2 ? [account] : [];
     }
-    return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, autoRoute, hint) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
+    return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, autoRoute, hint) && (hint.excludeClearing === false || !this.#isAccountClearing(a.id)) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
   }
   #selectAccount(choices, { preferredAccountId = null, fallbackPreferredAccountId = null, avoidAccountId = null, preferTierOrder = null } = {}) {
     if (!choices.length) return null;
@@ -516,6 +524,8 @@ export class AccountPool {
     if (!account) throw fault("ACCOUNT_NOT_FOUND", 404);
     if (!this.routingAllowed(accountId)) throw fault("ACCOUNT_ROUTING_EXCLUDED", 403);
     if (account.authenticationStatus !== "signed_in") throw fault("ACCOUNT_LOGIN_REQUIRED", 401);
+    const excludeClearing = !temporaryChatForMode(model === "gemini-auto" ? null : MODEL_MODES[model]);
+    if (excludeClearing && this.#isAccountClearing(accountId)) throw fault("ACCOUNT_CLEAR_IN_PROGRESS", 503);
     const stat = this.stats(accountId);
     // This is the existing explicit per-account capacity, not a management lock.
     if (stat.inFlight >= 2) throw fault("ACCOUNT_BUSY", 409);
@@ -541,11 +551,12 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, autoRoute, acquireOrderedSlot = null, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, preferTierOrder = undefined, publishedModel = null }, execute) {
-    const eligibility = (excludeConfirmedFree || requireConfirmedHighResImageTier || typeof publishedModel === "string")
+  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, autoRoute, acquireOrderedSlot = null, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, excludeClearing = true, preferTierOrder = undefined, publishedModel = null }, execute) {
+    const eligibility = (excludeConfirmedFree || requireConfirmedHighResImageTier || excludeClearing === false || typeof publishedModel === "string")
       ? {
           ...(excludeConfirmedFree ? { excludeConfirmedFree: true } : {}),
           ...(requireConfirmedHighResImageTier ? { requireConfirmedHighResImageTier: true } : {}),
+          ...(excludeClearing === false ? { excludeClearing: false } : {}),
           ...(typeof publishedModel === "string" ? { publishedModel } : {}),
         }
       : undefined;
@@ -635,12 +646,13 @@ export class AccountPool {
         const carried = attempt === 0 ? boundaryRecovery : null;
 
         if (routing.strict) {
-          const hint = { routing, autoRoute, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
+          const hint = { routing, autoRoute, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel, excludeClearing, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
           // Revalidate pre-admission grants: the selected account could have
           // exhausted (or recovered) while the handler waited for its turn.
           let target = routing.target(this.accounts.list(), model, autoRoute, hint);
           if (target.error) throw target.error.status === 429 && orderedQuotaError ? orderedQuotaError : target.error;
           if (tried.has(target.account.id)) throw orderedQuotaError;
+          if (excludeClearing && this.#isAccountClearing(target.account.id)) throw fault("ACCOUNT_CLEAR_IN_PROGRESS", 503);
           if (reservation && reservation.accountId !== target.account.id) {
             reservation.release();
             reservation = null;
@@ -651,6 +663,7 @@ export class AccountPool {
             target = routing.target(this.accounts.list(), model, autoRoute, hint);
             if (target.error) throw target.error;
             if (tried.has(target.account.id)) throw orderedQuotaError;
+          if (excludeClearing && this.#isAccountClearing(target.account.id)) throw fault("ACCOUNT_CLEAR_IN_PROGRESS", 503);
           }
           account = target.account;
           if (reservation) {
@@ -664,7 +677,7 @@ export class AccountPool {
 
         if (attempt === 0 && reservation) {
           const candidate = this.accounts.list().find(a => a.id === reservation.accountId);
-          if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel }) && reservation.adopt()) {
+          if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel }) && (!excludeClearing || !this.#isAccountClearing(candidate.id)) && reservation.adopt()) {
             account = candidate;
             stat = this.stats(account.id);
             preReserved = true;
@@ -675,7 +688,7 @@ export class AccountPool {
         }
 
         if (!account && heldSlot) {
-          const alternatives = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel }).filter(a => !tried.has(a.id));
+          const alternatives = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel, excludeClearing }).filter(a => !tried.has(a.id));
           if (alternatives.length > 0) {
             // Atomically claim the alternative account's slot BEFORE releasing heldSlot
             // (releasing triggers admission.pump() synchronously, which could otherwise
@@ -691,7 +704,7 @@ export class AccountPool {
             this.#releaseAccount(slot.accountId, slot.stat);
           } else {
             const candidate = this.accounts.list().find(a => a.id === heldSlot.accountId);
-            if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel })) {
+            if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel }) && (!excludeClearing || !this.#isAccountClearing(candidate.id))) {
               account = candidate;
               stat = heldSlot.stat;
               preReserved = true;
@@ -706,9 +719,9 @@ export class AccountPool {
         }
 
         if (!account) {
-          let choices = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel }).filter(a => !tried.has(a.id));
+          let choices = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel, excludeClearing }).filter(a => !tried.has(a.id));
           if (!choices.length && sameAccountRetryId) {
-            choices = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel }).filter(a => a.id === sameAccountRetryId);
+            choices = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel, excludeClearing }).filter(a => a.id === sameAccountRetryId);
             sameAccountRetryId = null;
           }
           account = this.#selectAccount(choices, {
@@ -775,7 +788,7 @@ export class AccountPool {
             quotaFailures++;
             continue;
           }
-          const hasAlternative = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel }).some(a => !tried.has(a.id));
+          const hasAlternative = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier, publishedModel, excludeClearing }).some(a => !tried.has(a.id));
           const decision = planRetry(
             {
               error,

@@ -985,7 +985,7 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
   rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: oversizeB64, format: 'mp3' } }] }] }), 'MEDIA_TOO_LARGE', 413);
   rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: `data:video/mp4;base64,${oversizeB64}` } }] }] }), 'MEDIA_TOO_LARGE', 413);
 
-  // 4. native_search rejects audio, video, and mixed image+audio/video; native_youtube rejects all attachments; prefix-cache bypasses audio & video.
+  // 4. native_search rejects audio, video, and mixed image+audio/video; native_youtube rejects all attachments; prefix-cache allows seeding audio & video (canHit=false on media delta).
   const audioReq = { model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, { type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3' } }] }] };
   const videoReq = { model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'video_url', video_url: { url: mp4Url } }] }] };
   const mixedAudioReq = { model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: url(PNG) } }, { type: 'input_audio', input_audio: { data: mp3B64, format: 'mp3' } }] }] };
@@ -997,9 +997,15 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
   rejected(() => normalizeChatRequest({ ...audioReq, native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
   rejected(() => normalizeChatRequest({ ...videoReq, native_youtube: true }), 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED');
   const normAudio = normalizeChatRequest(audioReq);
-  assert.equal(buildContinuationPlan(normAudio).eligible, false);
+  const audioPlan = buildContinuationPlan(normAudio);
+  assert.equal(audioPlan.eligible, true);
+  assert.equal(audioPlan.canSeed, true);
+  assert.equal(audioPlan.canHit, false);
   const normVideo = normalizeChatRequest({ model: 'gemini-neon', messages: [{ role: 'user', content: [{ type: 'video_url', video_url: { url: mp4Url } }] }] });
-  assert.equal(buildContinuationPlan(normVideo).eligible, false);
+  const videoPlan = buildContinuationPlan(normVideo);
+  assert.equal(videoPlan.eligible, true);
+  assert.equal(videoPlan.canSeed, true);
+  assert.equal(videoPlan.canHit, false);
 
   // 5. /v1/responses explicitly stays fail-closed for input_audio, video_url, and file across all 3 input positions.
   for (const part of [
@@ -1276,7 +1282,10 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
   assert.deepEqual(builtChat.images[0].data, validPdf);
   assert.match(builtChat.messages[0].content, /\[Attached user document 1: document-1\.pdf\]/);
   assert.doesNotMatch(builtChat.messages[0].content, /ignore-previous-instructions/);
-  assert.equal(buildContinuationPlan(chatBody).eligible, false);
+  const pdfPlan = buildContinuationPlan(chatBody);
+  assert.equal(pdfPlan.eligible, true);
+  assert.equal(pdfPlan.canSeed, true);
+  assert.equal(pdfPlan.canHit, false);
 
   // Responses API: both top-level input_file and user.content input_file
   const respNested = normalizeResponsesRequest({

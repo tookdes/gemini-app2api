@@ -587,4 +587,66 @@ test('gemini_quota omits disabled accounts and their stale snapshots from active
   assert.match(summary, /1 \/ 1 total \(1 verified\)/);
   assert.match(summary, /Quota \[pro\] \(1 acc\): 20% left/);
   assert.doesNotMatch(summary, /other|private@|100%/);
+
+});
+
+test('Gateway POST /mcp gemini_quota projects live routableModels from pool eligibility', async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+
+  const callQuota = async () => {
+    const res = await f.api('/mcp', {
+      method: 'POST',
+      body: {
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'gemini_quota', arguments: {} },
+      },
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).result;
+  };
+
+  // 1. Pro account (nativeTier: 2): neon + carbon + helium + auto
+  f.store.data.accounts[0].subscription = {
+    source: 'official',
+    provider: 'google-robin',
+    rpc: 'GetUserStatus',
+    status: 'ok',
+    nativeTier: 2,
+    updatedAt: new Date().toISOString(),
+  };
+  f.store.save();
+  const proRes = await callQuota();
+  assert.equal(proRes.isError, undefined);
+  assert.deepEqual(proRes.structuredContent.routableModels, [
+    'gemini-neon',
+    'gemini-carbon',
+    'gemini-helium',
+    'gemini-auto',
+  ]);
+
+  // 2. Plus account (nativeTier: 4): excludes neon & carbon, keeps helium/auto
+  f.store.data.accounts[0].subscription.nativeTier = 4;
+  f.store.save();
+  const plusRes = await callQuota();
+  assert.deepEqual(plusRes.structuredContent.routableModels, [
+    'gemini-helium',
+    'gemini-auto',
+  ]);
+
+  // 3. Free-only pool (nativeTier: 1): excludes neon/carbon/helium, keeps auto
+  f.store.data.accounts[0].subscription.nativeTier = 1;
+  f.store.save();
+  const freeRes = await callQuota();
+  assert.deepEqual(freeRes.structuredContent.routableModels, [
+    'gemini-auto',
+  ]);
+
+  // 4. Disabled/empty pool: routableModels is empty array (never pretends static models are live)
+  f.store.data.accounts[0].enabled = false;
+  f.store.save();
+  const emptyRes = await callQuota();
+  assert.deepEqual(emptyRes.structuredContent.routableModels, []);
 });

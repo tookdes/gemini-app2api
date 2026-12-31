@@ -166,7 +166,7 @@ test('models command lists gemini-carbon with Neon-equivalent metadata in the di
   const oauthCap = makeCapture();
   assert.equal(await runGeminiCli(['models', '--json'], { stdout: oauthCap.stdout, stderr: oauthCap.stderr, env: {} }), 0);
   const oauthData = JSON.parse(oauthCap.out);
-  assert.deepEqual(oauthData.models.map((m) => m.id), ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(oauthData.models.map((m) => m.id), ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
   assert.deepEqual(oauthData.models.find((m) => m.id === 'gemini-carbon'), {
     id: 'gemini-carbon',
     contextWindow: 256000,

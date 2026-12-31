@@ -9,7 +9,7 @@
 Zero-dependency **non-interactive Unix CLI & read-only analysis harness** for Google Gemini over native HTTP/2 — no MCP server process, no interactive REPL, no shell execution, no file mutation, and zero external npm dependencies.
 
 Use your Google Gemini subscription (**AI Pro**, **AI Ultra**, or **Free**) directly from your terminal, shell pipelines, CI scripts, or bash-enabled coding agents (**Claude Code**, **Pi**, **OpenClaw**, **OpenCode**, **Codex**) for:
-- **reasoning & streaming** (`gemini-neon`, `gemini-carbon` (eligible Google AI Pro / Ultra accounts), `gemini-helium` — 256k; `gemini-helium-low` (fixed low thinking), `gemini-flash-lite`, `gemini-auto` — 128k)
+- **reasoning & streaming** (`gemini-neon`, `gemini-carbon` (eligible Google AI Pro / Ultra accounts), `gemini-helium` — 256k; `gemini-auto` (legacy `gemini-helium-low` and `gemini-flash-lite` alias here) — 128k)
 - **Validated JSON Schema Structured Outputs** (`--schema <file|json>`)
 - **Opt-in sandboxed read-only workspace harness** (`--tools readonly` / `--tools read,grep,find,ls`) for autonomous multi-turn codebase inspection and reviews
 - **File & multimodal image attachments** (`-f`/`--file`, `-i`/`--image`)

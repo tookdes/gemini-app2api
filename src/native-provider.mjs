@@ -395,16 +395,17 @@ export class NativeDirectProvider {
       continuationRequest &&
       Array.isArray(context.wireMessages) &&
       context.wireMessages.length === 1 &&
-      !recoveryInstruction &&
-      images.length === 0
+      !recoveryInstruction
     ) {
       messages = context.wireMessages;
+      images = [];
     } else {
       messages = appendRecovery(messages);
     }
     const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
-    const isAutoModel = (this.allowAutoModel || autoSearch) && body.model === 'gemini-auto';
+    const isAutoModel = body.model === 'gemini-auto';
     const modeCategory = isAutoModel ? null : MODEL_MODES[body.model];
+    const isNonTemporaryTurn = !temporaryChatForMode(modeCategory);
     const modeMatches = mode => isAutoModel
       ? (mode === null || (Number.isSafeInteger(mode) && mode >= 0 && mode <= 64))
       : mode === modeCategory;
@@ -424,8 +425,7 @@ export class NativeDirectProvider {
     context.signal?.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), timeoutMs);
     const bounded = promise => Promise.race([promise, deadline]);
-    // Attribution requirements are declared once in openai-contract (mode-1 Helium and its
-    // level-pinned gemini-helium-low variant share the same FAST attribution check).
+    // Attribution requirements are declared once in openai-contract.
     const requiredAttribution = requiresAttribution(body.model) ? ATTRIBUTION_TESTS[MODEL_ATTRIBUTION[body.model]] : null;
     let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
@@ -436,8 +436,17 @@ export class NativeDirectProvider {
     const attributionMatches = value => requiredAttribution === null || requiredAttribution(value);
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
-    let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, convIdConflict = false, continuationHandleRejection = null;
+    let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, observedConversationId = null, convIdConflict = false, continuationHandleRejection = null;
     let continuationVerified = !continuationRequest;
+    const recordObservedConversationId = (incomingId) => {
+      if (!isNonTemporaryTurn || !incomingId || convIdConflict) return;
+      if (observedConversationId && observedConversationId !== incomingId) {
+        convIdConflict = true;
+        observedConversationId = null;
+        return;
+      }
+      observedConversationId = incomingId;
+    };
     let emptyResponseReason = null, outputObserved = false, responseLimitReason = null, outputFailureReason = null;
     let firstVerifiedTextMarked = false;
     const outputShape = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
@@ -787,39 +796,47 @@ export class NativeDirectProvider {
             fail('NATIVE_RESPONSE_LIMIT');
           }
           phase = 'decode';
-          if (captureContinuation) {
+          if (captureContinuation || isNonTemporaryTurn) {
             const decoded1014 = decodeContinuationHandle(event.bytes);
             const ext1014 = decoded1014.handle;
-            if (decoded1014.reason) {
-              // A frame carrying an unusable 1014 must fail closed: never keep an earlier
-              // cursor when the upstream has moved on to a handle we cannot store.
-              continuationHandleRejection = decoded1014.reason;
-              capturedContinuation = null;
-            }
-            if (ext1014) {
-              continuationHandleRejection = null;
-              if (continuationRequest) {
-                if (ext1014.conversationId !== continuationRequest.expectedConvId) {
-                  try { turn?.cancel(); } catch {}
-                  fail('CONTINUATION_STALE_HANDLE', 502);
+            if (captureContinuation) {
+              if (decoded1014.reason) {
+                // A frame carrying an unusable 1014 must fail closed: never keep an earlier
+                // cursor when the upstream has moved on to a handle we cannot store.
+                continuationHandleRejection = decoded1014.reason;
+                capturedContinuation = null;
+              }
+              if (ext1014) {
+                continuationHandleRejection = null;
+                if (continuationRequest) {
+                  if (ext1014.conversationId !== continuationRequest.expectedConvId) {
+                    convIdConflict = true;
+                    observedConversationId = null;
+                    try { turn?.cancel(); } catch {}
+                    fail('CONTINUATION_STALE_HANDLE', 502);
+                  }
+                  continuationVerified = true;
                 }
-                continuationVerified = true;
+                // Track the id separately from capturedContinuation: an unusable 1014 in
+                // between two valid ones clears the captured handle but must not hide the
+                // conversation switch.
+                if (observed1014ConvId && observed1014ConvId !== ext1014.conversationId) {
+                  convIdConflict = true;
+                  observedConversationId = null;
+                }
+                observed1014ConvId = ext1014.conversationId;
+                capturedContinuation = ext1014;
               }
-              // Track the id separately from capturedContinuation: an unusable 1014 in
-              // between two valid ones clears the captured handle but must not hide the
-              // conversation switch.
-              if (observed1014ConvId && observed1014ConvId !== ext1014.conversationId) {
-                convIdConflict = true;
-              }
-              observed1014ConvId = ext1014.conversationId;
-              capturedContinuation = ext1014;
             }
+            recordObservedConversationId(ext1014?.conversationId);
           }
           const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1, nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true });
           if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
           if (captureContinuation && info?.conversationId) {
             if (continuationRequest) {
               if (info.conversationId !== continuationRequest.expectedConvId) {
+                convIdConflict = true;
+                observedConversationId = null;
                 try { turn?.cancel(); } catch {}
                 fail('CONTINUATION_STALE_HANDLE', 502);
               }
@@ -827,9 +844,11 @@ export class NativeDirectProvider {
             }
             if (observed1003ConvId && observed1003ConvId !== info.conversationId) {
               convIdConflict = true;
+              observedConversationId = null;
             }
             observed1003ConvId = info.conversationId;
           }
+          recordObservedConversationId(info?.conversationId);
           if (continuationRequest && !continuationVerified && info && ((info.text !== null && info.text.length > 0) || info.completed === true)) {
             try { turn?.cancel(); } catch {}
             fail('CONTINUATION_STALE_HANDLE', 502);
@@ -1205,6 +1224,9 @@ export class NativeDirectProvider {
         ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes) } } : {}),
         ...(!cleanWireComplete && withheldHandleRejection ? { continuationHandleRejection: withheldHandleRejection } : {}),
       };
+      if (!convIdConflict && observedConversationId) {
+        Object.defineProperty(result, 'conversationId', { value: observedConversationId, enumerable: false, configurable: true });
+      }
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;
       result.ignoredTokenParameters = ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined);
@@ -1296,6 +1318,9 @@ export class NativeDirectProvider {
         thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
       else if (nonIncrementalDelivered) safe.partialResult = { ...identity, content: nonIncrementalDelivered.content, calls: nonIncrementalDelivered.calls,
         thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
+      if (!convIdConflict && observedConversationId) {
+        Object.defineProperty(safe, 'conversationId', { value: observedConversationId, enumerable: false, configurable: true });
+      }
       throw safe;
     }
     finally {

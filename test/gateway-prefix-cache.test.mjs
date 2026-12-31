@@ -10,7 +10,11 @@ import { StateStore, parsePrefixCacheEnv } from "../src/gateway/state.mjs";
 import {
   ContinuationCache,
   buildContinuationPlan,
+  isMediaPart,
+  messageHasMedia,
   PREFIX_CACHE_BYPASS_REASONS,
+  DEFAULT_CONTINUATION_IDLE_TTL_MS,
+  DEFAULT_CONTINUATION_MAX_AGE_MS,
   DEFAULT_MAX_CONTINUATION_ENTRIES,
   DEFAULT_MAX_CONTINUATION_PER_OWNER,
   MAX_CONTINUATION_ENTRIES,
@@ -606,8 +610,7 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
     [{ model: "gemini-neon", native_search: true, messages: [{ role: "user", content: "q" }] }, "native_search"],
     [{ model: "gemini-neon", native_youtube: true, messages: [{ role: "user", content: "q" }] }, "native_youtube"],
     [{ model: "gemini-neon", response_format: { type: "json_object" }, messages: [{ role: "user", content: "q" }] }, "response_format"],
-    [{ model: "gemini-auto", messages: [{ role: "user", content: "q" }] }, "unsupported_model"],
-    [{ model: "gemini-neon", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }] }, "media"],
+    [{ model: "gemini-unknown", messages: [{ role: "user", content: "q" }] }, "unsupported_model"],
     [{ model: "gemini-neon", messages: [{ role: "user", content: "a" }, { role: "assistant", content: "b" }] }, "trailing_assistant"],
     [{
       model: "gemini-neon",
@@ -634,6 +637,15 @@ test("fail-closed non-commit on suppressed early-stop / convId mismatch, bypasse
   const eligiblePlan = buildContinuationPlan({ model: "gemini-neon", messages: [{ role: "user", content: "ok" }] });
   assert.equal(eligiblePlan.eligible, true);
   assert.equal(eligiblePlan.bypassReason, null);
+  assert.ok(PREFIX_CACHE_BYPASS_REASONS.includes("media"));
+  const mediaSeedPlan = buildContinuationPlan({
+    model: "gemini-neon",
+    messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }],
+  });
+  assert.equal(mediaSeedPlan.eligible, true);
+  assert.equal(mediaSeedPlan.bypassReason, null);
+  assert.equal(mediaSeedPlan.canSeed, true);
+  assert.equal(mediaSeedPlan.canHit, false);
 
   // Eligible seed turn must NOT emit X-Gemini-Prefix-Cache-Reason.
   f.robin.openTurn = () => ({
@@ -1176,8 +1188,7 @@ test("the continuation planner exposes only fixed bypass reasons", () => {
     [{ model: "gemini-neon", native_search: true, messages: [{ role: "user", content: "q" }] }, "native_search"],
     [{ model: "gemini-neon", native_youtube: true, messages: [{ role: "user", content: "q" }] }, "native_youtube"],
     [{ model: "gemini-neon", response_format: { type: "json_object" }, messages: [{ role: "user", content: "q" }] }, "response_format"],
-    [{ model: "gemini-auto", messages: [{ role: "user", content: "q" }] }, "unsupported_model"],
-    [{ model: "gemini-neon", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }] }, "media"],
+    [{ model: "unsupported-fixture", messages: [{ role: "user", content: "q" }] }, "unsupported_model"],
     [{ model: "gemini-neon", messages: [{ role: "user", content: "a" }, { role: "assistant", content: "b" }] }, "trailing_assistant"],
     [{
       model: "gemini-neon",
@@ -2542,4 +2553,454 @@ test("Admin /admin/api/prefix-cache inspect & manual clear: per-account isolatio
   assert.equal(inFlightRes.headers.get("x-gemini-prefix-cache"), "hit");
   const afterSnap = await (await f.admin("prefix-cache")).json();
   assert.equal(afterSnap.entries, 0);
+});
+
+test("gemini-auto (and aliased gemini-helium-low / gemini-flash-lite) supports 1014 prefix cache seed -> hit, temporaryChat policyHash isolation, TTL defaults, and requests[] prefixCacheStatus/prefixCacheBypassReason metadata", async (t) => {
+  assert.equal(DEFAULT_CONTINUATION_IDLE_TTL_MS, 60 * 60 * 1000);
+  assert.equal(DEFAULT_CONTINUATION_MAX_AGE_MS, 180 * 60 * 1000);
+
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  const calls = [];
+  f.robin.openTurn = (_token, opts) => {
+    const idx = calls.length + 1;
+    calls.push({
+      temporaryChat: opts.temporaryChat,
+      smartModelSelection: opts.smartModelSelection === true,
+      modeCategory: opts.modeCategory,
+      thinkingLevel: opts.thinkingLevel,
+      hasContinuation: Buffer.isBuffer(opts.continuation),
+      wireText: opts.messages[0].content,
+    });
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "frame", bytes: contFrame("c_auto_1", `tok_auto_${idx}`) };
+          yield {
+            type: "frame",
+            bytes: responseFrame(`Auto reply #${idx}`, opts.modeCategory === 1
+              ? { convId: "c_auto_1", mode: 1, thinking: opts.thinkingLevel ?? 2, attribution: "Used 4 Hydrogen High model" }
+              : { convId: "c_auto_1", mode: 6, thinking: 1, attribution: null }),
+          };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  const sys = "Auto prefix ledger: " + "X".repeat(3000);
+  // Turn 1: gemini-auto seed
+  const r1 = await sendChat(f, {
+    model: "gemini-auto",
+    messages: [{ role: "system", content: sys }, { role: "user", content: "Auto Q1" }],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal((await r1.json()).model, "gemini-auto");
+  assert.equal(calls[0].temporaryChat, true);
+  assert.equal(calls[0].smartModelSelection, true);
+  assert.equal(calls[0].modeCategory, null);
+  assert.equal(calls[0].thinkingLevel, null);
+  assert.equal(calls[0].hasContinuation, false);
+  assert.equal(f.app.overview().requests[0].prefixCacheStatus, "seed");
+  assert.equal(f.app.overview().requests[0].prefixCacheBypassReason, undefined);
+
+  // Turn 2: gemini-helium-low alias hits the same gemini-auto 1014 cursor (delta only)
+  const r2 = await sendChat(f, {
+    model: "gemini-helium-low",
+    messages: [
+      { role: "system", content: sys },
+      { role: "user", content: "Auto Q1" },
+      { role: "assistant", content: "Auto reply #1" },
+      { role: "user", content: "Auto Q2" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  const j2 = await r2.json();
+  assert.equal(j2.model, "gemini-auto");
+  assert.ok(j2.usage.prompt_tokens_details?.cached_tokens > 600);
+  assert.equal(calls[1].temporaryChat, true);
+  assert.equal(calls[1].hasContinuation, true);
+  assert.ok(!calls[1].wireText.includes(sys));
+  assert.ok(calls[1].wireText.includes("Auto Q2"));
+  assert.equal(f.app.overview().requests[0].prefixCacheStatus, "hit");
+  assert.equal(f.app.overview().requests[0].prefixCacheBypassReason, undefined);
+
+  // Turn 3: gemini-flash-lite alias also hits the same gemini-auto 1014 cursor (delta only)
+  const r3 = await sendChat(f, {
+    model: "gemini-flash-lite",
+    messages: [
+      { role: "system", content: sys },
+      { role: "user", content: "Auto Q1" },
+      { role: "assistant", content: "Auto reply #1" },
+      { role: "user", content: "Auto Q2" },
+      { role: "assistant", content: "Auto reply #2" },
+      { role: "user", content: "Lite Q3" },
+    ],
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
+  const j3 = await r3.json();
+  assert.equal(j3.model, "gemini-auto");
+  assert.equal(calls[2].hasContinuation, true);
+  assert.equal(f.app.overview().requests[0].prefixCacheStatus, "hit");
+
+  // Turn 3b: switching to gemini-helium does NOT collide on policyHash (model differs -> miss, no delta)
+  const r3b = await sendChat(f, {
+    model: "gemini-helium",
+    messages: [
+      { role: "system", content: sys },
+      { role: "user", content: "Auto Q1" },
+      { role: "assistant", content: "Auto reply #1" },
+      { role: "user", content: "Auto Q2" },
+      { role: "assistant", content: "Auto reply #2" },
+      { role: "user", content: "Lite Q3" },
+      { role: "assistant", content: "Auto reply #3" },
+      { role: "user", content: "Helium Q4" },
+    ],
+  });
+  assert.equal(r3b.status, 200);
+  assert.equal(r3b.headers.get("x-gemini-prefix-cache"), "miss");
+  assert.equal(calls[3].hasContinuation, false);
+  assert.equal(f.app.overview().requests[0].prefixCacheStatus, "miss");
+
+  // Turn 4: bypass records prefixCacheStatus='bypass' and prefixCacheBypassReason
+  const r4 = await sendChat(f, {
+    model: "gemini-auto",
+    messages: [
+      { role: "user", content: "Bypass user" },
+      { role: "assistant", content: "Trailing assistant" },
+    ],
+  });
+  assert.equal(r4.status, 200);
+  assert.equal(r4.headers.get("x-gemini-prefix-cache"), "bypass");
+  assert.equal(f.app.overview().requests[0].prefixCacheStatus, "bypass");
+  assert.equal(f.app.overview().requests[0].prefixCacheBypassReason, "trailing_assistant");
+
+  // Turn 5: disabled prefix cache records prefixCacheStatus='disabled'
+  await f.admin("settings", { method: "PATCH", body: { prefixCacheEnabled: false } });
+  const r5 = await sendChat(f, {
+    model: "gemini-auto",
+    messages: [{ role: "user", content: "Disabled turn" }],
+  });
+  assert.equal(r5.status, 200);
+  assert.equal(f.app.overview().requests[0].prefixCacheStatus, "disabled");
+  assert.equal(f.app.overview().requests[0].prefixCacheBypassReason, undefined);
+});
+
+test("buildContinuationPlan media-prefix helpers and deterministic sha256 hashing across media modalities", () => {
+  for (const type of ["image_url", "input_image", "input_audio", "video_url", "file", "input_file"]) {
+    assert.equal(isMediaPart({ type }), true);
+  }
+  assert.equal(isMediaPart({ type: "text", text: "hi" }), false);
+  assert.equal(isMediaPart({ type: "input_text", text: "hi" }), false);
+  assert.equal(isMediaPart(null), false);
+
+  assert.equal(messageHasMedia({ role: "user", content: "plain" }), false);
+  assert.equal(messageHasMedia({ role: "user", content: [{ type: "text", text: "hi" }] }), false);
+  assert.equal(messageHasMedia({ role: "user", content: [{ type: "text", text: "hi" }, { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }), true);
+  assert.equal(messageHasMedia({ role: "user", content: [{ type: "input_file", file_data: "data:application/pdf;base64,JVBERi0=" }] }), true);
+
+  // Text-only follow-up after historical media -> eligible + canHit + canSeed
+  const pA = buildContinuationPlan({
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Describe" }, { type: "image_url", image_url: { url: "data:image/png;base64,AAAA", detail: "auto" } }] },
+      { role: "assistant", content: "A square." },
+      { role: "user", content: "What color?" },
+    ],
+  });
+  assert.equal(pA.eligible, true);
+  assert.equal(pA.bypassReason, null);
+  assert.equal(pA.canHit, true);
+  assert.equal(pA.canSeed, true);
+  assert.equal(pA.deltaMessages.length, 1);
+  assert.ok(pA.deltaMessages[0].content.includes("What color?"));
+
+  // Different historical image bytes -> different prefixHash
+  const pB = buildContinuationPlan({
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "Describe" }, { type: "image_url", image_url: { url: "data:image/png;base64,BBBB", detail: "auto" } }] },
+      { role: "assistant", content: "A square." },
+      { role: "user", content: "What color?" },
+    ],
+  });
+  assert.equal(pB.canHit, true);
+  assert.notEqual(pB.prefixHash, pA.prefixHash);
+
+  // Object key order canonicalization -> identical prefixHash
+  const pA2 = buildContinuationPlan({
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ text: "Describe", type: "input_text" }, { image_url: { detail: "auto", url: "data:image/png;base64,AAAA" }, type: "image_url" }] },
+      { role: "assistant", content: "A square." },
+      { role: "user", content: "What color?" },
+    ],
+  });
+  assert.equal(pA2.prefixHash, pA.prefixHash);
+
+  // New media in delta -> canHit: false, canSeed: true
+  const pDeltaMedia = buildContinuationPlan({
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] },
+      { role: "assistant", content: "A square." },
+      { role: "user", content: [{ type: "text", text: "Compare with this" }, { type: "file", file: { file_data: "data:application/pdf;base64,JVBERi0=" } }] },
+    ],
+  });
+  assert.equal(pDeltaMedia.eligible, true);
+  assert.equal(pDeltaMedia.bypassReason, null);
+  assert.equal(pDeltaMedia.canHit, false);
+  assert.equal(pDeltaMedia.canSeed, true);
+  assert.equal(pDeltaMedia.prefixHash, null);
+  assert.equal(pDeltaMedia.deltaMessages, null);
+});
+
+test("media-prefix 1014 continuation caching: image seed -> text delta hit (zero upload) -> changed image miss -> delta image re-seed -> text hit -> stale-handle fallback with full image replay", async (t) => {
+  const PNG_A = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const PNG_B = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+  const GIF_C = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+  const REMOTE_PNG_URL = "https://images.example.com/pic.png";
+  const GIF_C_BYTES = Buffer.from(GIF_C.split(",")[1], "base64");
+
+  let downloadCalls = 0;
+  const f = await fixture({
+    accountCount: 1,
+    downloadImages: async (images) => {
+      downloadCalls++;
+      return images.map((img) => (img.url ? { kind: "image", mimeType: "image/gif", data: GIF_C_BYTES, width: 1, height: 1 } : img));
+    },
+  });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true, allowRemoteImages: true });
+
+  let uploadCalls = 0;
+  f.robin.uploadImages = async (_token, images) => {
+    uploadCalls++;
+    return images.map((img, i) => ({ mimeType: img.mimeType, blobId: `blob_${uploadCalls}_${i}` }));
+  };
+
+  const calls = [];
+  let forceStaleOnce = false;
+  f.robin.openTurn = (_token, opts) => {
+    const idx = calls.length + 1;
+    const isHitAttempt = Buffer.isBuffer(opts.continuation);
+    calls.push({
+      hasContinuation: isHitAttempt,
+      imageCount: opts.images?.length ?? 0,
+      wireText: opts.messages[0].content,
+    });
+    if (forceStaleOnce && isHitAttempt) {
+      forceStaleOnce = false;
+      return {
+        events: {
+          async *[Symbol.asyncIterator]() {
+            yield { type: "end", httpStatus: 412, grpcStatus: 9 };
+          },
+        },
+        cancel() {},
+      };
+    }
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          const cid = isHitAttempt
+            ? (opts.continuation.toString("utf8").match(/c_media_\d+/)?.[0] ?? "c_media_1")
+            : `c_media_${idx}`;
+          yield { type: "frame", bytes: contFrame(cid, `tok_m_${idx}`) };
+          yield { type: "frame", bytes: responseFrame(`Media reply #${idx}`, { convId: cid }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  const sysBrief = "Multimodal system brief: " + "M".repeat(2500);
+  // Turn 1: image A -> seed (uploads image)
+  const r1 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: sysBrief },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Inspect image A" },
+          { type: "image_url", image_url: { url: PNG_A } },
+        ],
+      },
+    ],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(uploadCalls, 1);
+  assert.equal(calls[0].hasContinuation, false);
+  assert.equal(calls[0].imageCount, 1);
+  assert.ok(calls[0].wireText.includes(sysBrief));
+
+  // Turn 2: text-only delta -> hit (continued: true, openTurn receives 0 images, zero upload!)
+  const r2 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: sysBrief },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Inspect image A" },
+          { type: "image_url", image_url: { url: PNG_A } },
+        ],
+      },
+      { role: "assistant", content: "Media reply #1" },
+      { role: "user", content: "Follow-up text question" },
+    ],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.equal(uploadCalls, 1, "text delta hit after media prefix must NOT re-upload historical images");
+  assert.equal(calls[1].hasContinuation, true);
+  assert.equal(calls[1].imageCount, 0);
+  assert.ok(!calls[1].wireText.includes(sysBrief), "delta wire prompt must not replay system prefix");
+  assert.ok(calls[1].wireText.includes("Follow-up text question"));
+  assert.equal(f.app.overview().requests[0].continued, true);
+
+  // Changing historical image bytes (PNG_B instead of PNG_A) -> miss (different prefixHash)
+  const rMiss = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: sysBrief },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Inspect image A" },
+          { type: "image_url", image_url: { url: PNG_B } },
+        ],
+      },
+      { role: "assistant", content: "Media reply #1" },
+      { role: "user", content: "Follow-up text question" },
+    ],
+  });
+  assert.equal(rMiss.status, 200);
+  assert.equal(rMiss.headers.get("x-gemini-prefix-cache"), "miss");
+  assert.equal(uploadCalls, 2);
+  assert.equal(calls[2].hasContinuation, false);
+  assert.equal(calls[2].imageCount, 1);
+
+  // Turn 3: NEW image (GIF_C) in delta on original Turn 2 chain -> seed (full replay + uploads images)
+  const r3 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: sysBrief },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Inspect image A" },
+          { type: "image_url", image_url: { url: PNG_A } },
+        ],
+      },
+      { role: "assistant", content: "Media reply #1" },
+      { role: "user", content: "Follow-up text question" },
+      { role: "assistant", content: "Media reply #2" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Now compare with image C" },
+          { type: "image_url", image_url: { url: GIF_C } },
+        ],
+      },
+    ],
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(uploadCalls, 3);
+  assert.equal(calls[3].hasContinuation, false);
+  assert.equal(calls[3].imageCount, 2);
+
+  // Turn 4: text-only follow-up after Turn 3 -> hit again (0 images, no upload)!
+  const r4 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: sysBrief },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Inspect image A" },
+          { type: "image_url", image_url: { url: PNG_A } },
+        ],
+      },
+      { role: "assistant", content: "Media reply #1" },
+      { role: "user", content: "Follow-up text question" },
+      { role: "assistant", content: "Media reply #2" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Now compare with image C" },
+          { type: "image_url", image_url: { url: GIF_C } },
+        ],
+      },
+      { role: "assistant", content: "Media reply #4" },
+      { role: "user", content: "Summarize both" },
+    ],
+  });
+  assert.equal(r4.status, 200);
+  assert.equal(r4.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.equal(uploadCalls, 3, "Turn 4 hit must not re-upload PNG_A or GIF_C");
+  assert.equal(calls[4].hasContinuation, true);
+  assert.equal(calls[4].imageCount, 0);
+  assert.ok(calls[4].wireText.includes("Summarize both"));
+  assert.equal(f.app.overview().requests[0].continued, true);
+
+  // Stale-handle pre-output fallback on a remote-image prefix delta:
+  // seed remote URL -> delta hit (skipped download+upload) fails stale -> fallback full replay downloads+uploads remote image!
+  const rRemoteSeed = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: sysBrief },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Remote image" },
+          { type: "image_url", image_url: { url: REMOTE_PNG_URL } },
+        ],
+      },
+    ],
+  });
+  assert.equal(rRemoteSeed.status, 200);
+  assert.equal(rRemoteSeed.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(downloadCalls, 1);
+  assert.equal(calls[5].hasContinuation, false);
+  assert.equal(calls[5].imageCount, 1);
+
+  f.app.provider.blobCache?.clear();
+  const uploadsBeforeFallback = uploadCalls;
+  forceStaleOnce = true;
+  const rFallback = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: sysBrief },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Remote image" },
+          { type: "image_url", image_url: { url: REMOTE_PNG_URL } },
+        ],
+      },
+      { role: "assistant", content: "Media reply #6" },
+      { role: "user", content: "Trigger stale fallback" },
+    ],
+  });
+  assert.equal(rFallback.status, 200);
+  assert.equal(rFallback.headers.get("x-gemini-prefix-cache"), "fallback");
+  // calls[6] = failed delta hit (0 images), calls[7] = fallback full replay (1 image)
+  assert.equal(calls[6].hasContinuation, true);
+  assert.equal(calls[6].imageCount, 0);
+  assert.equal(calls[7].hasContinuation, false);
+  assert.equal(calls[7].imageCount, 1);
+  assert.ok(calls[7].wireText.includes(sysBrief), "fallback must replay full prompt");
+  assert.equal(downloadCalls, 2, "stale fallback must download remote image for full replay");
+  assert.equal(uploadCalls, uploadsBeforeFallback, "full replay can still reuse the valid same-account blob cache; rejected cached blobs retry separately");
 });

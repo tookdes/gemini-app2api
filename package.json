@@ -51,6 +51,7 @@
     "native-wire/oauth-loopback.mjs",
     "extensions/pi/",
     "docs/API_SUPPORT.md",
+    "docs/ARCHITECTURE.md",
     "docs/COMPLETION_CONTRACT.md",
     "docs/ACCOUNT_LIFECYCLE.md",
     "docs/OPERATIONS.md",

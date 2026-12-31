@@ -101,7 +101,7 @@ test('default-ON prefixCache env & config opt-out precedence across OpenCode, Pi
   assert.equal(PLUGIN_CONFIG_SCHEMA.additionalProperties, false);
 });
 
-test('OpenCode V1: explicit opt-out never captures continuation; default/enabled seeds, hits with delta + full/cached usage, handles text-part arrays without collision, and bypasses Free/gemini-auto', async () => {
+test('OpenCode V1: explicit opt-out never captures continuation; default/enabled seeds, hits with delta + full/cached usage, handles text-part arrays without collision, and supports Free/gemini-auto caching', async () => {
   const seenOff = [];
   const offFetch = createOpenCodeFetch({
     prefixCache: false,
@@ -240,18 +240,19 @@ test('OpenCode V1: explicit opt-out never captures continuation; default/enabled
   assert.ok(!wire2.includes('System architectural guidelines:'), 'delta prompt must not replay cached system prefix');
   assert.ok(wire2.length < wire0.length / 3);
 
-  // Real Free-tier loader requesting gemini-neon -> routed to gemini-auto and bypasses cache safely
+  // Real Free-tier loader requesting gemini-neon -> routed to gemini-auto and seeds/hits prefix cache safely
   const freeSeen = [];
   const freePlugin = createGeminiAppOpenCodePlugin({
     fetchGoogleSubscription: async () => ({ payload: Buffer.alloc(0) }),
     decodeSubscription: () => ({ tier: 'free' }),
     openTurn: (_tok, opts) => {
       freeSeen.push(opts);
+      const idx = freeSeen.length;
       return {
         cancel() {},
         events: (async function* () {
-          yield { type: 'frame', bytes: contFrame('c_free_1', 'tok_free') };
-          yield { type: 'frame', bytes: responseFrame('Free reply', { convId: 'c_free_1', mode: 1, attribution: null }) };
+          yield { type: 'frame', bytes: contFrame('c_free_1', `tok_free_${idx}`) };
+          yield { type: 'frame', bytes: responseFrame(`Free reply #${idx}`, { convId: 'c_free_1', mode: 6, attribution: null }) };
           yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
         })(),
       };
@@ -272,9 +273,29 @@ test('OpenCode V1: explicit opt-out never captures continuation; default/enabled
     }),
   });
   assert.equal(rFree.status, 200);
-  assert.equal(rFree.headers.get('x-gemini-prefix-cache'), 'bypass');
+  assert.equal(rFree.headers.get('x-gemini-prefix-cache'), 'seed');
   assert.equal(freeSeen[0].smartModelSelection, true);
+  assert.equal(freeSeen[0].temporaryChat, true);
   assert.equal(freeSeen[0].continuation, undefined);
+
+  const rFreeHit = await freeLoaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'gemini-neon',
+      stream: false,
+      messages: [
+        { role: 'user', content: 'Free tier query' },
+        { role: 'assistant', content: 'Free reply #1' },
+        { role: 'user', content: 'Free tier follow-up' },
+      ],
+    }),
+  });
+  assert.equal(rFreeHit.status, 200);
+  assert.equal(rFreeHit.headers.get('x-gemini-prefix-cache'), 'hit');
+  assert.equal(freeSeen[1].smartModelSelection, true);
+  assert.equal(freeSeen[1].temporaryChat, true);
+  assert.ok(Buffer.isBuffer(freeSeen[1].continuation));
 });
 
 test('OpenCode: account switch evicts cursors, late commit after logout blocked, stale handle falls back once, thought output blocks replay, 412 never retries, and concurrent fork misses cleanly', async () => {
@@ -657,14 +678,17 @@ test('OpenCode V2: GEMINI_OPENCODE_PREFIX_CACHE=1 hits across loopback bridge an
       method: 'POST',
       headers: { 'content-type': 'application/json', ...bridgeHeaders },
       body: JSON.stringify({
-        model: 'gemini-auto',
+        model: 'gemini-neon',
         stream: false,
-        messages: [{ role: 'user', content: 'V2 bypass model' }],
+        messages: [
+          { role: 'user', content: 'V2 bypass user' },
+          { role: 'assistant', content: 'V2 bypass trailing assistant' },
+        ],
       }),
     });
     assert.equal(rBypass.status, 200);
     assert.equal(rBypass.headers.get('x-gemini-prefix-cache'), 'bypass');
-    assert.equal(rBypass.headers.get('x-gemini-prefix-cache-reason'), 'unsupported_model');
+    assert.equal(rBypass.headers.get('x-gemini-prefix-cache-reason'), 'trailing_assistant');
   } finally {
     await cleanup?.();
   }

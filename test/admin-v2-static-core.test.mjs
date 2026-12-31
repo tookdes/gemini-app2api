@@ -47,6 +47,11 @@ test('primary button tokens meet WCAG AA 4.5:1 contrast with white text in dark 
         assert.ok(contrast(vars[fg], vars[bg]) >= 4.5, `${theme} --${fg} (${vars[fg]}) on --${bg} (${vars[bg]}) contrast < 4.5`);
       }
     }
+    assert.ok(vars['control-border'] && vars.input, `missing non-text control tokens in ${theme}`);
+    for (const bg of ['canvas', 'surface', 'surface-elevated', 'inset']) {
+      assert.ok(contrast(vars['control-border'], vars[bg]) >= 3.0, `${theme} --control-border (${vars['control-border']}) on --${bg} (${vars[bg]}) contrast < 3.0`);
+      assert.ok(contrast(vars.input, vars[bg]) >= 3.0, `${theme} --input (${vars.input}) on --${bg} (${vars[bg]}) contrast < 3.0`);
+    }
   }
   const primaryRule = css.slice(css.indexOf('button.primary, .button.primary {'), css.indexOf('button.primary:hover'));
   assert.doesNotMatch(primaryRule, /color-mix\([^)]*#fff/i, 'primary button gradient must not lighten --primary below WCAG AA');
@@ -67,6 +72,8 @@ test('all reusable core labels have English, Traditional Chinese (HK), and Simpl
   assert.equal(/[唔咗喺嘅冇嗰啲仲咩駛睇]/.test(converted), false, 'unexpected Cantonese character in zh-CN');
   assert.equal(toZhCN('閘道回報新活動後，紀錄會在這裡顯示。'), '网关回报新活动后，记录会在这里显示。');
   assert.equal(toZhCN('Bearer 金鑰同時驗證 /v1/* 與 /mcp 客戶端請求，可隨時在此複製或撤銷。'), 'Bearer 密钥同时验证 /v1/* 与 /mcp 客户端请求，可随时在此复制或撤销。');
+  assert.equal(toZhCN('嚴格 JSON'), '严格 JSON');
+  assert.equal(toZhCN('剛於帳號前綴重用回呼權杖串流未有'), '刚于帐号前缀复用回调权杖流式暂无');
 });
 
 test('I18N covers cooldown, signed_in and all gateway failover reasons in en and zh-HK', () => {
@@ -97,7 +104,8 @@ test('request exports use a field allowlist and redact URL, email and arbitrary 
   assert.deepEqual(Object.keys(result), ['id', 'at', 'path', 'model', 'accountId', 'status', 'durationMs', 'errorCode', 'toolCalls', 'continued']);
   const serialized = JSON.stringify(result);
   assert.doesNotMatch(serialized, /PRIVATE|private|oauth\.invalid|example\.invalid/);
-  assert.equal(result.path, '[other endpoint]');
+  assert.equal(result.path, '/v1/chat/completions');
+  assert.equal(requestMetadata({ path: '/unknown/private?token=x' }).path, '[other endpoint]');
   assert.equal(result.accountId, '[redacted]');
 });
 
@@ -393,7 +401,16 @@ test('versionTag reads overview.version dynamically without stale hardcoded fall
 test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP_DISABLED error copy', () => {
   const f = fixture(true);
   assert.equal(f.requestMetadata({ path: '/mcp' }).path, '/mcp');
-  assert.equal(f.requestMetadata({ path: '/mcp?token=secret' }).path, '[other endpoint]');
+  assert.equal(f.requestMetadata({ path: '/mcp?token=secret' }).path, '/mcp');
+  for (const mediaPath of ['/v1/images/generations', '/v1/music/generations', '/v1/videos/generations']) {
+    assert.equal(f.requestMetadata({ path: mediaPath }).path, mediaPath);
+    assert.equal(f.isNormalRequest({ path: mediaPath }), true);
+    assert.equal(f.requestMetadata({ path: `${mediaPath}?token=secret` }).path, mediaPath);
+  }
+  for (const adminPath of ['/admin/api/playground', '/admin/api/accounts/test']) {
+    assert.equal(f.requestMetadata({ path: adminPath }).path, '[other endpoint]');
+    assert.equal(f.isNormalRequest({ path: adminPath }), false);
+  }
   assert.ok(f.editableSettings.includes('mcpEnabled'));
   assert.ok(f.editableSettings.includes('nativeYoutubeEnabled'));
   assert.ok(f.editableSettings.includes('maxRequestImages'));
@@ -401,6 +418,7 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.ok(f.editableSettings.includes('queueMaxPending'));
   assert.ok(f.editableSettings.includes('downgradeBackoffRetries'));
   assert.ok(f.editableSettings.includes('prefixCacheEnabled'));
+  assert.ok(f.editableSettings.includes('outboundUserAgent'));
   assert.equal(f.makeDemo().settings.mcpEnabled, true);
   assert.equal(f.makeDemo().settings.nativeYoutubeEnabled, false);
   assert.equal(f.makeDemo().settings.maxRequestImages, 24);
@@ -408,6 +426,9 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.equal(f.makeDemo().settings.queueMaxPending, 16);
   assert.equal(f.makeDemo().settings.downgradeBackoffRetries, 0);
   assert.equal(f.makeDemo().settings.prefixCacheEnabled, true);
+  assert.equal(f.makeDemo().settings.outboundUserAgent, '');
+  assert.match(source, /id: 'setting-outboundUserAgent'/);
+  assert.match(source, /id: 'reset-outbound-ua'/);
   assert.match(source, /Object\.keys\(S\.draft\)\.filter\(key => editableSettings\.includes\(key\)/);
   assert.match(source, /const updated = await api\('\/settings'/);
   assert.match(source, /id: 'native-youtube-risk'/);

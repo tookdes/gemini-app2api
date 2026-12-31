@@ -105,6 +105,7 @@ export const productTests = Object.freeze([
   'test/admin-v2-static-views.test.mjs',
   'native-wire/test/native-provider.test.mjs',
   'test/native-provider-implicit-google.test.mjs',
+  'test/native-tool-guidance.test.mjs',
   'native-wire/test/tool-protocol.test.mjs',
   'native-wire/test/oauth-loopback.test.mjs',
   'test/pi-extension-auth.test.mjs',

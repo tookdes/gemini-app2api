@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ContinuationCache } from '../src/gateway/continuation-cache.mjs';
 import { createOpenCodeFetch } from '../extensions/opencode/fetch.js';
+import { createGeminiAppOpenCodePlugin } from '../extensions/opencode/plugin.js';
 import { createGeminiAppOpenCodeV2Plugin } from '../extensions/opencode/v2.js';
 import {
   LONG_SYSTEM_BRIEF,
@@ -575,4 +576,105 @@ test('OpenCode V1: host plugin options (2nd arg) enable/disable prefixCache whil
   };
   await checkIgnored({ GEMINI_OPENCODE_PREFIX_CACHE: '0' }, [null, 'bad', { prefixCache: 'true' }, { prefixCache: 1 }], null, 'Bad host option');
   await checkIgnored({}, [null, 'bad', { prefixCache: 'false' }, { prefixCache: 0 }], 'seed', 'Preserve default ON');
+});
+
+test('OpenCode: inline image delta with cached blob + gRPC 9 returns 412 once (no inner blob retry) and invalidates blob cache', async () => {
+  const PNG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  let uploads = 0;
+  let openCalls = 0;
+  const ocFetch = createOpenCodeFetch({
+    prefixCache: true,
+    resolveAccessToken: async () => ({ accessToken: 'tok-oc-blob', subscriptionTier: 'pro', accountEpoch: 0 }),
+    uploadImages: async (_tok, imgs) => {
+      uploads++;
+      return imgs.map((img, i) => ({ mimeType: img.mimeType, blobId: `oc_blob_${uploads}_${i}` }));
+    },
+    openTurn: (_tok, opts) => {
+      openCalls++;
+      if (Buffer.isBuffer(opts.continuation)) {
+        return makeTurn(async function* () {
+          yield { type: 'end', httpStatus: 200, grpcStatus: 9, grpcMessage: 'precondition required' };
+        });
+      }
+      return okTurn('Seed OK', { convId: `c_oc_blob_${openCalls}`, token: `tok_${openCalls}` });
+    },
+  });
+
+  // 1. Seed with inline image (caches blob_1_0).
+  const rSeed = await postOpenCodeChat(ocFetch, [
+    { role: 'user', content: [{ type: 'text', text: 'See img' }, { type: 'image_url', image_url: { url: PNG_DATA } }] },
+  ]);
+  assert.equal(rSeed.status, 200);
+  assert.equal(rSeed.headers.get('x-gemini-prefix-cache'), 'seed');
+  assert.equal(uploads, 1);
+
+  // 2. Delta with same cached image hits continuation, receives HTTP 200/gRPC 9 -> MUST return 412 with ZERO retry.
+  const r412 = await postOpenCodeChat(ocFetch, [
+    { role: 'user', content: [{ type: 'text', text: 'See img' }, { type: 'image_url', image_url: { url: PNG_DATA } }] },
+    { role: 'assistant', content: 'Seed OK' },
+    { role: 'user', content: [{ type: 'text', text: 'Again' }, { type: 'image_url', image_url: { url: PNG_DATA } }] },
+  ]);
+  assert.equal(r412.status, 412);
+  assert.equal(r412.headers.get('x-should-retry'), 'false');
+  assert.equal(openCalls, 2, 'must dispatch continuation delta once with zero inner blob retry');
+  assert.equal(uploads, 1, 'must reuse cached blob on delta and not re-upload on 412');
+
+  // 3. Subsequent fresh turn re-uploads because stale blob key was invalidated on 412.
+  const rFresh = await postOpenCodeChat(ocFetch, [
+    { role: 'user', content: [{ type: 'text', text: 'Fresh img' }, { type: 'image_url', image_url: { url: PNG_DATA } }] },
+  ]);
+  assert.equal(rFresh.status, 200);
+  assert.equal(uploads, 2, 'stale blob key must have been invalidated after continuation 412');
+});
+
+test('OpenCode Magpie OAuth refresh: rebuilding loader preserves same-account prefix cache and autoCleanup while isolating other accounts', async () => {
+  let acctAAuth = makeOAuthCred('magpie-A1');
+  const acctBAuth = makeOAuthCred('magpie-B');
+  const seen = [], deleted = [];
+  let seq = 0, forceStaleFallback = false;
+  const hooks = await createGeminiAppOpenCodePlugin({
+    refreshNativeCredential: async (_cfg, refresh) => ({ accessToken: `a-${refresh}-fresh`, refreshToken: 'r-magpie-A2', expiresInSeconds: 3600 }),
+    fetchGoogleQuota: async () => ({ payload: Buffer.alloc(0) }),
+    fetchGoogleSubscription: async () => ({ payload: Buffer.alloc(0) }),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    autoDeleteConversations: true,
+    deleteConversation: async (tok, convId) => { deleted.push({ tok, convId }); return { ok: true }; },
+    openTurn: (tok, opts) => {
+      seq++;
+      seen.push({ tok, continuation: opts.continuation });
+      if (forceStaleFallback && Buffer.isBuffer(opts.continuation)) {
+        forceStaleFallback = false;
+        return makeTurn(async function* () { throw Object.assign(new Error('stale handle'), { code: 'NATIVE_TURN_FAILED' }); });
+      }
+      const cid = Buffer.isBuffer(opts.continuation) ? 'c_magpie_1' : `c_magpie_${seq}`;
+      return okTurn(`Reply ${seq}`, { convId: cid, token: `tok_${seq}` });
+    },
+  })({ client: { auth: { set: async (p) => { acctAAuth = { ...p.body }; } } } });
+
+  const loaderA1 = await hooks.auth.loader(async () => acctAAuth, {});
+  const histA = [{ role: 'system', content: LONG_SYSTEM_BRIEF }, { role: 'user', content: 'Turn 1 A' }];
+  assert.equal((await postOpenCodeChat(loaderA1.fetch, histA)).headers.get('x-gemini-prefix-cache'), 'seed');
+
+  // Refresh + rotate token (r-magpie-A1 -> r-magpie-A2) and simulate Magpie forgetAccount() rebuilding loaderA2
+  acctAAuth = { ...acctAAuth, expires: 1 };
+  assert.equal((await hooks.auth.usage(async () => acctAAuth)).signIn, 'renewed');
+  assert.equal(acctAAuth.refresh, 'r-magpie-A2');
+
+  const loaderA2 = await hooks.auth.loader(async () => acctAAuth, {});
+  histA.push({ role: 'assistant', content: 'Reply 1' }, { role: 'user', content: 'Turn 2 A after refresh' });
+  const r2 = await postOpenCodeChat(loaderA2.fetch, histA);
+  assert.equal(r2.headers.get('x-gemini-prefix-cache'), 'hit', 'loader rebuild after refresh must keep prefix cache');
+  assert.ok(Buffer.isBuffer(seen.at(-1).continuation));
+
+  // Stale fallback on loaderA2 retires c_magpie_1 into shared autoCleanup and sweeps it with refreshed token
+  forceStaleFallback = true;
+  histA.push({ role: 'assistant', content: 'Reply 2' }, { role: 'user', content: 'Turn 3 retire old handle' });
+  assert.equal((await postOpenCodeChat(loaderA2.fetch, histA)).headers.get('x-gemini-prefix-cache'), 'fallback');
+  await delay(15);
+  assert.ok(deleted.some((d) => d.convId === 'c_magpie_1' && d.tok === 'a-r-magpie-A1-fresh'));
+
+  // Account B loader on the same plugin instance stays isolated from Account A's continuation cache
+  const loaderB = await hooks.auth.loader(async () => acctBAuth, {});
+  assert.equal((await postOpenCodeChat(loaderB.fetch, histA)).headers.get('x-gemini-prefix-cache'), 'miss');
+  assert.equal(seen.at(-1).continuation, undefined);
 });

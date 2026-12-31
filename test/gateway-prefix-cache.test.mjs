@@ -2890,7 +2890,7 @@ test("media-prefix 1014 continuation caching: image seed -> text delta hit (zero
   assert.equal(calls[2].hasContinuation, false);
   assert.equal(calls[2].imageCount, 1);
 
-  // Turn 3: NEW image (GIF_C) in delta on original Turn 2 chain -> seed (full replay + uploads images)
+  // Turn 3: NEW image (GIF_C) in delta on original Turn 2 chain -> hit (only new image)
   const r3 = await sendChat(f, {
     model: "gemini-neon",
     messages: [
@@ -2915,10 +2915,10 @@ test("media-prefix 1014 continuation caching: image seed -> text delta hit (zero
     ],
   });
   assert.equal(r3.status, 200);
-  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
   assert.equal(uploadCalls, 3);
-  assert.equal(calls[3].hasContinuation, false);
-  assert.equal(calls[3].imageCount, 2);
+  assert.equal(calls[3].hasContinuation, true);
+  assert.equal(calls[3].imageCount, 1);
 
   // Turn 4: text-only follow-up after Turn 3 -> hit again (0 images, no upload)!
   const r4 = await sendChat(f, {
@@ -3002,5 +3002,5 @@ test("media-prefix 1014 continuation caching: image seed -> text delta hit (zero
   assert.equal(calls[7].imageCount, 1);
   assert.ok(calls[7].wireText.includes(sysBrief), "fallback must replay full prompt");
   assert.equal(downloadCalls, 2, "stale fallback must download remote image for full replay");
-  assert.equal(uploadCalls, uploadsBeforeFallback, "full replay can still reuse the valid same-account blob cache; rejected cached blobs retry separately");
+  assert.equal(uploadCalls, uploadsBeforeFallback + 1, "after explicit blob-cache clear, stale fallback must re-upload the full image");
 });

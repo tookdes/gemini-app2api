@@ -620,6 +620,7 @@ export async function generateNativeImageAsset(
     timeoutMs = DEFAULT_IMAGE_GEN_TIMEOUT_MS,
     accountId = null,
     blobCache = null,
+    clientInstanceId = null,
     postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
     postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     uploadImages = defaultUploadNativeImages,
@@ -676,6 +677,7 @@ export async function generateNativeImageAsset(
     temporaryChat: true,
     allowNativeTools: true,
     nativeToolMode: 'image_generation',
+    ...(clientInstanceId ? { clientInstanceId } : {}),
     timeoutMs: Math.max(1, Math.min(turnRemaining, 600_000)),
     signal,
     onHeaders: () => diagnostics?.recordHeaders?.(),
@@ -796,7 +798,7 @@ export async function generateNativeImageAsset(
   }
 
   if (!latestImages.length) {
-    if (requiresImage) throw ensureCommittedError(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502));
+    if (requiresImage) throw ensureCommittedError(Object.assign(fault('UNSUPPORTED_NATIVE_TOOL_REPORT', 502), { nativeToolTurn: true }));
     if (hadMalformedFrame) {
       reject(
         'NATIVE_IMAGE_RESPONSE_INVALID',
@@ -844,6 +846,7 @@ export async function runNativeImageGeneration(
     maxBytes = MAX_GENERATED_IMAGE_BYTES,
     accountId = null,
     blobCache = null,
+    clientInstanceId = null,
     postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
     postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     refreshAccessToken,
@@ -862,6 +865,7 @@ export async function runNativeImageGeneration(
     timeoutMs,
     accountId,
     blobCache,
+    clientInstanceId,
     postCompleteGraceMs,
     postAssetIdleMs,
     uploadImages,

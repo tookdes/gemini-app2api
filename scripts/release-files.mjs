@@ -22,6 +22,7 @@ export const releaseWalkDirs = [
 const fixed = [
   "package.json",
   "package-lock.json",
+  "magpie-plugin.json",
   "README.md",
   "README.zh.md",
   "README.zh-CN.md",
@@ -51,6 +52,12 @@ const fixed = [
   "src/image-input.mjs",
   "src/image-url.mjs",
   "src/admin-v2/index.html",
+  "src/admin-v2/i18n.js",
+  "src/admin-v2/state.js",
+  "src/admin-v2/demo.js",
+  "src/admin-v2/account-privacy.js",
+  "src/admin-v2/accounts.js",
+  "src/admin-v2/views.js",
   "src/admin-v2/app.js",
   "src/admin-v2/styles.css",
   "src/admin-v2/logo.png",
@@ -114,6 +121,7 @@ const fixed = [
   "scripts/lib/upstream-probe.mjs",
   "scripts/probe-history-tempchat.mjs",
   "scripts/probe-account-models.mjs",
+  "scripts/probe-thinking-levels.mjs",
   "scripts/probe-upstream-isolation.mjs",
   "scripts/caller-tools-acceptance.mjs",
   "scripts/caller-workflow-acceptance.mjs",
@@ -418,7 +426,7 @@ export function checkDockerRuntime({
       }
     }
   }
-  for (const name of ["bin/gemini-gateway", "src/gateway-server.mjs", "src/admin-v2/index.html", "src/admin-v2/app.js", "src/admin-v2/styles.css", "src/admin-v2/logo.png"])
+  for (const name of ["bin/gemini-gateway", "src/gateway-server.mjs", "src/admin-v2/index.html", "src/admin-v2/i18n.js", "src/admin-v2/state.js", "src/admin-v2/demo.js", "src/admin-v2/account-privacy.js", "src/admin-v2/accounts.js", "src/admin-v2/views.js", "src/admin-v2/app.js", "src/admin-v2/styles.css", "src/admin-v2/logo.png"])
     assert(copied.has(name), "Missing Docker runtime asset: " + name);
   for (const [name, origin] of copied) {
     if (!/\.m?js$/.test(name) && name !== "bin/gemini-gateway") continue;

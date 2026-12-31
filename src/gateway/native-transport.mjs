@@ -61,6 +61,13 @@ export const NATIVE_RPC =
 // ProcessQuery compatibility snapshot shared with native-wire/robin-current.mjs.
 // A protocol constant, not a runtime App dependency or copied device identity.
 export const NATIVE_COMPATIBILITY_VERSION = NATIVE_VERSION;
+const VALID_CLIENT_INSTANCE_ID_RE = /^[\x21-\x7e]{1,128}$/;
+
+export function normalizeClientInstanceId(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed && VALID_CLIENT_INSTANCE_ID_RE.test(trimmed) ? trimmed : null;
+}
 const FRAME2_LEAD = Buffer.concat([v(1, 1), varint(1007n * 8n + 2n)]);
 const FRAME2_INNER_TAG = varint(1n * 8n + 2n);
 const FRAME3_WIRE = frameGrpcMessage(
@@ -122,6 +129,7 @@ export function openDirectTurn(
     remoteDesktopInfo,
     videoAspectRatio = "16:9",
     videoFormat = "mp4",
+    clientInstanceId,
     emitHeaders = false,
     diagnostic,
     onHeaders,
@@ -178,7 +186,7 @@ export function openDirectTurn(
       languageCode: "en",
       interfaceLanguageCode: "en",
       clientVersion: NATIVE_COMPATIBILITY_VERSION,
-      clientInstanceId: crypto.randomUUID(),
+      clientInstanceId: normalizeClientInstanceId(clientInstanceId) ?? crypto.randomUUID(),
       triggerType: 1,
       uiSource: 1,
     },

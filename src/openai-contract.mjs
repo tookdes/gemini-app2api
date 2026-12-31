@@ -37,10 +37,14 @@ const TEMPORARY_CHAT_MODES = Object.freeze([6]);
 export function temporaryChatForMode(modeCategory) {
   return modeCategory === null || modeCategory === undefined || TEMPORARY_CHAT_MODES.includes(modeCategory);
 }
+export const SYNCHRONOUS_THINKING_LEVELS = Object.freeze([0, 1, 2, 4]);
+export function isSynchronousThinkingLevel(level) {
+  return Number.isSafeInteger(level) && SYNCHRONOUS_THINKING_LEVELS.includes(level);
+}
 export const NATIVE_SEARCH_THINKING_LEVELS = Object.freeze({
-  'gemini-auto': Object.freeze([0, 1, 2]),
-  'gemini-neon': Object.freeze([0, 1, 2]),
-  'gemini-helium': Object.freeze([0, 1, 2]),
+  'gemini-auto': SYNCHRONOUS_THINKING_LEVELS,
+  'gemini-neon': SYNCHRONOUS_THINKING_LEVELS,
+  'gemini-helium': SYNCHRONOUS_THINKING_LEVELS,
 });
 export const NATIVE_YOUTUBE_THINKING_LEVELS = Object.freeze({
   'gemini-neon': Object.freeze([2]),
@@ -145,8 +149,11 @@ export function freeTierEffectiveModel(model) {
   return FREE_TIER_MODELS.includes(model) ? model : FREE_TIER_DEFAULT_MODEL;
 }
 // Ordinary effort hints must never opt into native asynchronous Deep Think (3).
-// Extended thinking (2) is the existing normal-turn default, not an ordered scale.
-export const REASONING_EFFORT_LEVELS = Object.freeze({ none: 0, minimal: 0, low: 1, medium: 2, high: 2, xhigh: 2 });
+// Robin's synchronous ThinkingLevel enum is non-linear: 0=off/minimal, 1=low,
+// 4=medium (verified across Helium/Neon/Carbon), 2=high (normal-turn default).
+// Robin does not currently expose a synchronous xhigh level (tested values 5-7
+// silently downgrade to 1/low upstream), so xhigh stays on the highest synchronous level (2).
+export const REASONING_EFFORT_LEVELS = Object.freeze({ none: 0, minimal: 0, low: 1, medium: 4, high: 2, xhigh: 2 });
 function thinkingSettings(body) {
   const controls = [];
   for (const effort of [body.reasoning_effort, body.reasoning?.effort]) {
@@ -517,7 +524,7 @@ export function buildToolTailReminder(policy, isNativeTool) {
 /** Also used by the provider; computes the EXACT budgeted wire prompt. */
 export function buildCanonicalPrompt(body, resolvedImages, decodedImageCache, compiledPolicy, maxImages = MAX_IMAGES, options = {}, toolLimits = undefined) {
   const nativeSearchMaxPromptBytes = (typeof options === "number" || typeof options === "string") ? options : options?.nativeSearchMaxPromptBytes;
-  const { messages: transcript, images } = collectImageInputs(body.messages, resolvedImages, decodedImageCache, resolveMaxImages(maxImages));
+  const { messages: transcript, images, messageAttachmentRanges } = collectImageInputs(body.messages, resolvedImages, decodedImageCache, resolveMaxImages(maxImages));
   const isNativeTool = Boolean(body.native_search || body.native_youtube);
   const maxChars = resolveMaxPromptChars();
   const searchMaxBytes = resolveNativeSearchMaxPromptBytes(nativeSearchMaxPromptBytes);
@@ -554,7 +561,7 @@ export function buildCanonicalPrompt(body, resolvedImages, decodedImageCache, co
   if (body.native_search && Buffer.byteLength(prompt) > searchMaxBytes) fail('NATIVE_SEARCH_PROMPT_TOO_LARGE', 413);
   if (body.native_youtube && Buffer.byteLength(prompt) > NATIVE_YOUTUBE_PROMPT_MAX_BYTES) fail('NATIVE_YOUTUBE_PROMPT_TOO_LARGE', 413);
   if (prompt.length > maxChars || Buffer.byteLength(prompt) > PROMPT_MAX_BYTES) fail('PROMPT_TOO_LARGE', 413);
-  return { messages: [{ role: 'user', content: prompt }], images, toolCount: body.tools.length, nativeSearchMaxPromptBytes: searchMaxBytes };
+  return { messages: [{ role: 'user', content: prompt }], images, messageAttachmentRanges, toolCount: body.tools.length, nativeSearchMaxPromptBytes: searchMaxBytes };
 }
 const SERVICE_TIERS = new Set(['auto', 'default', 'flex', 'priority', 'scale']);
 const VERBOSITY_VALUES = new Set(['low', 'medium', 'high']);
@@ -731,6 +738,7 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
     value: Object.freeze({
       messages: built.messages,
       images: built.images,
+      messageAttachmentRanges: Object.freeze(built.messageAttachmentRanges.map(range => Object.freeze({ ...range }))),
       toolCount: built.toolCount,
       nativeSearchMaxPromptBytes: built.nativeSearchMaxPromptBytes,
       toolLimits: resolvedToolLimits ?? PROMPT_TOOL_LIMITS,

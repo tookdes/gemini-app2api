@@ -6,7 +6,6 @@ import { TextDecoder } from 'node:util';
 import zlib from 'node:zlib';
 
 export const NATIVE_VERSION = '1.159.4.1815';
-export const GATEWAY_USER_AGENT = 'node';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 function text(value) {
   if (typeof value !== 'string') throw new TypeError('Expected string');

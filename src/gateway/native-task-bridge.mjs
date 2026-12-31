@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import http2 from "node:http2";
 import { TextDecoder } from "node:util";
 
-import { connectHttp2 } from "./outbound-proxy.mjs";
+import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.mjs";
 import { isGenerationQuotaLimit, quotaDowngradeCode } from "./quota-failover.mjs";
 import { safeNativeEvidence } from "./native-evidence.mjs";
 import {
@@ -16,7 +16,6 @@ import { softErrorReason } from "./soft-error.mjs";
 import {
   GrpcMessageReader,
   frameGrpcMessage,
-  GATEWAY_USER_AGENT,
   decodeClientGenerateResponseFields,
   decodeContinuationResponse,
 } from "../../native-wire/robin-current.mjs";
@@ -391,7 +390,7 @@ async function unaryRpc(token, path, payload, { timeoutMs = 15_000, connect = co
         authorization: "Bearer " + token,
         "content-type": "application/grpc",
         te: "trailers",
-        "user-agent": GATEWAY_USER_AGENT,
+        "user-agent": resolveOutboundUserAgent(),
       });
       request.on("response", (h) => {
         httpStatus = Number(h[":status"]);
@@ -464,7 +463,7 @@ class RemoteToolStream {
         "content-type": "application/grpc",
         "grpc-timeout": `${this.timeoutMs}m`,
         te: "trailers",
-        "user-agent": GATEWAY_USER_AGENT,
+        "user-agent": resolveOutboundUserAgent(),
       });
       let httpStatus = null, grpcStatus = null;
       this.request.on("response", (h) => {

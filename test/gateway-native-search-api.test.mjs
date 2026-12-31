@@ -274,9 +274,9 @@ test("native opt-in rejects mixed tools/history, invalid modes/types and oversiz
   for (const extra of [
     { native_search: "true" },
     { model: "gemini-carbon" },
-    { model: "gemini-flash-lite", thinking_level: 4 },
-    { model: "gemini-helium", thinking_level: 4 },
-    { thinking_level: 4 },
+    { model: "gemini-flash-lite", thinking_level: 3 },
+    { model: "gemini-helium", thinking_level: 3 },
+    { thinking_level: 3 },
     { tool_choice: "none" },
     { parallel_tool_calls: false },
     { tools: [{ type: "function", function: { name: "x" } }] },
@@ -360,7 +360,7 @@ test("missing Google evidence, other tools and reset/permission failures withhol
     }
 });
 
-test("native search medium effort keeps requested echo and resolved level 2", async (t) => {
+test("native search medium effort requests level 4 and preserves reported level 2", async (t) => {
   for (const api of ["chat", "responses"]) {
     const f = await setup(t);
     const request = body(api);
@@ -373,7 +373,7 @@ test("native search medium effort keeps requested echo and resolved level 2", as
     );
     const response = await f.request(api, request);
     assert.equal(response.status, 200);
-    assert.equal(response.headers.get("x-requested-thinking-level"), "2");
+    assert.equal(response.headers.get("x-requested-thinking-level"), "4");
     assert.equal(response.headers.get("x-thinking-level"), "2");
     assert.equal(response.headers.get("x-reasoning-effort"), "medium");
     assert.equal(f.seen[0].thinkingLevel, null);
@@ -797,10 +797,10 @@ test("native_search naming Neon, Argon, Helium or Hydrogen returns the Auto answ
     webSourceMsg({ url, sourceTitle: "Named Docs", forceAccount: false }),
   ];
   for (const [requestedModel, effort, reqLevel] of [
-    ["gemini-neon", "medium", 2],
+    ["gemini-neon", "medium", 4],
     ["gemini-argon", "low", 1],
     ["gemini-helium", "none", 0],
-    ["gemini-hydrogen", "medium", 2],
+    ["gemini-hydrogen", "medium", 4],
   ]) {
     for (const reported of [
       { mode: 6, thinking: 1, attribution: "Used auto model selection" },

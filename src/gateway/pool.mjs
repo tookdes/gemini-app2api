@@ -6,6 +6,10 @@ import { isExplicitQuotaFailure, isTransientQuotaDowngrade } from './quota-failo
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
 import { TOOL_ERRORS, automaticRecoveryKind } from './automatic-recovery.mjs';
 import {
+  isUnsupportedNativeToolError,
+  isTextChatUnsupportedNativeToolError,
+} from './native-tool-guidance.mjs';
+import {
   ACCOUNT_MODELS,
   confirmedSubscriptionTier,
   subscriptionPolicy,
@@ -87,7 +91,7 @@ function computeBackoffDelayMs(attemptIndex, scheduleMs, jitter, random = Math.r
  * from budget/policy decisions while preserving overlapping retry counters. */
 export function planRetry(failure, ledger, policy, availability) {
   const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota, transientQuotaDowngrade = isTransientQuotaDowngrade(error) } = failure;
-  if (error?.responseStarted === true || error?.generationCommitted === true) return { action: 'stop' };
+  if (error?.responseStarted === true || error?.generationCommitted === true || isUnsupportedNativeToolError(error)) return { action: 'stop' };
   const isToolError = TOOL_ERRORS.has(error?.code);
   const toolProtocolCapped = isToolError && ledger.toolProtocolRecoveries >= 2;
   const automaticKind = policy.allowAutomaticRecovery && !(toolProtocolCapped && rawAutomaticKind === 'tool_protocol')
@@ -768,12 +772,14 @@ export class AccountPool {
           if (kind === "auth" && error?.providerMode !== "web-agent") this.accounts.invalidate?.(account.id);
           const rawAutomaticKind = this.allowAutomaticRecovery ? automaticRecoveryKind(error, model) : null;
           const recoveryKind = rawAutomaticKind ?? kind;
-          // Verified post_tool / post_output idle stalls delivered usable output; do not poison
-          // sticky session affinity (which would ping-pong accounts and thrash per-account blobCache).
+          const promptTriggeredToolRejection = isTextChatUnsupportedNativeToolError(error);
+          // Verified post_tool / post_output idle stalls delivered usable output, and
+          // prompt-triggered native-tool rejections are not account-health signals; do not
+          // poison sticky session affinity (which would ping-pong accounts and thrash blobCache).
           outcome = {
             accountId: account.id,
             model,
-            lastFailure: (!benignPostIdle && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
+            lastFailure: (!benignPostIdle && !promptTriggeredToolRejection && recoveryKind) ? { accountId: account.id, model, kind: recoveryKind } : null,
           };
           if (routing.strict) {
             // Record the scoped hold even on bound turns, but never replay a

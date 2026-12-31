@@ -31,7 +31,6 @@ import {
   GrpcMessageReader,
   frameGrpcMessage,
   NATIVE_VERSION,
-  GATEWAY_USER_AGENT,
 } from "../native-wire/robin-current.mjs";
 import {
   parse,
@@ -107,7 +106,7 @@ test("product transport sends exactly three native frames and half-closes prompt
   assert.deepEqual(field(template, 13), metadata, "outer and generate metadata must match");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, "1.159.4.1815");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, NATIVE_VERSION);
-  assert.equal(GATEWAY_USER_AGENT, "node");
+  assert.equal(resolveOutboundUserAgent({}), "node");
   assert.equal(field(field(metadata, 3), 1).toString(), NATIVE_COMPATIBILITY_VERSION);
   assert.equal(number(field(metadata, 4)), 21);
   assert.match(field(metadata, 23).toString(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);

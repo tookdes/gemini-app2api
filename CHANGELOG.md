@@ -9,6 +9,49 @@ Release notes for Gemini App2API.
 - Keep the gateway responsive while verifying an admin password, with independent bounded login-attempt budgets ([61e6d75](https://github.com/ShawTim/gemini-app2api/commit/61e6d75)).
 - Distinguish OAuth transport, timeout, and token errors without disclosing raw upstream messages; respect the scopes actually granted on refresh and handle bare IPv6 addresses in `NO_PROXY` ([f85dfca](https://github.com/ShawTim/gemini-app2api/commit/f85dfca), [80c95f1](https://github.com/ShawTim/gemini-app2api/commit/80c95f1), [9746313](https://github.com/ShawTim/gemini-app2api/commit/9746313)).
 - Show the current usage window before the weekly one in both API snapshots and the admin UI, preserving provider labels and timestamps. Disabled accounts no longer count toward the MCP active pool quota summary ([1ded5d4](https://github.com/ShawTim/gemini-app2api/commit/1ded5d4), [59d4c0e](https://github.com/ShawTim/gemini-app2api/commit/59d4c0e)).
+
+## 1.19.1 — 2026-12-21
+
+### Veo Async Polling & Multi-Account Paid Pool Failover, Implicit Read-Only Google Grounding (#60), OAuth Diagnostics & Granted Scopes (#59), Deterministic Quota Row Order, and Multimodal 1014 Continuation Grace (`pi-gemini-app@0.1.35`, `openclaw-gemini-app@0.1.31`, `opencode-gemini-app@0.1.27`, `mcp-gemini-app@0.2.1`, `gemini-app-cli@0.1.20`, `agy-gemini-app@0.3.1`)
+
+- **Veo Async Polling Fix, Structured Daily-Limit Classification & Multi-Account Paid Failover** (`native-wire/robin-video.mjs`, `src/gateway/{native-video-generation,app,mcp-core}.mjs`, `extensions/mcp/{tools,cli,account-app-i18n,settings}.js`, `src/admin-v2/app.js`, `README*.md`, `docs/API_SUPPORT.md`):
+  - Reverted Veo video/GIF generation (`ProcessQuery` + `GetConversationTurn`) from `temporaryChat: true` back to `temporaryChat: false` with automatic best-effort `DeleteConversation` cleanup in `finally` so Google's async Veo worker reliably writes completed results instead of stalling in infinite `video_pending` polling; synced Veo privacy copy across docs, Admin UI, and extensions.
+  - Decoded Google's structured `ToolReport` Veo daily-limit failure (`video_generation`, status `4`, `f4.f2.f9.f1=1`) as `429 NATIVE_QUOTA_EXHAUSTED` instead of `502 VIDEO_GENERATION_NO_VIDEO`.
+  - Distinguished transient `video_pending` placeholders from terminal/malformed video evidence (`hasTerminalVideoEvidence`) and added monotonic Phase-1 → Poll-1 failover guards plus container wire-type validation, so exhausted paid accounts (e.g. AI Plus) seamlessly fail over to healthy paid accounts (e.g. AI Pro) while preserving `generationCommitted: true` (`X-Should-Retry: false`) on any completed video, malformed frame, non-quota error, or Poll-2+ failure.
+- **Accept Implicit Read-Only Google Grounding Reports (Fixes #60 — thanks `@goldtetsola`)** (`src/native-provider.mjs`, `native-wire/robin-current.mjs`, `src/gateway/native-evidence.mjs`, `src/gateway/native-diagnostic.mjs`, `src/gateway/native-search-diagnostic.mjs`):
+  - Ordinary turns continue requesting `disableNativeTools` (`field 15=1`) and `isPersonalContextDisabled` (`field 39=1`), while now tolerating typed read-only `google` grounding reports with zero `mutatingOpStarted` and zero `field 7` tool operations — continuing to fail closed on all personal/Workspace tools and mutations.
+- **OAuth Token-Exchange Diagnostics & Granted-Scope Preservation (Partial #59 — thanks `@wray-lee`)** (`src/gateway/{oauth-login-policy,accounts,cli-login}.mjs`, `native-wire/oauth-loopback.mjs`, `src/admin-v2/app.js`, `docs/ARCHITECTURE.md`):
+  - Preserved canonical OAuth token-exchange error codes (`OAUTH_ACCESS_DENIED`, `OAUTH_INVALID_SCOPE`, etc.) and bounded upstream HTTP status codes through the Gateway and Admin UI instead of collapsing into generic `OAUTH_LOGIN_FAILED`.
+  - Persisted and reused narrower `grantedScopes` returned at login during token refresh so refresh no longer fails with `invalid_scope`.
+- **Deterministic Quota Row Ordering, Multimodal 1014 Continuation Grace & Admin Mobile Polish** (`src/gateway/quota.mjs`, `src/admin-v2/app.js`, `src/admin-v2/styles.css`, `src/gateway/continuation-turn.mjs`, `scripts/probe-upstream-isolation.mjs`):
+  - Normalized `GetUsageInfo` quota rows deterministically (`Current usage` → `Weekly limit`) at the single source of truth (`decodeUsageInfo` and `safeQuota`) with defensive sorting in `admin-v2`, eliminating random window flipping in Admin account drawers.
+  - Widened default post-complete grace to `6s` for multimodal 1014 continuation turns and fixed `wireEnded` evidence tracking.
+  - Wrapped long action buttons cleanly on 390px mobile viewports and added manual live upstream isolation probe (`npm run probe:upstream-isolation`).
+
+## 1.19.0 — 2026-12-20
+
+### One-Click Antigravity Global Model Routing (Gateway & In-Process Direct OAuth Bridge), Smart Restart Detection, Request-Triggered Auto-Delete & Clear ALL Conversations, `gemini-auto` 1014 Media Prefix Cache, and OAuth Proxy/Timeout Hardening (Fixes #52, #53) (`pi-gemini-app@0.1.34`, `openclaw-gemini-app@0.1.30`, `opencode-gemini-app@0.1.26`, `mcp-gemini-app@0.2.0`, `gemini-app-cli@0.1.19`, `agy-gemini-app@0.3.0`)
+
+> **Model Catalog Simplification**: Retired `gemini-helium-low` and `gemini-flash-lite` from published model lists across Gateway, Admin, CLI, MCP, Pi, OpenClaw, and OpenCode — both remain accepted as transparent compatibility aliases resolving to `gemini-auto` (`temporaryChat: true`, zero Gemini History residue, 1014 Prefix Cache enabled).
+
+- **One-Click Official Antigravity Model Routing & In-Process Direct OAuth Bridge (#53 — thanks `@manymore13`)** (`extensions/mcp/{antigravity-routing,direct-bridge-config,direct-bridge,direct-bridge-supervisor,tools-antigravity,tools,account-app,account-app-i18n,cli}.js`, `extensions/antigravity/plugin.json`, `docs/ARCHITECTURE.md`):
+  - Added official `~/.gemini/config/config.json` OpenAI-compatible routing with atomic write + read-back verification, ownership/drift tracking, inline confirmation, safe 1-click **Disable & Restore** (primary button), and offline CLI recovery (`npx -y mcp-gemini-app antigravity-routing status|enable|disable [--force]`).
+  - Added a lightweight loopback Direct OAuth OpenAI bridge (`mcp-gemini-app proxy`, auto-started in-process by the MCP server with leader/follower handoff, 2-step HMAC `/health?nonce` probe, and `authStoreId` credential isolation) so Direct OAuth users can route all Antigravity conversations without deploying a standalone Gateway.
+  - Added **smart restart detection** comparing live `config.json` against the MCP server boot snapshot so `RESTART REQUIRED` callouts only appear when a restart is genuinely needed and automatically clear once Antigravity restarts.
+  - Replaced the Connection Mode tab bar with an explicit Active Mode status bar + Switch button locked (scoped to the `antigravity` profile) while Antigravity Global Model Routing is active, and added a 1-click **Worker Subagent** disable toggle (`ask_gemini`).
+- **Request-Triggered Auto-Delete & Human-Only Clear ALL Conversations** (`src/gateway/{native-conversation-cleanup,conversation-auto-cleanup,app,state}.mjs`, `src/admin-v2/app.js`, `extensions/{mcp,cli,pi,openclaw,opencode}/*`, `README*.md`):
+  - Enabled request-triggered background auto-deletion of retired non-temporary conversations by default (`autoDeleteConversations: true`, zero long-running background daemon) with active-turn and prefix-cache guards.
+  - Added human-only **Clear ALL Conversations** (two-step confirmation + count preview + mutual exclusion & identity binding) in Admin Panel, CLI (`gemini-app clear-conversations`), Pi (`/gemini-clear-conversations`), and MCP App UI (strictly non-model-callable).
+  - Updated READMEs (EN / zh-HK / zh-CN) to transparently document upstream Gemini History storage and automatic cleanup behavior.
+- **`gemini-auto` Promotion, 60m/3h Prefix Cache TTL & Historical Media 1014 Reuse** (`src/openai-contract.mjs`, `src/gateway/{continuation-cache,continuation-turn,app}.mjs`, `extensions/*`):
+  - Promoted `gemini-auto` with 1014 Prefix Cache support, increased Prefix Cache TTL to `60m` idle / `3h` total, and enabled 1014 prefix cache hits on follow-up turns after historical user/tool media turns without re-uploading media bytes.
+  - Retired `gemini-helium-low` and `gemini-flash-lite` as published models (kept as aliases to `gemini-auto`).
+- **OAuth Token-Exchange Proxy & Timeout Hardening (#52 — thanks `@Gruu6y`)** (`native-wire/oauth-loopback.mjs`, `extensions/mcp/auth.js`, `src/gateway/accounts.mjs`):
+  - Properly classified OAuth token-exchange transport errors, body-read timeouts, and non-object JSON responses with actionable diagnostics.
+  - Fixed `NO_PROXY` IPv6 matching and extended MCP OAuth callback wait timeout for slower interactive browser logins.
+- **Test Architecture & Hygiene**:
+  - Refactored all 21 large test monoliths (>1,000 lines) into focused `<= 650`-line modules with shared fixtures in `test/helpers/`, isolated temp `HOME` across extension tests, and added `docs/ARCHITECTURE.md`.
+
 ## 1.18.0 — 2026-12-20
 
 ### `gemini-helium` & `gemini-helium-low`, Upstream Explicit-Mode Fix, Confirmed Gemini History & Memory Controls, RAM Prefix Cache Admin Page, and Opt-In Version Checks (Fixes #54, #55, #56; includes #50, #51) (`pi-gemini-app@0.1.33`, `openclaw-gemini-app@0.1.29`, `opencode-gemini-app@0.1.25`, `mcp-gemini-app@0.1.24`, `gemini-app-cli@0.1.18`, `agy-gemini-app@0.2.6`)

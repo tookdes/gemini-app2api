@@ -264,9 +264,9 @@ export const ACCOUNT_APP_I18N = Object.freeze({
     'zh-CN': '视频与 GIF 生成（Veo）',
   }),
   featureVideoDesc: Object.freeze({
-    en: 'Use Gemini App native Veo to generate 16:9 / 9:16 MP4 videos with audio or animated GIFs (temporary chat; works even when History is off).',
-    'zh-HK': '使用 Gemini App 原生 Veo 生成 16:9 / 9:16 含音訊 MP4 影片或動態 GIF（暫時對話模式，即使關閉對話記錄亦可使用）。',
-    'zh-CN': '使用 Gemini App 原生 Veo 生成 16:9 / 9:16 带音频 MP4 视频或动态 GIF（临时对话模式，即使关闭对话记录也可使用）。',
+    en: 'Use Gemini App native Veo to generate 16:9 / 9:16 MP4 videos with audio or animated GIFs (non-temporary chat with automatic best-effort cleanup).',
+    'zh-HK': '使用 Gemini App 原生 Veo 生成 16:9 / 9:16 含音訊 MP4 影片或動態 GIF（非暫時對話，完成後自動嘗試清理）。',
+    'zh-CN': '使用 Gemini App 原生 Veo 生成 16:9 / 9:16 带音频 MP4 视频或动态 GIF（非临时对话，完成后自动尝试清理）。',
   }),
   featureSearchLabel: Object.freeze({
     en: 'Google Search',
@@ -684,9 +684,9 @@ export const ACCOUNT_APP_I18N = Object.freeze({
     'zh-CN': '明确指定模型需要开启 Gemini 历史记录',
   }),
   privacyNoticeBody: Object.freeze({
-    en: 'Neon, Helium and Carbon — and YouTube summary — require Gemini History on and run as normal Gemini conversations, so prompts, code and tool results may be saved in this account. Prefer a dedicated Google account for coding agents. Auto, Search, Image, Music and Video use temporary chat.',
-    'zh-HK': 'Neon、Helium、Carbon 與 YouTube 摘要需開啟 Gemini 記錄並以一般對話執行，提示詞、程式碼及工具結果可能會保存於此帳戶，建議使用專用 Google 帳戶；Auto、搜尋、圖片、音樂與影片使用暫時對話。',
-    'zh-CN': 'Neon、Helium、Carbon 与 YouTube 摘要需开启 Gemini 历史记录并以普通对话运行，提示词、代码及工具结果可能保存于此账号，建议使用专用 Google 账号；Auto、搜索、图片、音乐与视频使用临时对话。',
+    en: 'Neon, Helium and Carbon — plus Veo video and YouTube summary — require Gemini History on and run as normal Gemini conversations (Veo and YouTube run best-effort cleanup), so prompts, code and tool results may be saved in this account. Prefer a dedicated Google account for coding agents. Auto, Search, Image, and Music use temporary chat.',
+    'zh-HK': 'Neon、Helium、Carbon、Veo 影片與 YouTube 摘要需開啟 Gemini 記錄並以一般對話執行（Veo 與 YouTube 會自動嘗試清理），提示詞、程式碼及工具結果可能會保存於此帳戶，建議使用專用 Google 帳戶；Auto、搜尋、圖片與音樂使用暫時對話。',
+    'zh-CN': 'Neon、Helium、Carbon、Veo 视频与 YouTube 摘要需开启 Gemini 历史记录并以普通对话运行（Veo 与 YouTube 会自动尝试清理），提示词、代码及工具结果可能保存于此账号，建议使用专用 Google 账号；Auto、搜索、图片与音乐使用临时对话。',
   }),
   privacyNoticeFoot: Object.freeze({
     en: 'If Gemini History is turned off, Google forces Auto model selection and explicit models / YouTube will fail. This panel never changes Google account settings automatically — History and Memory changes always require your explicit confirmation.',
@@ -699,9 +699,9 @@ export const ACCOUNT_APP_I18N = Object.freeze({
     'zh-CN': '经 Gateway 账号池发送的对话按账号池设置运行',
   }),
   historyGatewayBody: Object.freeze({
-    en: 'Explicit models (Neon, Helium, Carbon) require Gemini History on and run as ordinary Gemini chats on the pool accounts; Auto, Search, Image, Music and Video use temporary chat. Gateway mode keeps credentials on the Gateway, so this panel never queries a Google account — check account status in the Gateway Admin Panel → Accounts.',
-    'zh-HK': '明確指定模型（Neon、Helium、Carbon）需帳號池開啟 Gemini 記錄並以普通對話執行；Auto、搜尋、圖片、音樂與影片使用暫時對話。Gateway 模式憑證留在 Gateway 端，此面板不會查詢 Google 帳戶，請在 Gateway Admin Panel → Accounts 查看狀態。',
-    'zh-CN': '明确指定模型（Neon、Helium、Carbon）需账号池开启 Gemini 历史记录并以普通对话运行；Auto、搜索、图片、音乐与视频使用临时对话。Gateway 模式凭据留在 Gateway 端，此面板不会查询 Google 账号，请在 Gateway Admin Panel → Accounts 查看状态。',
+    en: 'Explicit models (Neon, Helium, Carbon), Veo video, and YouTube require Gemini History on and run as ordinary Gemini chats on the pool accounts (Veo and YouTube run best-effort cleanup); Auto, Search, Image, and Music use temporary chat. Gateway mode keeps credentials on the Gateway, so this panel never queries a Google account — check account status in the Gateway Admin Panel → Accounts.',
+    'zh-HK': '明確指定模型（Neon、Helium、Carbon）、Veo 影片與 YouTube 需帳號池開啟 Gemini 記錄並以普通對話執行（Veo 與 YouTube 會自動嘗試清理）；Auto、搜尋、圖片與音樂使用暫時對話。Gateway 模式憑證留在 Gateway 端，此面板不會查詢 Google 帳戶，請在 Gateway Admin Panel → Accounts 查看狀態。',
+    'zh-CN': '明确指定模型（Neon、Helium、Carbon）、Veo 视频与 YouTube 需账号池开启 Gemini 历史记录并以普通对话运行（Veo 与 YouTube 会自动尝试清理）；Auto、搜索、图片与音乐使用临时对话。Gateway 模式凭据留在 Gateway 端，此面板不会查询 Google 账号，请在 Gateway Admin Panel → Accounts 查看状态。',
   }),
   historyLabelNotChecked: Object.freeze({
     en: 'Not checked',

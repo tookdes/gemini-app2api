@@ -221,8 +221,6 @@ test('three-state grantedScopes persists across StateStore reload, clears on re-
   };
 
   let accounts = makeAccounts(store);
-  // Expire the synthetic access-token cache, as a normal refresh would.
-  const refreshAccount = id => { accounts.access.delete(id); return accounts.getValidAccessToken(id); };
   try {
     // 1. Partial overlap (2 of 3 profile scopes + 1 extra unrelated scope) -> stores exact intersection only
     loginScope = `${PROFILE_SCOPES[0]} ${PROFILE_SCOPES[2]} https://www.googleapis.com/auth/unrelated`;
@@ -237,7 +235,7 @@ test('three-state grantedScopes persists across StateStore reload, clears on re-
 
     refreshCalls = [];
     refreshHandler = async () => Response.json({ access_token: 'tok-refreshed', expires_in: 3600 });
-    const token = await refreshAccount(accId);
+    const token = await accounts.getValidAccessToken(accId, { forceRefresh: true });
     assert.equal(token, 'tok-refreshed');
     assert.deepEqual(refreshCalls[0].refreshScopes, [PROFILE_SCOPES[0], PROFILE_SCOPES[2]]);
 
@@ -245,7 +243,7 @@ test('three-state grantedScopes persists across StateStore reload, clears on re-
     loginScope = FLEXIBLE_API_SCOPE;
     await completeFlow(accounts);
     refreshCalls = [];
-    await refreshAccount(accId);
+    await accounts.getValidAccessToken(accId, { forceRefresh: true });
     assert.deepEqual(refreshCalls[0].refreshScopes, PROFILE_SCOPES);
 
     // 3. Re-login with concrete disjoint scopes (zero overlap with profile) -> fails closed without calling upstream
@@ -253,7 +251,7 @@ test('three-state grantedScopes persists across StateStore reload, clears on re-
     await completeFlow(accounts);
     refreshCalls = [];
     await assert.rejects(
-      refreshAccount(accId),
+      accounts.getValidAccessToken(accId, { forceRefresh: true }),
       err => err.code === 'OAUTH_INVALID_SCOPE' && err.status === 502,
     );
     assert.equal(refreshCalls.length, 0, 'disjoint grant must fail closed before requesting ungranted profile scopes');
@@ -262,14 +260,14 @@ test('three-state grantedScopes persists across StateStore reload, clears on re-
     loginScope = undefined;
     await completeFlow(accounts);
     refreshCalls = [];
-    await refreshAccount(accId);
+    await accounts.getValidAccessToken(accId, { forceRefresh: true });
     assert.deepEqual(refreshCalls[0].refreshScopes, PROFILE_SCOPES);
 
     // 5. Refresh returning invalid_scope is non-retryable and does not mark auth_error
     refreshCalls = [];
     refreshHandler = async () => Response.json({ error: 'invalid_scope' }, { status: 400 });
     await assert.rejects(
-      refreshAccount(accId),
+      accounts.getValidAccessToken(accId, { forceRefresh: true }),
       err => err.code === 'OAUTH_REFRESH_FAILED' && err.status === 502,
     );
     assert.equal(refreshCalls.length, 1);
@@ -278,7 +276,7 @@ test('three-state grantedScopes persists across StateStore reload, clears on re-
     // 6. Refresh returning invalid_grant still transitions account to auth_error
     refreshHandler = async () => Response.json({ error: 'invalid_grant' }, { status: 400 });
     await assert.rejects(
-      refreshAccount(accId),
+      accounts.getValidAccessToken(accId, { forceRefresh: true }),
       err => err.code === 'NATIVE_PERMISSION_OR_AUTH' && err.status === 401,
     );
     assert.equal(accounts.list()[0].status, 'auth_error');

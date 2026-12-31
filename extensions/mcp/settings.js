@@ -59,7 +59,7 @@ export const FEATURE_DEFINITIONS = Object.freeze([
     id: 'video',
     toolName: 'gemini_generate_video',
     label: 'Video Generation (Veo)',
-    description: 'Use Gemini App native Veo to generate 16:9 / 9:16 MP4 videos or GIFs with audio (uses temporary chat).',
+    description: 'Use Gemini App native Veo to generate 16:9 / 9:16 MP4 videos or GIFs with audio (non-temporary chat with best-effort cleanup).',
     defaultEnabled: true,
   }),
   Object.freeze({

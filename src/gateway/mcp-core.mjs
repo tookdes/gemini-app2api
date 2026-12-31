@@ -269,8 +269,8 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
     {
       name: 'gemini_generate_video',
       description: allowOutputPath
-        ? 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; temporary chat).'
-        : 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; temporary chat; HTTP /mcp 5.5 MiB inline cap).',
+        ? 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup).'
+        : 'Generate a 16:9/9:16 MP4 video or animated GIF via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup; HTTP /mcp 5.5 MiB inline cap).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,

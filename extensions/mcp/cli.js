@@ -56,10 +56,10 @@ Optional environment variables:
 // stdout (status/JSON/pipelines) and the MCP stdio channel stay clean.
 export const LOGIN_CHAT_PRIVACY_NOTICE = [
   '',
-  'Chat privacy: explicit models (Neon / Helium / Carbon) and YouTube summary require Gemini History ON and run as normal Gemini chats.',
-  'Google may save prompts, code and tool results on this account — prefer a dedicated Google account. Auto, Search, Image, Music and Video use temporary chat.',
-  '私隱提醒：明確指定模型（Neon / Helium / Carbon）與 YouTube 摘要需開啟 Gemini 記錄並以普通對話執行；建議使用專用 Google 帳戶。Auto、搜尋、圖片、音樂與影片使用暫時對話。',
-  '隐私提醒：明确指定模型（Neon / Helium / Carbon）与 YouTube 摘要需开启 Gemini 历史记录并以普通对话运行；建议使用专用 Google 账号。Auto、搜索、图片、音乐与视频使用临时对话。',
+  'Chat privacy: explicit models (Neon / Helium / Carbon), Veo video, and YouTube summary require Gemini History ON and run as normal Gemini chats (Veo and YouTube run best-effort cleanup).',
+  'Google may save prompts, code and tool results on this account — prefer a dedicated Google account. Auto, Search, Image, and Music use temporary chat.',
+  '私隱提醒：明確指定模型（Neon / Helium / Carbon）、Veo 影片與 YouTube 摘要需開啟 Gemini 記錄並以普通對話執行（Veo 與 YouTube 會自動嘗試清理）；建議使用專用 Google 帳戶。Auto、搜尋、圖片與音樂使用暫時對話。',
+  '隐私提醒：明确指定模型（Neon / Helium / Carbon）、Veo 视频与 YouTube 摘要需开启 Gemini 历史记录并以普通对话运行（Veo 与 YouTube 会自动尝试清理）；建议使用专用 Google 账号。Auto、搜索、图片与音乐使用临时对话。',
   'Manage Gemini Activity: https://myactivity.google.com/product/gemini (turning History off causes Google to force Auto model selection)',
   '',
 ].join('\n');

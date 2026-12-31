@@ -2143,7 +2143,7 @@ test("complete_grace names incomplete, delta-hit rejection surfaces end-to-end, 
   const f = await fixture({ accountCount: 1 });
   t.after(f.close);
   f.store.updateSettings({ prefixCacheEnabled: true });
-  f.app.provider.postCompleteGraceMs = 30;
+  f.robin.postCompleteGraceMs = 30;
 
   // 1) Valid 1014 + completed=true, stream never sends { type: "end" } -> complete_grace -> incomplete.
   f.robin.openTurn = () => ({
@@ -2975,7 +2975,7 @@ test("media-prefix 1014 continuation caching: image seed -> text delta hit (zero
   assert.equal(calls[5].hasContinuation, false);
   assert.equal(calls[5].imageCount, 1);
 
-  f.app.provider.blobCache?.clear();
+  f.robin.blobCache?.clear();
   const uploadsBeforeFallback = uploadCalls;
   forceStaleOnce = true;
   const rFallback = await sendChat(f, {

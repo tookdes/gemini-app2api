@@ -44,8 +44,8 @@
 **建议个人自建自用，并使用专用 Google 账户（勿用主力私人账户）。**
 
 - **本地网关与扩展：** 本地磁盘**零提示词／回复存储**。多轮对话续接仅在纯内存使用**前缀缓存**（网关默认闲置 `60m`／最长 `3h`），且只保存不透明续接句柄。
-- **Google 上游保留政策：** `gemini-auto`、搜索、生图、音乐与视频／GIF 均以零记录临时对话运行（`gemini-auto` 支持 `1014` 续接前缀缓存）。明确指定模型（**`gemini-neon`（默认）、`gemini-carbon`、`gemini-helium`**）及可选 **YouTube 视频分析**必须开启 **Gemini 历史记录**，并按 Google 上游政策保存在该账户的 Gemini 历史记录中（共用同一账户时 API 密钥**无法**隔离不同用户；`store: false` 或关闭前缀缓存也不会改变 Google 的保留设置）。
-- **请求触发自动删除（本 fork 默认关闭）：** 在新请求进入或回合结束时自动删除上游已淘汰／逐出、未命中缓存或失败／中断的明确指定模型对话——**零后台 Worker、定时器或守护进程**。可在后台 **设置** 开关，或通过 `GATEWAY_AUTO_DELETE_CONVERSATIONS=1`（网关）／`GEMINI_AUTO_DELETE_CONVERSATIONS=1`（扩展）停用。
+- **Google 上游保留政策：** `gemini-auto`、搜索、生图与音乐均以零记录临时对话运行（`gemini-auto` 支持 `1014` 续接前缀缓存）。明确指定模型（**`gemini-neon`（默认）、`gemini-carbon`、`gemini-helium`**）、Veo **视频／GIF 生成**及可选 **YouTube 视频分析**必须开启 **Gemini 历史记录**并以非临时对话运行（Veo 与 YouTube 完成后会自动尽力执行 `DeleteConversation` 清理，但若清理失败仍可能留存于 Gemini 历史记录中；共用同一账户时 API 密钥**无法**隔离不同用户；`store: false` 或关闭前缀缓存也不会改变 Google 的保留设置）。
+- **请求触发自动删除（本 fork 默认关闭）：** 在新请求进入或回合结束时自动删除上游已淘汰／逐出、未命中缓存或失败／中断的明确指定模型对话——**零后台 Worker、定时器或守护进程**。可在后台 **设置** 开关，或通过 `GATEWAY_AUTO_DELETE_CONVERSATIONS=1`（网关）／`GEMINI_AUTO_DELETE_CONVERSATIONS=1`（扩展）启用。
 - **仅限人工操作的 Clear ALL 清除全部对话：** 可通过 **管理台 → 账户**、**MCP App 面板**（`gemini_account`）、`gemini-app conversations clear-all`、`mcp-gemini-app conversations clear-all` 或 Pi／OpenClaw 的 `/gemini-clear-chats` 手动永久清除账户上所有已保存的 Gemini 对话——绝不暴露给任何 LLM 可调用工具。
 
 请逐一检查账户池中**每个账户**（含备用账户）：

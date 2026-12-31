@@ -677,6 +677,16 @@ ${ACCOUNT_APP_CSS}
     }
     if (data.antigravityRouting && typeof data.antigravityRouting === 'object') {
       state.antigravityRouting = data.antigravityRouting;
+      if (data.antigravityRouting.restartRequired === false) {
+        state.antigravityPendingRestart = null;
+        state.antigravityRestartDismissed = false;
+      } else if (data.antigravityRouting.restartRequired === true) {
+        const nextKind = data.antigravityRouting.restartKind || (data.antigravityRouting.enabled ? 'enabled' : 'disabled');
+        if (state.antigravityPendingRestart !== nextKind) {
+          state.antigravityPendingRestart = nextKind;
+          state.antigravityRestartDismissed = false;
+        }
+      }
     }
     if (state.confirmAntigravityAction && !antigravitySnapshotMatchesCurrent(state.confirmAntigravityAction)) {
       state.confirmAntigravityAction = null;
@@ -1369,13 +1379,16 @@ ${ACCOUNT_APP_CSS}
         },
         { timeoutMs: ANTIGRAVITY_RPC_TIMEOUT_MS },
       );
-      if (!disposed && res && !res.isError && res.structuredContent?.antigravityRouting?.enabled) {
-        state.antigravityPendingRestart = wasAlreadyEnabled ? 'synced' : 'enabled';
-        state.antigravityRestartDismissed = false;
-        state.banner = null;
-        render();
-        if (typeof window.scrollTo === 'function') {
-          try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch {}
+      const afterAgy = res?.structuredContent?.antigravityRouting;
+      if (!disposed && res && !res.isError && afterAgy?.enabled) {
+        if (afterAgy.restartRequired !== false) {
+          state.antigravityPendingRestart = afterAgy.restartKind || (wasAlreadyEnabled ? 'synced' : 'enabled');
+          state.antigravityRestartDismissed = false;
+          state.banner = null;
+          render();
+          if (typeof window.scrollTo === 'function') {
+            try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch {}
+          }
         }
       }
     } catch {
@@ -1399,8 +1412,8 @@ ${ACCOUNT_APP_CSS}
         !afterAgy.enabled &&
         !afterAgy.managedByPlugin
       );
-      if (didRestore) {
-        state.antigravityPendingRestart = 'disabled';
+      if (didRestore && afterAgy.restartRequired !== false) {
+        state.antigravityPendingRestart = afterAgy.restartKind || 'disabled';
         state.antigravityRestartDismissed = false;
         state.banner = null;
         render();
@@ -1558,9 +1571,9 @@ ${ACCOUNT_APP_CSS}
         : state.antigravityPendingRestart === 'synced'
           ? t('agyRoutingRestartSyncedTitle')
           : t('agyRoutingRestartCardTitle');
-    const restartStepper = ((agy.enabled && !agy.configCorrupt) || isPendingRestart)
+    const restartStepper = isPendingRestart
       ? el('div', {
-          class: 'agy-stepper' + (isPendingRestart ? ' pending' : ''),
+          class: 'agy-stepper pending',
           role: 'alert',
           'data-role': 'agy-restart-stepper',
         },
@@ -1583,6 +1596,9 @@ ${ACCOUNT_APP_CSS}
             el('span', { class: 'agy-kbd-item' }, el('kbd', { class: 'kbd' }, 'Alt+F4'), t('agyRoutingKbdWin')),
           ),
         )
+      : null;
+    const activeBridgeNote = (!restartStepper && agy.enabled && !agy.configCorrupt && agy.directBridgeTargetActive === true)
+      ? el('div', { class: 'subtitle', 'data-role': 'agy-bridge-active-note' }, t(inProcessBridge ? 'agyRoutingBridgeAutoManagedNote' : 'agyRoutingBridgeKeepRunningNote'))
       : null;
 
     const routedModelsSection = Array.isArray(agy.modelIds) && agy.modelIds.length > 0 && !agy.configCorrupt
@@ -1701,7 +1717,7 @@ ${ACCOUNT_APP_CSS}
         : null;
 
     const actionButtons = [];
-    if (
+    const canShowEnableOrSync = Boolean(
       (isGateway || agy.canEnable) &&
       !agy.configCorrupt &&
       !agy.unmanagedConflict &&
@@ -1709,30 +1725,34 @@ ${ACCOUNT_APP_CSS}
       !agy.ownershipCorrupt &&
       !agy.ownershipMismatch &&
       !confirmingEnable &&
-      !confirmingForce
-    ) {
+      !confirmingForce,
+    );
+    const canShowDisableControls = Boolean(
+      (agy.managedByPlugin || agy.enabled) &&
+      !agy.configCorrupt &&
+      !agy.ownershipCorrupt &&
+      !agy.ownershipMismatch &&
+      !confirmingForce,
+    );
+    const pushEnableOrSyncBtn = () => {
+      if (!canShowEnableOrSync) return;
       actionButtons.push(
         el('button', {
           type: 'button',
-          class: agy.enabled ? 'sm' : 'primary',
+          ...(agy.enabled ? {} : { class: 'primary' }),
           'data-role': agy.enabled ? 'antigravity-sync-btn' : 'antigravity-enable-btn',
           disabled: state.busy || !agy.canEnable || (isGateway && state.gatewayDirty),
           onclick: onEnableAntigravityRouting,
         }, agy.enabled ? t('agyRoutingSyncBtn') : t('agyRoutingEnableBtn')),
       );
-    }
-    if (
-      (agy.managedByPlugin || agy.enabled) &&
-      !agy.configCorrupt &&
-      !agy.ownershipCorrupt &&
-      !agy.ownershipMismatch &&
-      !confirmingForce
-    ) {
+    };
+    const pushDisableBtn = () => {
+      if (!canShowDisableControls) return;
       if (agy.managedByPlugin && !agy.externallyModified) {
         actionButtons.push(
           el('button', {
             type: 'button',
-            class: 'sm',
+            class: agy.enabled ? 'primary' : 'sm',
             'data-role': 'antigravity-disable-btn',
             disabled: state.busy,
             onclick: () => onDisableAntigravityRouting(false),
@@ -1749,6 +1769,13 @@ ${ACCOUNT_APP_CSS}
           }, t('agyRoutingForceDisableBtn')),
         );
       }
+    };
+    if (agy.enabled) {
+      pushDisableBtn();
+      pushEnableOrSyncBtn();
+    } else {
+      pushEnableOrSyncBtn();
+      pushDisableBtn();
     }
     if (agy.configCorrupt || agy.ownershipCorrupt || agy.ownershipMismatch || agy.unmanagedConflict || agy.externallyModified) {
       actionButtons.push(
@@ -1799,6 +1826,7 @@ ${ACCOUNT_APP_CSS}
       el('div', { class: 'subtitle' }, t(!isGateway && inProcessBridge ? 'agyRoutingDirectIntro' : 'agyRoutingIntro')),
       ...alerts,
       restartStepper,
+      activeBridgeNote,
       preEnableHint,
       confirmBlock,
       actionButtons.length ? el('div', { class: 'btn-row' }, ...actionButtons) : null,
@@ -1811,7 +1839,13 @@ ${ACCOUNT_APP_CSS}
     const isGateway = state.connectionMode === 'gateway';
     const targetMode = isGateway ? 'direct' : 'gateway';
     const agy = state.antigravityRouting;
-    const lockedByRouting = Boolean(agy && agy.supported && agy.managedByPlugin);
+    const lockedByRouting = Boolean(
+      agy && agy.supported && (
+        typeof agy.modeSwitchLocked === 'boolean'
+          ? agy.modeSwitchLocked
+          : (agy.managedByPlugin && state.features?.profile === 'antigravity')
+      ),
+    );
     const btnDisabled = Boolean(disabled || lockedByRouting);
     return el('div', { class: 'mode-bar' + (lockedByRouting ? ' locked' : ''), 'data-role': 'connection-mode-bar' },
       el('div', { class: 'mode-bar-row' },

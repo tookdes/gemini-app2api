@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { parse } from '../native-wire/protobuf.mjs';
-import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports } from '../native-wire/robin-current.mjs';
+import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports, MAX_NATIVE_TOOL_STATUS_REPORTS } from '../native-wire/robin-current.mjs';
 import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
 import { resolvePromptToolLimits } from './prompt-tool-schema.mjs';
 import { temporaryChatForAccountModel, MODEL_ALIASES, MODEL_ATTRIBUTION, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, ATTRIBUTION_TESTS, PROMPT_MAX_BYTES, CANONICAL_BUILT, requiresAttribution, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse, temporaryChatForMode } from './openai-contract.mjs';
@@ -46,6 +46,33 @@ const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:
 /** Pure idle deadline selector for NativeDirectProvider.runTurn().
  * Preserves strict priority: an enabled lower-priority timer never runs while
  * a higher-priority condition matches with its own deadline disabled (null). */
+export const DEFAULT_POST_COMPLETE_GRACE_MS = 2_000;
+export const DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS = 6_000;
+
+/** Multimodal turns (with uploaded images/files) take ~1.5-3.5s after modelComplete
+ * for Google Robin to persist the media attachment before emitting HTTP/2 END_STREAM.
+ * Widen the default 2s grace window to 6s only when continuation capture is armed and
+ * no explicit custom/test grace override was supplied, so Turn 1 seeds cleanly without
+ * adding latency to text-only turns or short-timer unit tests.
+ */
+export function resolvePostCompleteGraceMs({
+  configuredGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS,
+  hasContextOverride = false,
+  hasImages = false,
+  captureContinuation = false,
+} = {}) {
+  if (
+    configuredGraceMs !== null &&
+    hasImages &&
+    captureContinuation &&
+    !hasContextOverride &&
+    configuredGraceMs === DEFAULT_POST_COMPLETE_GRACE_MS
+  ) {
+    return DEFAULT_MEDIA_CONTINUATION_POST_COMPLETE_GRACE_MS;
+  }
+  return configuredGraceMs;
+}
+
 export function selectIdleDeadline(facts, now = Date.now()) {
   if (!facts?.verified) return { kind: null, ms: null };
   const elapsed = anchor => (anchor !== null && anchor !== undefined ? Math.max(0, now - anchor) : 0);
@@ -122,7 +149,7 @@ function decodeContinuationHandle(bytes) {
 function extractContinuationHandle(bytes) {
   return decodeContinuationHandle(bytes).handle;
 }
-function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false, nativeToolTurn = false } = {}) {
+function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false, nativeToolTurn = false, toolStatusRemaining = MAX_NATIVE_TOOL_STATUS_REPORTS } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(parse(bytes), 1003);
   if (!wrapper) return null; // Opaque continuation handles deliberately ignored.
@@ -138,13 +165,22 @@ function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = fals
   }
   const info = decodeClientGenerateResponseFields(fields, { includeModels: false });
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
-  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary
-  // turns permit no native invocations, including when using caller functions.
+  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary turns
+  // still request disableNativeTools (field 15=1) and isPersonalContextDisabled
+  // (field 39=1), but tolerate typed `google` grounding reports with no observed
+  // mutation or field-7 tool operations while rejecting all other native tools.
+  let toolStatusCount = 0;
+  let implicitGoogleReports = 0;
   if (!nativeToolTurn && fields.some(f => f.number === 6 || f.number === 8)) {
-    let unexpected = true;
-    try { unexpected = inspectNativeToolReports(fields).unexpected > 0; } catch {}
-    if (unexpected) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+    let reports;
+    try { reports = inspectNativeToolReports(fields, 'google', toolStatusRemaining); }
+    catch { fail('UNSUPPORTED_NATIVE_TOOL_REPORT'); }
+    if (reports.unexpected > 0) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+    toolStatusCount = reports.count;
+    implicitGoogleReports = reports.events.length;
   }
+  info.toolStatusCount = toolStatusCount;
+  info.implicitGoogleReports = implicitGoogleReports;
   for (const n of [9, 11]) {
     const flag = one(fields, n);
     if (flag && (flag.wire !== 0 || flag.payload.length !== 1 || flag.payload[0] > 1)) fail('INVALID_NATIVE_RESPONSE');
@@ -223,7 +259,7 @@ export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
 export const INSPECTED_TOOL_REPORTS = Symbol('inspectedToolReports');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, nativeTaskBridge = null, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, nativeTaskBridge = null, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = DEFAULT_POST_COMPLETE_GRACE_MS, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
@@ -402,6 +438,12 @@ export class NativeDirectProvider {
     } else {
       messages = appendRecovery(messages);
     }
+    const effectivePostCompleteGraceMs = resolvePostCompleteGraceMs({
+      configuredGraceMs: postCompleteGraceMs,
+      hasContextOverride: context.postCompleteGraceMs !== undefined,
+      hasImages: images.length > 0,
+      captureContinuation,
+    });
     const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
     const isAutoModel = body.model === 'gemini-auto';
     const modeCategory = isAutoModel ? null : MODEL_MODES[body.model];
@@ -436,6 +478,7 @@ export class NativeDirectProvider {
     const attributionMatches = value => requiredAttribution === null || requiredAttribution(value);
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
+    let toolStatusCount = 0, implicitGoogleReports = 0;
     let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, observedConversationId = null, convIdConflict = false, continuationHandleRejection = null;
     let continuationVerified = !continuationRequest;
     const recordObservedConversationId = (incomingId) => {
@@ -631,6 +674,8 @@ export class NativeDirectProvider {
       // The product injects its independent transport; historical research ledgers are untouched.
       const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
       for (let blobAttempt = 0; ; blobAttempt++) {
+        toolStatusCount = 0;
+        implicitGoogleReports = 0;
         phase = 'open';
         let markOpenHeaders = null;
         try { markOpenHeaders = context.timing?.openStart?.() ?? null; } catch {}
@@ -720,7 +765,7 @@ export class NativeDirectProvider {
           lastTextProgressAt,
           lastGenerationProgressAt,
           modelCompleteAt,
-          postCompleteGraceMs,
+          postCompleteGraceMs: effectivePostCompleteGraceMs,
           postToolIdleMs,
           postOutputIdleMs,
           postOutputToolIdleMs,
@@ -830,7 +875,14 @@ export class NativeDirectProvider {
             }
             recordObservedConversationId(ext1014?.conversationId);
           }
-          const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1, nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true });
+          const info = frameInfo(event.bytes, {
+            includeThoughts,
+            preferWrappedThought: thoughtWrapped12_1_1,
+            nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true,
+            toolStatusRemaining: MAX_NATIVE_TOOL_STATUS_REPORTS - toolStatusCount,
+          });
+          if (info?.toolStatusCount) toolStatusCount += info.toolStatusCount;
+          if (info?.implicitGoogleReports) implicitGoogleReports += info.implicitGoogleReports;
           if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
           if (captureContinuation && info?.conversationId) {
             if (continuationRequest) {
@@ -1233,16 +1285,17 @@ export class NativeDirectProvider {
       if (quotaObservation) result.quotaObservation = { ...quotaObservation, observedModel: body.model };
       if (snapshotId !== null) { result.revisionCount = revisionCount; result.textSnapshotPolicy = 'same-id-whole-text-replacement'; }
       result.nativeEvidence = safeNativeEvidence({ phase: 'validate', upstreamHttpStatus: httpStatus, grpcStatus: grpc,
-        wireEnded: ended, modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
+        wireEnded: readExit === 'wire_end', modelCompleted: modelComplete, frameCount: frames, receivedBytes: received,
         observedMode, observedThinking, fallback: observedFallback, downgradeReason,
         nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
+        ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
       phase = 'output';
       if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
         await deliver({ reasoning_content: reasoningContent, response: { ...identity, thinkingLevel: observedThinking } });
       }
       if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
-      note('provider_success');
+      note('provider_success', implicitGoogleReports > 0 ? { implicitGoogleReports } : undefined);
       return result;
     } catch (error) {
       const toolRejected = error?.code === 'UNSUPPORTED_NATIVE_TOOL_REPORT' || error?.code === 'UNSUPPORTED_NATIVE_TOOL_EVENT';
@@ -1282,7 +1335,7 @@ export class NativeDirectProvider {
       }
       const safe = safeFailure(error);
       if (!modeVerified) safe.unverifiedOutput = true;
-      note('provider_failure', { code: safe.code });
+      note('provider_failure', { code: safe.code, ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}) });
       let transport = {};
       try { transport = turn?.getSafeStatus?.() ?? {}; } catch {}
       const committedOnFailure = committedOutput();
@@ -1302,7 +1355,7 @@ export class NativeDirectProvider {
         connectionEndObserved: transport.connectionEndObserved,
         streamCloseCode: transport.streamCloseCode,
         upstreamMessage: transport.grpcMessage,
-        wireEnded: transport.ended ?? ended, modelCompleted: modelComplete,
+        wireEnded: transport.ended ?? (readExit === 'wire_end'), modelCompleted: modelComplete,
         frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
         observedMode, observedThinking,
         fallback: observedFallback, downgradeReason,
@@ -1313,6 +1366,7 @@ export class NativeDirectProvider {
         ...(responseLimitReason ? { nativeResponseLimitReason: responseLimitReason } : {}),
         ...(outputFailureReason ? { outputFailureReason, outputFailureSource: 'exact_text_signature', outputToolCalls: 0 } : {}),
         ...(emptyResponseReason ? { emptyResponseReason } : {}),
+        ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
       });
       if (incremental && modeVerified && (publishedContent.length || publishedCalls)) safe.partialResult = { ...identity, content: publishedContent, calls: liveCalls.slice(0, publishedCalls),
         thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };

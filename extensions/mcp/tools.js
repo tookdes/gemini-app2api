@@ -106,6 +106,7 @@ import {
   FEATURE_DEFINITIONS,
   SAFE_GATEWAY_MODEL_RE,
   createMcpFeatureSettingsStore,
+  normalizeConnectionMode,
 } from './settings.js';
 import { createGatewayClient } from './gateway-client.js';
 import {
@@ -1749,6 +1750,7 @@ export function createMcpToolHandlers({
         pollTurn: pollVideoTurn,
         downloadVideo: downloadGeneratedVideo,
         downloadThumbnail: downloadGeneratedImage,
+        deleteConversation: effectiveDeleteConversation,
       });
 
     let result;
@@ -2940,7 +2942,7 @@ export function createMcpToolHandlers({
     if (action === 'clear_all_conversations') return await handleClearAllConversations(args, { signal });
     function checkAntigravityModeSwitchLock(currentState) {
       const agy = antigravityRoutingSnapshot(currentState);
-      if (agy?.supported === true && agy.managedByPlugin === true) {
+      if (agy?.supported === true && agy.modeSwitchLocked === true) {
         const msg = '[ANTIGRAVITY_ROUTING_ACTIVE] Antigravity Global Model Routing is currently active. Click Disable & Restore before switching connection mode.';
         const structuredContent = buildAccountStructuredState({
           errorMessage: msg,
@@ -2957,13 +2959,14 @@ export function createMcpToolHandlers({
     }
     if (action === 'set_connection_mode') {
       const currentState = settingsStore.readState();
-      const mode = typeof args?.connection_mode === 'string' ? args.connection_mode.trim() : '';
-      if (mode && mode !== currentState.connectionMode) {
+      const rawMode = typeof args?.connection_mode === 'string' ? args.connection_mode.trim() : args?.connection_mode;
+      const targetMode = normalizeConnectionMode(rawMode);
+      if (targetMode !== currentState.connectionMode) {
         const locked = checkAntigravityModeSwitchLock(currentState);
         if (locked) return locked;
       }
       const beforeSig = enabledToolsSignature();
-      const next = settingsStore.setConnectionMode(mode);
+      const next = settingsStore.setConnectionMode(targetMode);
       if (enabledToolsSignature() !== beforeSig) emitToolsChanged();
       let gatewayProbe;
       let gatewayError = null;

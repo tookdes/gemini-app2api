@@ -23,7 +23,7 @@ const eventNames = new Set(['provider_stop', 'provider_cleanup', 'provider_succe
   'peer_goaway', 'stream_error', 'stream_close', 'stream_end', 'peer_data', 'local_half_close',
   'peer_connection_end', 'peer_connection_close']);
 const numberKeys = new Set(['httpStatus', 'grpcStatus', 'rstCode', 'requestedCode', 'goawayCode',
-  'bytes', 'mode', 'thinking', 'timeoutMs']);
+  'bytes', 'mode', 'thinking', 'timeoutMs', 'implicitGoogleReports']);
 const failureCodes = new Set(['NATIVE_STREAM_RESET', 'NATIVE_CONNECTION_FAILED', 'NATIVE_STREAM_FAILED',
   'NATIVE_STREAM_CLOSED_EARLY', 'NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_RECEIVE_LIMIT',
   'NATIVE_FRAME_REJECTED', 'NATIVE_TRANSPORT_TIMEOUT', 'REQUEST_CANCELLED', 'NATIVE_TURN_ABORTED',
@@ -34,7 +34,7 @@ const failureCodes = new Set(['NATIVE_STREAM_RESET', 'NATIVE_CONNECTION_FAILED',
   'NATIVE_TURN_FAILED', 'NATIVE_UPSTREAM_UNAVAILABLE', 'NATIVE_RESPONSE_LIMIT', 'INVALID_NATIVE_EVENT', 'NATIVE_AUTH_FAILED',
   'NATIVE_READER_BUSY', 'ACCOUNT_LOGIN_REQUIRED', 'OAUTH_REFRESH_FAILED',
   'NATIVE_RESPONSE_REFUSED', 'NATIVE_OUTPUT_NOT_TEXT', 'NATIVE_ASYNC_RESPONSE_UNSUPPORTED',
-  'MISSING_NATIVE_MODE_EVIDENCE', 'UNSUPPORTED_NATIVE_TOOL_EVENT', 'INVALID_NATIVE_THINKING_LEVEL',
+  'MISSING_NATIVE_MODE_EVIDENCE', 'UNSUPPORTED_NATIVE_TOOL_EVENT', 'UNSUPPORTED_NATIVE_TOOL_REPORT', 'INVALID_NATIVE_THINKING_LEVEL',
   'INVALID_NATIVE_IMAGE_UPLOAD', 'NON_MONOTONIC_NATIVE_RESPONSE', 'PARALLEL_TOOL_CALLS_DISABLED',
   'MALFORMED_TOOL_CALL', 'ACCOUNT_COOLDOWN', 'SESSION_ACCOUNT_UNAVAILABLE', 'NO_AVAILABLE_ACCOUNTS']);
 const safeCode = code => code == null ? null : failureCodes.has(code) ? code : 'OTHER_ERROR';

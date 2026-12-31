@@ -143,6 +143,7 @@ export const productTests = Object.freeze([
   'test/opencode-extension-tools-media.test.mjs',
   'test/opencode-extension-resilience.test.mjs',
   'test/opencode-package-build.test.mjs',
+  'test/magpie-fork-plugin.test.mjs',
   'test/cli-extension-core.test.mjs',
   'test/cli-extension-tools.test.mjs',
   'test/cli-extension-auth.test.mjs',

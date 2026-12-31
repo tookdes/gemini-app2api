@@ -141,7 +141,9 @@
     "release:source": "node scripts/export-release.mjs",
     "preview:admin": "node test/browser/server.mjs",
     "login": "node bin/gemini-gateway login",
-    "status": "node bin/gemini-gateway status"
+    "status": "node bin/gemini-gateway status",
+    "build:magpie-package": "node scripts/build-magpie-package.mjs",
+    "test:magpie-package": "node --test test/magpie-fork-plugin.test.mjs"
   },
   "keywords": [
     "gemini",

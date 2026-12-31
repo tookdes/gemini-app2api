@@ -1,0 +1,51 @@
+name: Update fork Magpie distribution
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fork-magpie-distribution
+  cancel-in-progress: true
+jobs:
+  publish:
+    # Never grant write permission to code from a PR or other branch.
+    if: github.repository == 'tookdes/gemini-app2api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Verify provider hooks and scoped gateway routes offline
+        run: node --import ./scripts/offline-contract-network-guard.mjs --test test/magpie-fork-plugin.test.mjs test/opencode-extension-auth.test.mjs test/gateway-key-account-allowlist.test.mjs test/gateway-ordered-routing.test.mjs
+      - name: Build and publish only the dedicated Git branch
+        shell: bash
+        env:
+          MAGPIE_SOURCE_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'git worktree remove --force "$work/tree" 2>/dev/null || true; rm -rf "$work"' EXIT
+          node scripts/build-magpie-package.mjs --out "$work/package"
+          # Do not publish a superseded build, even if cancellation raced it.
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$MAGPIE_SOURCE_REVISION"
+          if remote=$(git ls-remote --exit-code origin refs/heads/magpie); then
+            git fetch origin refs/heads/magpie
+            test "$(git rev-parse FETCH_HEAD)" = "$(printf '%s\n' "$remote" | cut -f1)"
+            git worktree add --detach "$work/tree" FETCH_HEAD
+          else
+            rc=$?
+            test "$rc" = 2 # missing branch, not a connection error
+            git worktree add --detach "$work/tree" "$MAGPIE_SOURCE_REVISION"
+          fi
+          git -C "$work/tree" rm -r --ignore-unmatch -- .
+          cp -a "$work/package/." "$work/tree/"
+          git -C "$work/tree" add -A
+          if git -C "$work/tree" diff --cached --quiet; then exit 0; fi
+          git -C "$work/tree" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Build Magpie distribution from $MAGPIE_SOURCE_REVISION"
+          # No forced pushes, no tags, no package registry and no deployment.
+          git -C "$work/tree" push origin HEAD:refs/heads/magpie

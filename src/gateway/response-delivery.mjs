@@ -6,6 +6,10 @@ import { protocolError as fault } from '../tool-protocol.mjs';
 import { responsesCallFields, RESPONSE_TOOL_IDENTITIES } from '../responses-tool-namespaces.mjs';
 import { toResponsesUsage, estimateUsage as estimateTokenUsage } from '../openai-usage.mjs';
 import { canCompleteInterruptedOutput } from './output-recovery.mjs';
+import {
+  formatUnsupportedNativeToolGuidance,
+  isUnsupportedNativeToolCode,
+} from './native-tool-guidance.mjs';
 const MAX = 8 * 1024 * 1024;
 // Hold the very first text fragment instead of flushing it immediately. An
 // interrupted turn that produced only this tiny prefix has not shown the caller
@@ -21,21 +25,30 @@ const RETRYABLE_AFTER_KEEPALIVE_CODES = new Set([
   'NO_AVAILABLE_ACCOUNTS',
 ]);
 const safeCode = error => /^[A-Z0-9_]{1,80}$/.test(error?.code ?? '') ? error.code : 'UPSTREAM_INTERRUPTED';
-export function classifyInterruptEnding({ route, wirePhase, publishedBytes, callCount, content, partialContent, partialCalls, error }) {
+export function classifyInterruptEnding({ route, wirePhase, publishedBytes, callCount, content, partialContent, partialCalls, error, errorSurface = 'gateway' }) {
   const code = safeCode(error);
   const isTerminalNoOutput = error?.terminalNoOutput === true;
+  const isUnsupportedNativeTool = isUnsupportedNativeToolCode(code);
+  const directBridgeHardQuota = errorSurface === 'direct_bridge' && code === 'NATIVE_QUOTA_EXHAUSTED';
   const keepaliveUncommitted = wirePhase === 'comments_only' && publishedBytes === 0 && !partialCalls.length;
   const keepaliveZeroOutput = keepaliveUncommitted && !partialContent?.length;
-  const retryableAfterKeepalive = RETRYABLE_AFTER_KEEPALIVE_CODES.has(code);
+  const retryableAfterKeepalive = !directBridgeHardQuota && RETRYABLE_AFTER_KEEPALIVE_CODES.has(code);
   const detail = {
     code,
     type: isTerminalNoOutput ? 'server_error' : error?.status === 429 ? 'rate_limit_error' : error?.status === 401 ? 'authentication_error' : error?.status < 500 ? 'invalid_request_error' : 'server_error',
     message: isTerminalNoOutput
       ? 'Generation ended without output. Gateway recovery is exhausted; this turn has failed.'
-      : code === 'SERVER_SHUTDOWN'
-        ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
-        : code,
-    ...(isTerminalNoOutput || (keepaliveZeroOutput && !retryableAfterKeepalive)
+      : isUnsupportedNativeTool
+        ? `${code}: ${formatUnsupportedNativeToolGuidance(errorSurface, {
+            nativeToolTurn: error?.nativeToolTurn === true,
+            reportReason: code === 'UNSUPPORTED_NATIVE_TOOL_REPORT' ? error?.nativeToolReportReason : null,
+          })}`
+        : directBridgeHardQuota && typeof error?.publicMessage === 'string' && error.publicMessage
+          ? error.publicMessage
+          : code === 'SERVER_SHUTDOWN'
+            ? 'SERVER_SHUTDOWN: gateway is restarting; retry the request'
+            : code,
+    ...(isTerminalNoOutput || isUnsupportedNativeTool || (keepaliveZeroOutput && !retryableAfterKeepalive)
       ? { terminal: true, retryable: false, client_action: 'stop_turn' }
       : keepaliveUncommitted && retryableAfterKeepalive
         ? { retryable: true }
@@ -105,7 +118,7 @@ async function write(res, chunk, signal = null, writeTimeoutMs = 30000, onWrite 
     else if (signal?.aborted) onAbort();
   });
 }
-export function createResponseDelivery(res, { route = 'chat', stream = false, includeUsage = false, model, thinkingLevel, reasoningEffort, ignoredTokenParameters = [], parallelToolCalls = true, responseToolIdentities = undefined, promptChars, imageCount = 0, deferEmptyStart = false, signal = null, writeTimeoutMs = 30000, keepaliveMs = 15000, keepaliveHeadersDelayMs = 45000, onFirstPublishedText = null } = {}) {
+export function createResponseDelivery(res, { route = 'chat', stream = false, includeUsage = false, model, thinkingLevel, reasoningEffort, ignoredTokenParameters = [], parallelToolCalls = true, responseToolIdentities = undefined, promptChars, imageCount = 0, deferEmptyStart = false, signal = null, writeTimeoutMs = 30000, keepaliveMs = 15000, keepaliveHeadersDelayMs = 45000, onFirstPublishedText = null, errorSurface = 'gateway' } = {}) {
   let meta = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model,
     ...(responseToolIdentities ? { [RESPONSE_TOOL_IDENTITIES]: responseToolIdentities } : {}),
     requestedThinkingLevel: thinkingLevel,
@@ -113,8 +126,8 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     ...(Array.isArray(ignoredTokenParameters) && ignoredTokenParameters.length ? { ignoredTokenParameters: [...ignoredTokenParameters] } : {}) };
   // Monotonic wire lifecycle: 'pending' -> 'comments_only' -> 'events_started' -> 'settled'.
   // discard() clears attempt buffers without rewinding wirePhase.
-  let wirePhase = 'pending', eventsEverStarted = false, content = '', calls = [], bytes = 0, sequence = 0, message = null;
-  let publishedLength = 0, publishedBytes = 0, firstTextPublished = false;
+  let wirePhase = 'pending', eventsEverStarted = false, content = '', calls = [], bytes = 0, thoughtBytes = 0, sequence = 0, message = null;
+  let publishedLength = 0, publishedBytes = 0, publishedThoughtBytes = 0, firstTextPublished = false;
   const noteFirstPublishedText = () => {
     if (firstTextPublished) return;
     firstTextPublished = true;
@@ -164,6 +177,9 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
         'X-Accel-Buffering': 'no',
         'X-Gemini-Usage': 'estimated',
         'X-Requested-Thinking-Level': String(meta.requestedThinkingLevel ?? ''),
+        ...(typeof meta.nativeSearch?.grounding_verified === 'boolean'
+          ? { 'X-Gemini-Grounding-Verified': String(meta.nativeSearch.grounding_verified) }
+          : {}),
         ...(meta.requestedReasoningEffort === undefined ? {} : { 'X-Reasoning-Effort': meta.requestedReasoningEffort }),
         ...(meta.ignoredTokenParameters?.length ? { 'X-Gemini-Token-Limit': 'not-enforced', 'X-Gemini-Ignored-Parameters': meta.ignoredTokenParameters.join(', ') } : {}),
         ...extraHeaders,
@@ -208,10 +224,12 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   // labelled estimate over the caller request and the delivered output, never a
   // value read from Google.
   let cachedPromptChars = 0;
-  const setCachedPromptChars = (chars) => {
+  let cachedImageCount = 0;
+  const setCachedPromptChars = (chars, images = 0) => {
     cachedPromptChars = Number.isFinite(chars) && chars > 0 ? Math.floor(chars) : 0;
+    cachedImageCount = Number.isInteger(images) && images > 0 ? images : 0;
   };
-  const estimateUsage = (outputBytes = bytes) => estimateTokenUsage({ promptChars, imageCount, outputBytes, cachedPromptChars });
+  const estimateUsage = (outputBytes = bytes + thoughtBytes) => estimateTokenUsage({ promptChars, imageCount, outputBytes, cachedPromptChars, cachedImageCount });
   const output = [];
   const sendWire = async (chunk, onWrite = null) => {
     await write(res, chunk, signal, writeTimeoutMs, onWrite);
@@ -299,11 +317,11 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
   async function accept(event) {
     if (isSettled()) throw fault('OUTPUT_ALREADY_FINISHED', 502);
     if (event.reset) {
-      if (event.sameResponseIdentity !== true || (stream && (publishedBytes > 0 || calls.length > 0))) throw Object.assign(fault('NON_MONOTONIC_NATIVE_RESPONSE', 502), {
+      if (event.sameResponseIdentity !== true || (stream && (publishedBytes > 0 || calls.length > 0 || publishedThoughtBytes > 0))) throw Object.assign(fault('NON_MONOTONIC_NATIVE_RESPONSE', 502), {
         nativeEvidence: { phase: 'output', nonMonotonicSite: 'delivery_reset', sameResponseIdentity: event.sameResponseIdentity === true,
           snapshotPriorBytes: Buffer.byteLength(content), snapshotNextBytes: 0,
           snapshotCommonPrefixBytes: 0, publishedBytes, toolCallCount: calls.length } });
-      content = ''; calls = []; bytes = 0; publishedLength = 0; publishedBytes = 0; message = null; output.length = 0; return;
+      content = ''; calls = []; bytes = 0; thoughtBytes = 0; publishedLength = 0; publishedBytes = 0; publishedThoughtBytes = 0; message = null; output.length = 0; return;
     }
     if (event.start) {
       if (deferEmptyStart && wirePhase !== 'events_started') meta = { ...meta, ...event.response };
@@ -311,9 +329,22 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       return;
     }
     if (event.response && wirePhase !== 'events_started') meta = { ...meta, ...event.response };
+    if (typeof event.reasoning_content === 'string' && event.reasoning_content.length) {
+      if (route === 'chat') {
+        const deltaBytes = Buffer.byteLength(event.reasoning_content);
+        if (bytes + thoughtBytes + deltaBytes > MAX) throw fault('RESPONSE_TOO_LARGE', 502);
+        thoughtBytes += deltaBytes;
+        if (stream) {
+          await start(event.response);
+          await emitHeld();
+          await sendChat({ reasoning_content: event.reasoning_content });
+          publishedThoughtBytes += deltaBytes;
+        }
+      }
+    }
     if (typeof event.content === 'string' && event.content.length) {
       const nextBytes = bytes + Buffer.byteLength(event.content);
-      if (nextBytes > MAX) throw fault('RESPONSE_TOO_LARGE', 502);
+      if (nextBytes + thoughtBytes > MAX) throw fault('RESPONSE_TOO_LARGE', 502);
       bytes = nextBytes;
       // Hold SSE headers and initial events behind the prefix gate when deferEmptyStart
       // is enabled so a short-fragment failure never commits downstream headers before retry.
@@ -323,12 +354,13 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       if (!stream) return;
       // Hold a tiny prefix back until real output exists, so an interruption
       // here can still be retried instead of delivering a useless fragment.
-      if (!publishedLength && bytes < PREFIX_BYTES) return;
+      // Once thoughts have already committed the stream, flush text immediately.
+      if (!publishedLength && publishedThoughtBytes === 0 && bytes < PREFIX_BYTES) return;
       await emitHeld();
     }
     if (event.call) {
       const nextBytes = bytes + Buffer.byteLength(JSON.stringify(event.call));
-      if (calls.length >= 32 || nextBytes > MAX) throw fault('RESPONSE_TOO_LARGE', 502);
+      if (calls.length >= 32 || nextBytes + thoughtBytes > MAX) throw fault('RESPONSE_TOO_LARGE', 502);
       bytes = nextBytes;
       await start(event.response);
       calls.push(event.call);
@@ -350,7 +382,11 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     stopDeferredHeaderTimer();
     if (!stream) {
       const resultCalls = Array.isArray(result.calls) ? result.calls : [];
+      const reasoningBytes = route === 'chat' && typeof result.reasoning_content === 'string'
+        ? Buffer.byteLength(result.reasoning_content)
+        : 0;
       const outputBytes = Buffer.byteLength(result.content ?? '') +
+        reasoningBytes +
         resultCalls.reduce((total, call) => total + Buffer.byteLength(JSON.stringify(call)), 0);
       if (resultCalls.length > 32 || outputBytes > MAX) throw fault('RESPONSE_TOO_LARGE', 502);
       wirePhase = 'settled';
@@ -362,7 +398,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     else for (const key of ['nativeSearch', 'nativeYoutube', 'thinkingLevel', 'annotations']) if (result[key] !== undefined) meta[key] = result[key];
     if (!result.content.startsWith(content)) {
       const sameResponse = result.id === meta.id && result.nativeEvidence?.nativeResponseIdentityVerified === true;
-      if (publishedBytes > 0 || calls.length > 0 || !sameResponse) throw Object.assign(fault('NON_MONOTONIC_NATIVE_RESPONSE', 502), {
+      if (publishedBytes > 0 || publishedThoughtBytes > 0 || calls.length > 0 || !sameResponse) throw Object.assign(fault('NON_MONOTONIC_NATIVE_RESPONSE', 502), {
         nativeEvidence: { phase: 'output', nonMonotonicSite: 'delivery_final', sameResponseIdentity: sameResponse,
           snapshotPriorBytes: Buffer.byteLength(content), snapshotNextBytes: Buffer.byteLength(result.content),
           snapshotCommonPrefixBytes: commonPrefixBytes(content, result.content), publishedBytes, toolCallCount: calls.length } });
@@ -418,6 +454,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       partialContent: partial.content,
       partialCalls,
       error,
+      errorSurface,
     });
     res.incomplete = true;
     if (!stream) {
@@ -483,7 +520,8 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     if (!stream || res.destroyed || res.writableEnded) stopKeepalive();
     delete meta.annotations;
     cachedPromptChars = 0;
-    content = ''; calls = []; bytes = 0; publishedLength = 0; publishedBytes = 0; message = null; output.length = 0;
+    cachedImageCount = 0;
+    content = ''; calls = []; bytes = 0; thoughtBytes = 0; publishedLength = 0; publishedBytes = 0; publishedThoughtBytes = 0; message = null; output.length = 0;
   }
   function attemptDisposition(error) {
     const replayBlocked =
@@ -491,6 +529,7 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
       wirePhase === 'events_started' ||
       wirePhase === 'settled' ||
       publishedBytes > 0 ||
+      publishedThoughtBytes > 0 ||
       calls.length > 0 ||
       res.destroyed === true;
     const shortOutput =
@@ -502,7 +541,11 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     return { replayBlocked, shortOutput };
   }
   return { accept, complete, interrupt, discard, setCachedPromptChars, close: stopKeepalive,
-    outputCommitState: () => ({ publishedBytes, toolCallCount: stream ? calls.length : 0 }),
+    outputCommitState: () => ({
+      publishedBytes,
+      toolCallCount: stream ? calls.length : 0,
+      ...(stream && publishedThoughtBytes > 0 ? { streamCommitted: true } : {}),
+    }),
     attemptDisposition,
     get wirePhase() { return wirePhase; },
     get started() { return wirePhase === 'events_started' || (wirePhase === 'settled' && eventsEverStarted); },
@@ -512,5 +555,5 @@ export function createResponseDelivery(res, { route = 'chat', stream = false, in
     get publishedBytes() { return publishedBytes; },
     // A fragment, not an empty or quota failure: some text arrived but the
     // caller has seen nothing usable, so replacing it splices nothing.
-    get retryableShortfall() { return !isSettled() && calls.length === 0 && publishedBytes === 0 && bytes > 0 && bytes < PREFIX_BYTES; } };
+    get retryableShortfall() { return !isSettled() && calls.length === 0 && publishedBytes === 0 && publishedThoughtBytes === 0 && bytes > 0 && bytes < PREFIX_BYTES; } };
 }

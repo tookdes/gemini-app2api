@@ -16,7 +16,13 @@ import {
   normalizeChatRequest,
   normalizeResponsesRequest,
   buildCanonicalPrompt,
+  PROMPT_MAX_BYTES,
+  DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES,
+  NATIVE_YOUTUBE_PROMPT_MAX_BYTES,
+  resolveNativeSearchMaxPromptBytes,
 } from "../src/openai-contract.mjs";
+import { runNativeSearchDiagnostic } from "../src/gateway/native-search-diagnostic.mjs";
+import { execFileSync } from "node:child_process";
 import {
   INTERNAL_RAW_ANSWER,
   mapNativeSearchAnnotations,
@@ -190,8 +196,10 @@ for (const api of ["chat", "responses"])
       assert.equal(r.status, 200);
       assert.equal(f.seen.length, 1);
       assert.equal(f.seen[0].allowNativeTools, true);
-      assert.equal(f.seen[0].modeCategory, 3);
-      assert.equal(f.seen[0].thinkingLevel, 2);
+      assert.equal(f.seen[0].modeCategory, null);
+      assert.equal(f.seen[0].thinkingLevel, null);
+      assert.equal(f.seen[0].smartModelSelection, true);
+      assert.equal(f.seen[0].temporaryChat, true);
       assert.match(f.seen[0].messages[0].content, /Keep source URLs/);
       const raw = await r.text();
       assert.doesNotMatch(
@@ -233,14 +241,42 @@ for (const api of ["chat", "responses"])
       }
       assert.match(raw, /Final source https/);
     });
+test('Search always runs as Auto, named model or not; ordinary model identity cannot silently change', async t => {
+  const f = await setup(t, [frame({ mode: 6, thinking: 1, attribution: 'Used auto model selection' }), end]);
+  for (const api of ['chat', 'responses']) for (const stream of [false,true]) {
+    const r = await f.request(api, body(api,stream,{model:stream?'gemini-auto':undefined, thinking_level:undefined}));
+    const raw = await r.text();
+    assert.equal(r.status,200,raw.slice(0,180));
+    assert.match(raw,/"model":"gemini-auto"/);
+    assert.match(raw,/"googleToolReported":true/);
+    const o=f.seen.at(-1);
+    assert.equal(o.modeCategory,null);assert.equal(o.thinkingLevel,null);
+    assert.equal(o.smartModelSelection,true);assert.equal(o.temporaryChat,true);
+  }
+  const account = f.store.data.accounts[0];
+  const verified = {state:'verified',mode:3,attributionVerified:true,checkedAt:Date.now()};
+  account.providerStates = {'gemini-neon':verified};
+  const named=await f.request('chat',body('chat',false,{model:'gemini-neon'}));
+  assert.equal(named.status,200);assert.equal((await named.json()).model,'gemini-auto');
+  assert.deepEqual(account.providerStates['gemini-neon'],verified);
+  const ordinary=await setup(t,[frame({mode:6,thinking:1,tool:null,attribution:'Used auto model selection'}),end]);
+  const changed=await ordinary.request('chat',{model:'gemini-neon',messages:[{role:'user',content:'plain'}]});
+  assert.equal(changed.status,502);assert.equal((await changed.json()).error.code,'MODEL_DOWNGRADE_REJECTED');
+  for (const extra of [{tool:'gmail'}, {tool:null}, {mode:0}, {clientExtra:[v(11,1)]}]) {
+    const bad=await setup(t,[frame({mode:6,thinking:1,...extra}),end]);
+    const res=await bad.request('chat',body('chat',false,{model:'gemini-auto'}));
+    assert.equal(res.status,502);assert.doesNotMatch(await res.text(),/Final source/);
+  }
+});
+
 test("native opt-in rejects mixed tools/history, invalid modes/types and oversize before transport", async (t) => {
   const f = await setup(t);
   for (const extra of [
     { native_search: "true" },
-    { model: "gemini-flash-lite" },
     { model: "gemini-carbon" },
-    { model: "gemini-hydrogen", thinking_level: 4 },
-    { thinking_level: 4 },
+    { model: "gemini-flash-lite", thinking_level: 3 },
+    { model: "gemini-helium", thinking_level: 3 },
+    { thinking_level: 3 },
     { tool_choice: "none" },
     { parallel_tool_calls: false },
     { tools: [{ type: "function", function: { name: "x" } }] },
@@ -307,7 +343,6 @@ test("missing Google evidence, other tools and reset/permission failures withhol
       "NATIVE_STREAM_RESET",
     ],
     [[frame(), { ...end, grpcStatus: 9 }], "NATIVE_PRECONDITION_REQUIRED"],
-    [[frame({ mode: 6 }), end], "MODEL_DOWNGRADE_REJECTED"],
   ];
   for (const [events, code] of cases)
     for (const api of ["chat", "responses"]) {
@@ -325,7 +360,7 @@ test("missing Google evidence, other tools and reset/permission failures withhol
     }
 });
 
-test("native search medium effort keeps requested echo and resolved level 2", async (t) => {
+test("native search medium effort requests level 4 and preserves reported level 2", async (t) => {
   for (const api of ["chat", "responses"]) {
     const f = await setup(t);
     const request = body(api);
@@ -338,10 +373,10 @@ test("native search medium effort keeps requested echo and resolved level 2", as
     );
     const response = await f.request(api, request);
     assert.equal(response.status, 200);
-    assert.equal(response.headers.get("x-requested-thinking-level"), "2");
+    assert.equal(response.headers.get("x-requested-thinking-level"), "4");
     assert.equal(response.headers.get("x-thinking-level"), "2");
     assert.equal(response.headers.get("x-reasoning-effort"), "medium");
-    assert.equal(f.seen[0].thinkingLevel, 2);
+    assert.equal(f.seen[0].thinkingLevel, null);
     const data = await response.json();
     assert.equal(data.native_search.googleToolReported, true);
     assert.equal(
@@ -755,197 +790,77 @@ test("decoder-through-HTTP deny-wins blocks citation when forceAccount webSource
   }
 });
 
-test("gemini-hydrogen native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
-  const answer = "Hydrogen docs answer";
+test("native_search naming Neon, Argon, Helium or Hydrogen returns the Auto answer with citations, whatever model upstream reports", async (t) => {
+  const url = "https://docs.example.org/named";
   const citeMeta = [
-    citationMsg({ url: "https://docs.example.org/hydrogen", start: 0, end: 13, title: "Hydrogen Docs" }),
-    webSourceMsg({ url: "https://docs.example.org/hydrogen", sourceTitle: "Hydrogen Docs", forceAccount: false }),
+    citationMsg({ url, start: 0, end: 5, title: "Named Docs" }),
+    webSourceMsg({ url, sourceTitle: "Named Docs", forceAccount: false }),
   ];
-  for (const [effort, reqLevel, resolvedLevel] of [
-    ["medium", 2, 2],
-    ["low", 1, 1],
-    ["none", 0, 1],
-    ["none", 0, 0],
+  for (const [requestedModel, effort, reqLevel] of [
+    ["gemini-neon", "medium", 4],
+    ["gemini-argon", "low", 1],
+    ["gemini-helium", "none", 0],
+    ["gemini-hydrogen", "medium", 4],
   ]) {
-    for (const kind of ["chat", "responses"]) {
-      for (const stream of [false, true]) {
-        const f = await setup(t, [
-          frame({ text: answer, mode: 1, thinking: resolvedLevel, modelExtra: citeMeta }),
-          end,
-        ]);
-        const payload = kind === "chat"
-          ? { model: "gemini-hydrogen", native_search: true, stream, reasoning_effort: effort, messages: [{ role: "user", content: "Latest release?" }] }
-          : { model: "gemini-hydrogen", native_search: true, stream, reasoning: { effort }, input: "Latest release?" };
-        const res = await f.request(kind, payload);
-        assert.equal(res.status, 200);
-        assert.equal(res.headers.get("x-native-mode"), "1");
-        assert.equal(res.headers.get("x-requested-thinking-level"), String(reqLevel));
-        assert.equal(res.headers.get("x-thinking-level"), String(resolvedLevel));
-        assert.equal(res.headers.get("x-reasoning-effort"), effort);
-        if (!stream) {
+    for (const reported of [
+      { mode: 6, thinking: 1, attribution: "Used auto model selection" },
+      { mode: 1, thinking: 2, attribution: "Used 4 Hydrogen model" },
+      { mode: 3, thinking: 0, attribution: "Used 4 Neon High model" },
+      { mode: 6, thinking: 1, attribution: null },
+    ]) {
+      for (const kind of ["chat", "responses"]) {
+        for (const stream of [false, true]) {
+          const label = `${requestedModel} reported as mode ${reported.mode} (${kind}, stream=${stream})`;
+          const f = await setup(t, [frame({ text: "Named docs answer", ...reported, modelExtra: citeMeta }), end]);
+          const res = await f.request(kind, kind === "chat"
+            ? { model: requestedModel, native_search: true, stream, reasoning_effort: effort, messages: [{ role: "user", content: "Latest release?" }] }
+            : { model: requestedModel, native_search: true, stream, reasoning: { effort }, input: "Latest release?" });
           const raw = await res.text();
-          assert.doesNotMatch(raw, /Used 4 Hydrogen model|"attribution"/);
-          const data = JSON.parse(raw);
-          assert.equal(data.model, "gemini-hydrogen");
-          assert.equal(data.native_search.googleToolReported, true);
-          assert.equal(data.native_search.mappedAnnotationCount, 1);
-          const annotations = kind === "chat"
-            ? data.choices[0].message.annotations
-            : data.output[0].content[0].annotations;
-          assert.equal(annotations.length, 1);
-          assert.equal(annotations[0].url_citation?.url ?? annotations[0].url, "https://docs.example.org/hydrogen");
-        } else {
-          const raw = await res.text();
-          assert.doesNotMatch(raw, /Used 4 Hydrogen model|"attribution"/);
-          if (kind === "chat") {
-            const chunks = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
-            const annotatedDelta = chunks.find((x) => Array.isArray(x.choices[0]?.delta?.annotations) && x.choices[0].delta.annotations.length > 0);
-            assert.ok(annotatedDelta, "Chat SSE must emit delta.annotations");
-            assert.equal(annotatedDelta.choices[0].delta.annotations[0].url_citation.url, "https://docs.example.org/hydrogen");
-            const finishChunk = chunks.find((x) => x.choices[0]?.finish_reason === "stop");
-            assert.equal(finishChunk.model, "gemini-hydrogen");
-            assert.equal(finishChunk.native_search.googleToolReported, true);
-          } else {
-            const eventsOut = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
-            assert.ok(eventsOut.some((ev) => ev.type === "response.output_text.annotation.added" && ev.annotation?.url === "https://docs.example.org/hydrogen"));
-            const completed = eventsOut.at(-1);
-            assert.equal(completed.response.model, "gemini-hydrogen");
-            assert.equal(completed.response.native_search.googleToolReported, true);
-          }
+          assert.equal(res.status, 200, `${label}: ${raw.slice(0, 180)}`);
+          assert.equal(res.headers.get("x-native-mode"), String(reported.mode), label);
+          assert.equal(res.headers.get("x-requested-thinking-level"), String(reqLevel), label);
+          assert.equal(res.headers.get("x-thinking-level"), String(reported.thinking), label);
+          assert.equal(res.headers.get("x-reasoning-effort"), effort, label);
+          assert.doesNotMatch(raw, /Used (?:4|auto)|"attribution"/, label);
+          assert.match(raw, /Named docs answer/, label);
+
+          const events = stream
+            ? raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)))
+            : [JSON.parse(raw)];
+          const final = kind === "chat"
+            ? events.find((x) => x.native_search)
+            : stream ? events.at(-1).response : events[0];
+          assert.equal(final.model, "gemini-auto", label);
+          assert.equal(final.native_search.googleToolReported, true, label);
+          assert.equal(final.native_search.mappedAnnotationCount, 1, label);
+          const citedUrls = kind === "chat"
+            ? events.flatMap((x) => (x.choices[0]?.delta ?? x.choices[0]?.message)?.annotations ?? []).map((x) => x.url_citation.url)
+            : final.output[0].content[0].annotations.map((x) => x.url);
+          assert.deepEqual(citedUrls, [url], label);
+          if (kind === "responses" && stream)
+            assert.ok(events.some((x) => x.type === "response.output_text.annotation.added" && x.annotation?.url === url), label);
+
+          const sent = f.seen.at(-1);
+          assert.equal(f.seen.length, 1, label);
+          assert.equal(sent.modeCategory, null, label);
+          assert.equal(sent.thinkingLevel, null, label);
+          assert.equal(sent.smartModelSelection, true, label);
+          assert.equal(sent.temporaryChat, true, label);
+          assert.equal(sent.allowNativeTools, true, label);
         }
-        assert.equal(f.seen.at(-1).modeCategory, 1);
-        assert.equal(f.seen.at(-1).thinkingLevel, reqLevel);
-        assert.equal(f.seen.at(-1).allowNativeTools, true);
       }
     }
   }
 });
 
-test("gemini-neon (and gemini-argon alias) native_search works across Chat and Responses (JSON + SSE) for thinking levels 0/1/2, 0->1 promotion, and citations", async (t) => {
-  const answer = "Neon docs answer";
-  const citeMeta = [
-    citationMsg({ url: "https://docs.example.org/neon", start: 0, end: 9, title: "Neon Docs" }),
-    webSourceMsg({ url: "https://docs.example.org/neon", sourceTitle: "Neon Docs", forceAccount: false }),
-  ];
-  for (const [requestedModel, effort, reqLevel, resolvedLevel, attribution] of [
-    ["gemini-neon", "medium", 2, 2, "Used 4 Neon High model"],
-    ["gemini-neon", "low", 1, 1, "Used 4 Neon model"],
-    ["gemini-neon", "none", 0, 1, "Used 4 Neon model"],
-    ["gemini-neon", "minimal", 0, 0, "Used 4 Neon model"],
-    ["gemini-argon", "low", 1, 1, "Used 4 Neon model"],
-    ["gemini-argon", "none", 0, 1, "Used 4 Neon model"],
-  ]) {
-    for (const kind of ["chat", "responses"]) {
-      for (const stream of [false, true]) {
-        const f = await setup(t, [
-          frame({ text: answer, mode: 3, thinking: resolvedLevel, attribution, modelExtra: citeMeta }),
-          end,
-        ]);
-        const payload = kind === "chat"
-          ? { model: requestedModel, native_search: true, stream, reasoning_effort: effort, messages: [{ role: "user", content: "Latest release?" }] }
-          : { model: requestedModel, native_search: true, stream, reasoning: { effort }, input: "Latest release?" };
-        const res = await f.request(kind, payload);
-        assert.equal(res.status, 200);
-        assert.equal(res.headers.get("x-native-mode"), "3");
-        assert.equal(res.headers.get("x-requested-thinking-level"), String(reqLevel));
-        assert.equal(res.headers.get("x-thinking-level"), String(resolvedLevel));
-        assert.equal(res.headers.get("x-reasoning-effort"), effort);
-        const raw = await res.text();
-        assert.doesNotMatch(raw, /Used 4 Neon(?: High)? model|"attribution"/);
-        if (!stream) {
-          const data = JSON.parse(raw);
-          assert.equal(data.model, "gemini-neon");
-          assert.equal(data.native_search.googleToolReported, true);
-          assert.equal(data.native_search.mappedAnnotationCount, 1);
-          const annotations = kind === "chat"
-            ? data.choices[0].message.annotations
-            : data.output[0].content[0].annotations;
-          assert.equal(annotations.length, 1);
-          assert.equal(annotations[0].url_citation?.url ?? annotations[0].url, "https://docs.example.org/neon");
-        } else if (kind === "chat") {
-          const chunks = raw.split("\n").filter((x) => x.startsWith("data: ") && x !== "data: [DONE]").map((x) => JSON.parse(x.slice(6)));
-          const annotatedDelta = chunks.find((x) => Array.isArray(x.choices[0]?.delta?.annotations) && x.choices[0].delta.annotations.length > 0);
-          assert.ok(annotatedDelta, "Chat SSE must emit delta.annotations");
-          assert.equal(annotatedDelta.choices[0].delta.annotations[0].url_citation.url, "https://docs.example.org/neon");
-          const finishChunk = chunks.find((x) => x.choices[0]?.finish_reason === "stop");
-          assert.equal(finishChunk.model, "gemini-neon");
-          assert.equal(finishChunk.native_search.googleToolReported, true);
-        } else {
-          const eventsOut = raw.split("\n").filter((x) => x.startsWith("data: ")).map((x) => JSON.parse(x.slice(6)));
-          assert.ok(eventsOut.some((ev) => ev.type === "response.output_text.annotation.added" && ev.annotation?.url === "https://docs.example.org/neon"));
-          const completed = eventsOut.at(-1);
-          assert.equal(completed.response.model, "gemini-neon");
-          assert.equal(completed.response.native_search.googleToolReported, true);
-        }
-        assert.equal(f.seen.at(-1).modeCategory, 3);
-        assert.equal(f.seen.at(-1).thinkingLevel, reqLevel);
-        assert.equal(f.seen.at(-1).allowNativeTools, true);
-      }
-    }
-  }
-
-  // Unexpected thinking promotion (e.g. requested 0 -> resolved 2, or requested 1 -> resolved 2) fails closed with 502.
-  for (const [reqLevel, resolvedLevel] of [[0, 2], [1, 2], [1, 0]]) {
-    const f = await setup(t, [
-      frame({ text: "Leaked neon mismatch", mode: 3, thinking: resolvedLevel, attribution: "Used 4 Neon model" }),
-      end,
-    ]);
-    const res = await f.request("chat", {
-      model: "gemini-neon",
-      native_search: true,
-      thinking_level: reqLevel,
-      messages: [{ role: "user", content: "Check level mismatch" }],
-    });
-    assert.equal(res.status, 502, `neon ${reqLevel}->${resolvedLevel}`);
-    const raw = await res.text();
-    assert.equal(JSON.parse(raw).error.code, "NATIVE_THINKING_MISMATCH");
-    assert.doesNotMatch(raw, /Leaked neon mismatch/);
-  }
-});
-
-test("gemini-hydrogen native_search fails closed on wrong mode, wrong attribution, or missing attribution across JSON and SSE", async (t) => {
-  const cases = [
-    { label: "wrong mode 3", frameOpts: { mode: 3, thinking: 2, attribution: "Used 4 Neon High model" } },
-    { label: "mode 1 with Neon attribution", frameOpts: { mode: 1, thinking: 2, attribution: "Used 4 Neon High model" } },
-    { label: "mode 1 with legacy Flash attribution", frameOpts: { mode: 1, thinking: 2, attribution: "Used 3.5 Flash model" } },
-    { label: "mode 1 with missing attribution", frameOpts: { mode: 1, thinking: 2, attribution: null } },
-  ];
-  for (const { label, frameOpts } of cases) {
-    for (const kind of ["chat", "responses"]) {
-      for (const stream of [false, true]) {
-        const f = await setup(t, [
-          frame({
-            text: "Leaked hydrogen text should never be released",
-            ...frameOpts,
-            modelExtra: [
-              citationMsg({ url: "https://docs.example.org/leaked", start: 0, end: 6, title: "Leaked" }),
-            ],
-          }),
-          end,
-        ]);
-        const payload = kind === "chat"
-          ? { model: "gemini-hydrogen", native_search: true, stream, messages: [{ role: "user", content: "Check attribution" }] }
-          : { model: "gemini-hydrogen", native_search: true, stream, input: "Check attribution" };
-        const res = await f.request(kind, payload);
-        assert.equal(res.status, 502, `${label} (${kind}, stream=${stream})`);
-        const raw = await res.text();
-        assert.equal(JSON.parse(raw).error.code, "MODEL_DOWNGRADE_REJECTED", label);
-        assert.doesNotMatch(raw, /Leaked hydrogen text|docs\.example\.org\/leaked/);
-      }
-    }
-  }
-});
-
-test("native_search propagates internal attribution and passive quota without exposing attribution publicly, preserves 429/422 statuses, rotates on quota failover, and requires observed completion", async (t) => {
-  const floatField = (n, val) => { const b = Buffer.alloc(4); b.writeFloatLE(val); return Buffer.concat([Buffer.from([n * 8 + 5]), b]); };
-  const passiveQuotaField = m(20, m(1, Buffer.concat([v(2, 1), v(4, 50), m(5, v(1, 1700000000)), floatField(7, 2), floatField(8, 8)])));
-
+test("native_search keeps attribution private, never verifies the named model, preserves 429/422 statuses, rotates on quota failover, and requires observed completion", async (t) => {
+  // A Search answer comes from Auto, so it says nothing about access to the named model.
   for (const [model, mode, attr] of [
     ["gemini-neon", 3, "Used 4 Neon High model"],
-    ["gemini-hydrogen", 1, "Used 4 Hydrogen model"],
+    ["gemini-helium", 1, "Used 4 Hydrogen model"],
   ]) {
     const f = await setup(t, [
-      frame({ text: `Verified ${model} answer`, mode, thinking: 2, attribution: attr, clientExtra: [passiveQuotaField] }),
+      frame({ text: `Answer for ${model}`, mode, thinking: 2, attribution: attr }),
       end,
     ]);
     const res = await f.request("chat", {
@@ -956,11 +871,7 @@ test("native_search propagates internal attribution and passive quota without ex
     assert.equal(res.status, 200);
     const raw = await res.text();
     assert.doesNotMatch(raw, /Used 4 (Neon High|Hydrogen) model|"attribution"/);
-    const saved = f.store.data.accounts[0];
-    assert.equal(saved.providerStates?.[model]?.state, "verified");
-    assert.equal(saved.providerStates?.[model]?.mode, mode);
-    assert.equal(saved.providerStates?.[model]?.attributionVerified, true);
-    assert.equal(saved.quota?.budgets?.[0]?.available, 2);
+    assert.equal(f.store.data.accounts[0].providerStates?.[model], undefined);
   }
 
   // Quota downgrade reason 8 -> 429 NATIVE_QUOTA_INSUFFICIENT (relies on errorStatus propagation)
@@ -969,7 +880,7 @@ test("native_search propagates internal attribution and passive quota without ex
     end,
   ]);
   const rQuota = await fQuota.request("chat", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     native_search: true,
     messages: [{ role: "user", content: "Quota test" }],
   });
@@ -985,7 +896,7 @@ test("native_search propagates internal attribution and passive quota without ex
     end,
   ]);
   const rRefusal = await fRefusal.request("chat", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     native_search: true,
     messages: [{ role: "user", content: "Refusal test" }],
   });
@@ -998,7 +909,7 @@ test("native_search propagates internal attribution and passive quota without ex
     end,
   ]);
   const rNotText = await fNotText.request("chat", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     native_search: true,
     messages: [{ role: "user", content: "Non-text test" }],
   });
@@ -1017,7 +928,7 @@ test("native_search propagates internal attribution and passive quota without ex
     end,
   ]);
   const rDraftRefusal = await fDraftRefusal.request("chat", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     native_search: true,
     messages: [{ role: "user", content: "Draft refusal test" }],
   });
@@ -1025,7 +936,7 @@ test("native_search propagates internal attribution and passive quota without ex
   const draftRaw = await rDraftRefusal.text();
   assert.equal(JSON.parse(draftRaw).error.code, "NATIVE_RESPONSE_REFUSED");
   assert.doesNotMatch(draftRaw, /Draft answer/);
-  assert.equal(fDraftRefusal.store.data.accounts[0].providerStates?.["gemini-hydrogen"], undefined);
+  assert.equal(fDraftRefusal.store.data.accounts[0].providerStates?.["gemini-helium"], undefined);
 
   // Two-account pool with allowQuotaFailover: 429 NATIVE_QUOTA_INSUFFICIENT rotates, 422 NATIVE_RESPONSE_REFUSED stops
   for (const [firstFrame, expectStatus, expectAttempts] of [
@@ -1059,7 +970,7 @@ test("native_search propagates internal attribution and passive quota without ex
     const res = await fetch(base + "/v1/chat/completions", {
       method: "POST",
       headers: { Authorization: "Bearer " + key.key, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "gemini-hydrogen", native_search: true, messages: [{ role: "user", content: "Pool test" }] }),
+      body: JSON.stringify({ model: "gemini-helium", native_search: true, messages: [{ role: "user", content: "Pool test" }] }),
     });
     assert.equal(res.status, expectStatus);
     assert.equal(attempts, expectAttempts);
@@ -1107,6 +1018,7 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
         images: options.images,
         modeCategory: options.modeCategory,
         thinkingLevel: options.thinkingLevel,
+        smartModelSelection: options.smartModelSelection,
         temporaryChat: options.temporaryChat,
         allowNativeTools: options.allowNativeTools,
         nativeToolMode: options.nativeToolMode,
@@ -1130,9 +1042,9 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
         events: (async function* () {
           yield frame({
             text: "Found match from image search.",
-            mode: options.modeCategory,
-            thinking: options.thinkingLevel,
-            attribution: options.modeCategory === 3 ? "Used 4 Neon model" : "Used 4 Hydrogen model",
+            mode: 6,
+            thinking: 1,
+            attribution: "Used auto model selection",
             modelExtra: citeMeta,
           });
           yield end;
@@ -1182,7 +1094,7 @@ test("native_search supports static user images across Chat/Responses JSON/SSE w
 
   // 2. Responses SSE with same PNG reuses provider's per-account blobCache (0 new uploads!).
   const r2 = await callApi("responses", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     reasoning: { effort: "low" },
     native_search: true,
     stream: true,
@@ -1447,6 +1359,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
           })(),
         };
       }
+      // scenario === "helium_span_markers"
       return {
         cancel() {},
         events: (async function* () {
@@ -1517,13 +1430,13 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   assert.equal(badRes.status, 502);
   assert.equal((await badRes.json()).error.code, "UNSUPPORTED_NATIVE_TOOL_REPORT");
 
-  // #29: Hydrogen level 1 strips [span_N] markers cleanly and aligns url_citation offsets across Chat & Responses (JSON & SSE)
+  // #29: Helium level 1 strips [span_N] markers cleanly and aligns url_citation offsets across Chat & Responses (JSON & SSE)
   scenario = "hydrogen_span_markers";
   const expectedCiteStart = expectedCleanText.indexOf("updated API.");
   const expectedCiteEnd = expectedCleanText.length;
 
   const chatJsonRes = await callApi("chat", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     thinking_level: 1,
     native_search: true,
     messages: [{ role: "user", content: "Summarize release notes" }],
@@ -1543,7 +1456,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   assert.equal(chatJson.choices[0].message.content.slice(expectedCiteStart, expectedCiteEnd), "updated API.");
 
   const respJsonRes = await callApi("responses", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     thinking_level: 1,
     native_search: true,
     input: "Summarize release notes",
@@ -1561,7 +1474,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   }]);
 
   const chatSseRes = await callApi("chat", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     thinking_level: 1,
     native_search: true,
     stream: true,
@@ -1575,7 +1488,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   assert.match(chatSseText, new RegExp(`"start_index":${expectedCiteStart},"end_index":${expectedCiteEnd}`));
 
   const respSseRes = await callApi("responses", {
-    model: "gemini-hydrogen",
+    model: "gemini-helium",
     thinking_level: 1,
     native_search: true,
     stream: true,
@@ -1659,7 +1572,7 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   const structRes = await structProvider.runTurn(
     "acc-json",
     {
-      model: "gemini-hydrogen",
+      model: "gemini-helium",
       thinking_level: 1,
       response_format: { type: "json_object" },
       messages: [{ role: "user", content: "Return JSON" }],
@@ -1702,11 +1615,371 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   const deltas = [];
   const incResult = await provider.runTurn(
     "acc-inc",
-    { model: "gemini-hydrogen", thinking_level: 1, messages: [{ role: "user", content: "hi" }] },
+    { model: "gemini-helium", thinking_level: 1, messages: [{ role: "user", content: "hi" }] },
     (delta) => { if (typeof delta?.content === "string" && delta.content) deltas.push(delta.content); },
     { incrementalOutput: true, stripGroundingSpans: true },
   );
   assert.equal(incResult.content, "Hello world and `[span_1](start_span)` done.");
   assert.equal(deltas.join(""), incResult.content);
   assert.ok(deltas.length >= 2, "expected incremental streaming deltas across frames");
+});
+
+test("Issue #41: native_search: 'auto' supports searched 200, cleanly unsearched 200 (with benign thought summaries), and fails closed on ambiguous Google traces or foreign tools across Chat & Responses JSON/SSE", async (t) => {
+  // 1. Validation: accept true, false, 'auto', undefined; reject other values
+  for (const invalid of ["required", "AUTO", "", 1, null, {}]) {
+    assert.throws(
+      () => normalizeChatRequest({ model: "gemini-neon", native_search: invalid, messages: [{ role: "user", content: "hi" }] }),
+      (err) => err.code === "INVALID_NATIVE_SEARCH" && err.status === 400 && err.param === "native_search",
+    );
+    assert.throws(
+      () => normalizeResponsesRequest({ model: "gemini-neon", native_search: invalid, input: "hi" }),
+      (err) => err.code === "INVALID_NATIVE_SEARCH" && err.status === 400 && err.param === "native_search",
+    );
+  }
+  const autoNorm = normalizeChatRequest({
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: "auto",
+    messages: [{ role: "user", content: "Rewrite this." }],
+  });
+  assert.equal(autoNorm.native_search, "auto");
+  assert.match(buildCanonicalPrompt(autoNorm).messages[0].content, /when the provided prompt alone is sufficient, answer directly without searching/);
+  assert.throws(
+    () => normalizeChatRequest({
+      model: "gemini-neon",
+      native_search: "auto",
+      response_format: { type: "json_object" },
+      messages: [{ role: "user", content: "hi" }],
+    }),
+    { code: "NATIVE_SEARCH_RESPONSE_FORMAT_CONFLICT" },
+  );
+
+  // 2. Cleanly unsearched 200 OK (including benign field-8 thought summary status) across Chat & Responses JSON + SSE
+  const thoughtSummaryStatus = m(
+    8,
+    Buffer.concat([str(1, "Thinking through phrasing"), m(6, str(1, "Thinking through phrasing"))]),
+  );
+  const unsearchedEvents = [
+    frame({ text: "Quick brown fox jumps over lazy dog.", tool: null, thinking: 1, clientExtra: [thoughtSummaryStatus] }),
+    end,
+  ];
+  const unsearched = await setup(t, unsearchedEvents);
+  for (const [apiKind, bodyPayload, stream] of [
+    ["chat", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: false, messages: [{ role: "user", content: "Rewrite." }] }, false],
+    ["chat", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: true, messages: [{ role: "user", content: "Rewrite." }] }, true],
+    ["responses", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: false, input: "Rewrite." }, false],
+    ["responses", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: true, input: "Rewrite." }, true],
+  ]) {
+    const res = await unsearched.request(apiKind, bodyPayload);
+    assert.equal(res.status, 200, `${apiKind} stream=${stream}`);
+    if (!stream) {
+      const json = await res.json();
+      assert.deepEqual(json.native_search, {
+        provider: "gemini",
+        mode: "auto",
+        evidence: "google_final_invocation_not_reported",
+        grounding_verified: false,
+        googleToolReported: false,
+        googleToolStatusCount: 0,
+        googleFinalInvocationCount: 0,
+        revisionCount: 0,
+        structuredCitationCount: 0,
+        structuredSourceCount: 0,
+        mappedAnnotationCount: 0,
+        sources: [],
+        sourceFormat: "answer_text; search_not_invoked",
+      });
+      if (apiKind === "chat") {
+        assert.equal(json.choices[0].message.annotations, undefined);
+      } else {
+        assert.deepEqual(json.output[0].content[0].annotations, []);
+      }
+    } else {
+      const raw = await res.text();
+      assert.match(raw, /"mode":"auto"/);
+      assert.match(raw, /"googleToolReported":false/);
+      assert.match(raw, /"sourceFormat":"answer_text; search_not_invoked"/);
+    }
+  }
+  // Same unsearched upstream under strict native_search: true still fails closed with 502 NATIVE_SEARCH_NOT_OBSERVED
+  const strictFail = await unsearched.request("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "Rewrite." }],
+  });
+  assert.equal(strictFail.status, 502);
+  assert.equal((await strictFail.json()).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+
+  // 3. Searched 200 OK under native_search: 'auto' and native_search: true reports mode & citations
+  const searchedEvents = [
+    frame({
+      text: "See Example Docs",
+      tool: "google",
+      thinking: 1,
+      modelExtra: [
+        citationMsg({ url: "https://example.org/docs", start: 4, end: 16, title: "Example Docs" }),
+        webSourceMsg({ url: "https://example.org/docs", sourceTitle: "Example Docs" }),
+      ],
+    }),
+    end,
+  ];
+  const searched = await setup(t, searchedEvents);
+  for (const [val, expectedMode] of [["auto", "auto"], [true, "required"]]) {
+    const res = await searched.request("chat", {
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: val,
+      messages: [{ role: "user", content: "Search docs" }],
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.native_search.mode, expectedMode);
+    assert.equal(json.native_search.googleToolReported, true);
+    assert.equal(json.native_search.evidence, "upstream_final_tool_invocation");
+    assert.equal(json.native_search.sourceFormat, "url_citation_annotations");
+    assert.equal(json.choices[0].message.annotations.length, 1);
+  }
+
+  // 4. Ambiguous Google traces without finalToolInvocations MUST fail closed with 502 NATIVE_SEARCH_NOT_OBSERVED under 'auto'
+  const googleRunningStatus = m(6, m(2, Buffer.concat([str(1, "google"), v(3, 1)])));
+  for (const [label, events] of [
+    ["google status without final report", [frame({ text: "Maybe searched", tool: null, thinking: 1, clientExtra: [googleRunningStatus] }), end]],
+    ["citation without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [citationMsg({ url: "https://example.org/a", start: 0, end: 8 })] }), end]],
+    ["webSource without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [webSourceMsg({ url: "https://example.org/a" })] }), end]],
+    ["filtered IP-literal raw source without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [webSourceMsg({ url: "http://93.184.216.34/doc" })] }), end]],
+    ["excludedUrl (forceAccount) without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [webSourceMsg({ url: "https://mail.google.com/a", forceAccount: true })] }), end]],
+  ]) {
+    const amb = await setup(t, events);
+    const res = await amb.request("chat", {
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: "auto",
+      messages: [{ role: "user", content: label }],
+    });
+    assert.equal(res.status, 502, `${label} must fail closed`);
+    assert.equal((await res.json()).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+  }
+
+  // 5. Foreign native tool under native_search: 'auto' still fails closed with 502 UNSUPPORTED_NATIVE_TOOL_REPORT
+  const foreign = await setup(t, [frame({ text: "Checked Gmail", tool: "gmail", thinking: 1 }), end]);
+  const foreignRes = await foreign.request("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: "auto",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(foreignRes.status, 502);
+  assert.equal((await foreignRes.json()).error.code, "UNSUPPORTED_NATIVE_TOOL_REPORT");
+});
+
+test("Issue #42: GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES is strictly validated, raises native_search cap cleanly, preserves 16 KiB default & native_youtube cap, and respects GEMINI_PROMPT_MAX_CHARS", async (t) => {
+  // 1. Parser bounds & fail-fast validation
+  assert.equal(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, 16 * 1024);
+  assert.equal(NATIVE_YOUTUBE_PROMPT_MAX_BYTES, 16 * 1024);
+  assert.equal(resolveNativeSearchMaxPromptBytes(undefined), 16 * 1024);
+  assert.equal(resolveNativeSearchMaxPromptBytes(""), 16 * 1024);
+  assert.equal(resolveNativeSearchMaxPromptBytes("16384"), 16384);
+  assert.equal(resolveNativeSearchMaxPromptBytes(String(PROMPT_MAX_BYTES)), PROMPT_MAX_BYTES);
+  for (const bad of ["0", "-1", "16383", String(PROMPT_MAX_BYTES + 1), "abc", "16384.5", "16384px", 16383, {}]) {
+    assert.throws(
+      () => resolveNativeSearchMaxPromptBytes(bad),
+      (err) => err.code === "INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES",
+    );
+  }
+
+  // 2. Exact ±1 byte boundary on default 16 KiB and multibyte CJK prompt raised via custom limit (32 KiB)
+  const baseBody = { model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: "a" }] };
+  const baseBytes = Buffer.byteLength(buildCanonicalPrompt(normalizeChatRequest(baseBody)).messages[0].content, "utf8");
+  const exactBudgetDelta = 16 * 1024 - baseBytes;
+  assert.doesNotThrow(() => normalizeChatRequest({
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "a".repeat(1 + exactBudgetDelta) }],
+  }));
+  assert.throws(
+    () => normalizeChatRequest({
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: true,
+      messages: [{ role: "user", content: "a".repeat(2 + exactBudgetDelta) }],
+    }),
+    (err) => err.code === "NATIVE_SEARCH_PROMPT_TOO_LARGE" && err.status === 413,
+  );
+
+  // Multibyte CJK (~18 KiB = 6,000 Korean chars) fails at default 16 KiB, passes at 32 KiB, fails at 32 KiB+
+  const cjk18KiB = "가".repeat(6000);
+  assert.throws(
+    () => normalizeChatRequest({ model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: cjk18KiB }] }),
+    { code: "NATIVE_SEARCH_PROMPT_TOO_LARGE" },
+  );
+  assert.doesNotThrow(() => normalizeChatRequest(
+    { model: "gemini-neon", thinking_level: 1, native_search: "auto", messages: [{ role: "user", content: cjk18KiB }] },
+    { nativeSearchMaxPromptBytes: 32 * 1024 },
+  ));
+  assert.throws(
+    () => normalizeChatRequest(
+      { model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: "가".repeat(11500) }] },
+      { nativeSearchMaxPromptBytes: 32 * 1024 },
+    ),
+    (err) => err.code === "NATIVE_SEARCH_PROMPT_TOO_LARGE" && err.status === 413,
+  );
+
+  // 3. native_youtube stays fixed at 16 KiB even when nativeSearchMaxPromptBytes is raised
+  assert.throws(
+    () => normalizeChatRequest(
+      {
+        model: "gemini-helium",
+        thinking_level: 1,
+        native_youtube: true,
+        messages: [{ role: "user", content: `https://youtu.be/dQw4w9WgXcQ ${cjk18KiB}` }],
+      },
+      { nativeSearchMaxPromptBytes: 64 * 1024 },
+    ),
+    (err) => err.code === "NATIVE_YOUTUBE_PROMPT_TOO_LARGE" && err.status === 413,
+  );
+
+  // 4. Direct runNativeSearchDiagnostic stays bounded at 16 KiB by default and rejects >16 KiB on youtube_tool
+  const diagOverDefault = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "tok",
+    openTurn: () => { throw new Error("must not connect"); },
+    query: cjk18KiB,
+    model: "gemini-neon",
+    thinkingLevel: 1,
+  });
+  assert.equal(diagOverDefault.ok, false);
+  assert.equal(diagOverDefault.errorCode, "INVALID_DIAGNOSTIC_INPUT");
+  const diagYoutubeRaised = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "tok",
+    openTurn: () => { throw new Error("must not connect"); },
+    query: "https://youtu.be/dQw4w9WgXcQ",
+    model: "gemini-helium",
+    thinkingLevel: 1,
+    toolMode: "youtube_tool",
+    maxPromptBytes: 32 * 1024,
+  });
+  assert.equal(diagYoutubeRaised.ok, false);
+  assert.equal(diagYoutubeRaised.errorCode, "INVALID_DIAGNOSTIC_INPUT");
+
+  // 5. End-to-end Gateway HTTP with raised nativeSearchMaxPromptBytes succeeds for 18 KiB CJK prompt
+  //    on Chat, Responses, and remote https:// user images (post-download prompt rebuild preserves cap)
+  const tinyPngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+  const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "native-search-cap-"));
+  const store = new StateStore({ directory, adminPassword: "synthetic-search-cap-password" });
+  store.data.profile = { clientId: "synthetic-client", clientSecret: "synthetic-secret", scopes: [] };
+  store.data.accounts = [{ id: "acc-cap", enabled: true, status: "ready", refreshToken: "synthetic-refresh" }];
+  store.data.settings = { ...store.settings(), allowRemoteImages: true };
+  const accounts = new Accounts(store, { refresh: async () => ({ accessToken: "tok-cap", expiresInSeconds: 3600 }) });
+  const key = store.createKey("cap-key").key;
+  const app = createGateway({
+    store,
+    accounts,
+    nativeSearchMaxPromptBytes: 32 * 1024,
+    downloadImages: async (items) => items.map(() => ({ kind: "image", mimeType: "image/png", data: tinyPngBytes, width: 1, height: 1 })),
+    uploadImages: async (_tok, items) => items.map(({ mimeType }, i) => ({ mimeType, blobId: `blob-${i}` })),
+    openTurn: () => ({
+      cancel() {},
+      events: (async function* () {
+        yield frame({ text: "CJK search ok", tool: "google", thinking: 1 });
+        yield end;
+      })(),
+    }),
+  });
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  t.after(async () => { await app.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  for (const [endpoint, body] of [
+    ["/v1/chat/completions", { model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: cjk18KiB }] }],
+    ["/v1/responses", { model: "gemini-neon", thinking_level: 1, native_search: "auto", input: cjk18KiB }],
+    [
+      "/v1/chat/completions",
+      {
+        model: "gemini-neon",
+        thinking_level: 1,
+        native_search: true,
+        messages: [{
+          role: "user",
+          content: [
+            { type: "text", text: cjk18KiB },
+            { type: "image_url", image_url: { url: "https://example.org/pic.png" } },
+          ],
+        }],
+      },
+    ],
+  ]) {
+    const res = await fetch(`${origin}${endpoint}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200, `${endpoint} with 18 KiB CJK prompt should succeed under 32 KiB cap`);
+  }
+
+  // 6. P1-1 regression: non-search turns with raised nativeSearchMaxPromptBytes preserve CANONICAL_BUILT
+  //    cache match (never force re-normalization or drop maxImages).
+  const nonSearchNormalized = normalizeChatRequest(
+    { model: "gemini-neon", messages: [{ role: "user", content: "ordinary turn" }] },
+    { nativeSearchMaxPromptBytes: 32 * 1024 },
+  );
+  const nonSearchProvider = new NativeDirectProvider(
+    { getValidAccessToken: async () => "tok" },
+    {
+      openTurn: () => ({
+        cancel() {},
+        events: (async function* () {
+          yield frame({ text: "ordinary ok", tool: null, thinking: 2 });
+          yield end;
+        })(),
+      }),
+    },
+  );
+  const nonSearchOut = await nonSearchProvider.runTurn("acc-1", nonSearchNormalized, () => {}, {
+    preNormalized: true,
+    nativeSearchMaxPromptBytes: 32 * 1024,
+  });
+  assert.equal(nonSearchOut.content, "ordinary ok");
+
+  // 7. Subprocess check: gateway-server.mjs fails fast with structured JSON error when
+  //    GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES is invalid in .env (GATEWAY_ENV_FILE),
+  //    and smaller GEMINI_PROMPT_MAX_CHARS triggers PROMPT_TOO_LARGE before larger byte cap.
+  const envDir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "native-search-env-"));
+  t.after(() => fs.rmSync(envDir, { recursive: true, force: true }));
+  const badEnvFile = path.join(envDir, ".env");
+  fs.writeFileSync(badEnvFile, "GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES=1024\n", { mode: 0o600 });
+  let startStderr = "";
+  let startStatus = 0;
+  try {
+    execFileSync(process.execPath, ["src/gateway-server.mjs"], {
+      env: { ...process.env, GATEWAY_ENV_FILE: badEnvFile, GATEWAY_DATA_DIR: envDir },
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  } catch (err) {
+    startStatus = err.status;
+    startStderr = String(err.stderr || "");
+  }
+  assert.equal(startStatus, 1);
+  const parsedStartErr = JSON.parse(startStderr.trim().split("\n").at(-1));
+  assert.equal(parsedStartErr.event, "gateway.start_failed");
+  assert.equal(parsedStartErr.code, "INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES");
+
+  const precedenceOut = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { normalizeChatRequest } from "./src/openai-contract.mjs";
+       try {
+         normalizeChatRequest({ model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: "a".repeat(25000) }] });
+         console.log("UNEXPECTED_OK");
+       } catch (e) {
+         console.log(e.code);
+       }`,
+    ],
+    {
+      env: { ...process.env, GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: "65536", GEMINI_PROMPT_MAX_CHARS: "20000" },
+      encoding: "utf8",
+    },
+  );
+  assert.equal(precedenceOut.trim(), "PROMPT_TOO_LARGE");
 });

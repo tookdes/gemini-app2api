@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
 import {
+  REASONING_EFFORT_LEVELS,
+  isSynchronousThinkingLevel,
+  resolveDefaultThinkingLevel,
+} from '../../src/openai-contract.mjs';
+import {
   createValidatedImageCache,
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
@@ -133,20 +138,26 @@ export function createToolCodec() {
   };
 }
 
-export function resolveThinkingLevel(options = {}, { simple = false } = {}) {
+export function resolveThinkingLevel(options = {}, { simple = false, defaultThinkingLevel } = {}) {
   if (!simple && options?.thinking_level !== undefined) {
-    if (options.thinking_level === 0 || options.thinking_level === 1 || options.thinking_level === 2) {
+    if (isSynchronousThinkingLevel(options.thinking_level)) {
       return options.thinking_level;
     }
   }
+  const fallback = simple
+    ? 0
+    : isSynchronousThinkingLevel(defaultThinkingLevel)
+      ? defaultThinkingLevel
+      : resolveDefaultThinkingLevel();
   const reasoning = options?.reasoning;
   if (reasoning === undefined) {
-    return simple ? 0 : 2;
+    return fallback;
   }
-  if (reasoning === 'off' || reasoning === 'minimal') return 0;
-  if (reasoning === 'low') return 1;
-  if (reasoning === 'medium' || reasoning === 'high' || reasoning === 'xhigh') return 2;
-  return simple ? 0 : 2;
+  if (reasoning === 'off') return 0;
+  if (typeof reasoning === 'string' && Object.hasOwn(REASONING_EFFORT_LEVELS, reasoning)) {
+    return REASONING_EFFORT_LEVELS[reasoning];
+  }
+  return fallback;
 }
 
 function planImageBudget(messages) {
@@ -332,6 +343,7 @@ export async function buildChatPayload(
     getCurrentTools = defaultGetCurrentTools,
     toToolDeclaration = defaultToToolDeclaration,
     simple = false,
+    defaultThinkingLevel,
   } = {},
 ) {
   if (typeof getCurrentSystemPrompt !== 'function' || typeof getCurrentTools !== 'function' || typeof toToolDeclaration !== 'function') {
@@ -554,7 +566,7 @@ export async function buildChatPayload(
     model: model.id,
     messages,
     stream: true,
-    thinking_level: resolveThinkingLevel(options, { simple }),
+    thinking_level: resolveThinkingLevel(options, { simple, defaultThinkingLevel }),
     ...(tools.length > 0 ? { tools } : {}),
     ...(toolChoice !== undefined ? { tool_choice: toolChoice } : {}),
   };

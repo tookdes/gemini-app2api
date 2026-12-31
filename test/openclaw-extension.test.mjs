@@ -39,7 +39,7 @@ function makeNeonFrame(text, { complete = true, mode = 3, thinking = 2, attribut
   );
 }
 
-test('openclaw.plugin.json manifest declares valid provider, schema, aliases, and 512k catalog', () => {
+test('openclaw.plugin.json manifest declares valid provider, schema, aliases, and 256k catalog', () => {
   const manifestPath = path.resolve(import.meta.dirname, '..', 'extensions/openclaw/openclaw.plugin.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assert.equal(manifest.id, 'gemini-app');
@@ -69,19 +69,24 @@ test('openclaw.plugin.json manifest declares valid provider, schema, aliases, an
 test('model normalization, alias resolution, and Free-tier filtering work deterministically', () => {
   assert.equal(normalizeGeminiAppModelId('gemini-argon'), 'gemini-neon');
   assert.equal(normalizeGeminiAppModelId('gemini-app/gemini-argon'), 'gemini-neon');
-  assert.equal(normalizeGeminiAppModelId('models/gemini-hydrogen'), 'gemini-hydrogen');
+  for (const alias of ['models/gemini-helium','gemini-hydrogen','models/gemini-hydrogen','gemini-app/gemini-hydrogen','hydrogen','helium']) {
+    assert.equal(normalizeGeminiAppModelId(alias), 'gemini-helium');
+  }
   assert.equal(normalizeGeminiAppModelId('neon'), 'gemini-neon');
+  for (const alias of ['flash-lite', 'gemini-flash-lite', 'models/gemini-flash-lite', 'gemini-app/gemini-flash-lite']) {
+    assert.equal(normalizeGeminiAppModelId(alias), 'gemini-auto');
+  }
   assert.equal(normalizeGeminiAppModelId('unknown-model'), null);
 
   const resolved = resolveDynamicGeminiAppModel('gemini-argon');
   assert.equal(resolved.id, 'gemini-neon');
   assert.equal(resolved.provider, 'gemini-app');
   assert.equal(resolved.api, 'openai-completions');
-  assert.equal(resolved.contextWindow, 512000);
+  assert.equal(resolved.contextWindow, 256000);
 
   assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, 'free').map((x) => x.id), ['gemini-auto']);
-  assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'pro' }).models.length, 5);
-  assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'plus' }).models.length, 3);
+  assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'pro' }).models.length, 4);
+  assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'plus' }).models.length, 2);
   assert.equal(buildOpenClawProviderConfig({ subscriptionTier: 'free' }).models.length, 1);
 });
 
@@ -89,14 +94,14 @@ test('Gemini Carbon is cataloged with Neon-equivalent metadata, aliased, and lis
   const manifestPath = path.resolve(import.meta.dirname, '..', 'extensions/openclaw/openclaw.plugin.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const catalog = manifest.modelCatalog.providers['gemini-app'].models;
-  assert.deepEqual(catalog.map((x) => x.id), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
+  assert.deepEqual(catalog.map((x) => x.id), ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto']);
   assert.deepEqual(catalog.find((x) => x.id === 'gemini-carbon'), {
     id: 'gemini-carbon',
     name: 'Gemini Carbon',
     reasoning: true,
     input: ['text', 'image'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 512000,
+    contextWindow: 256000,
     maxTokens: 16384,
   });
   assert.deepEqual(manifest.modelIdNormalization.providers['gemini-app'].aliases, MODEL_ALIASES);
@@ -105,7 +110,7 @@ test('Gemini Carbon is cataloged with Neon-equivalent metadata, aliased, and lis
 
   const runtimeCarbon = OPENCLAW_MODELS.find((x) => x.id === 'gemini-carbon');
   assert.equal(runtimeCarbon.name, 'Gemini Carbon');
-  assert.equal(runtimeCarbon.contextWindow, 512000);
+  assert.equal(runtimeCarbon.contextWindow, 256000);
   assert.equal(runtimeCarbon.maxTokens, 16384);
   assert.equal(runtimeCarbon.reasoning, true);
   assert.equal(typeof runtimeCarbon.thinkingLevelMap, 'object');
@@ -123,10 +128,10 @@ test('Gemini Carbon is cataloged with Neon-equivalent metadata, aliased, and lis
   const resolved = resolveDynamicGeminiAppModel('carbon');
   assert.equal(resolved.id, 'gemini-carbon');
   assert.equal(resolved.provider, 'gemini-app');
-  assert.equal(resolved.contextWindow, 512000);
+  assert.equal(resolved.contextWindow, 256000);
   assert.equal(resolved.maxTokens, 16384);
 
-  const carbonIds = ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'];
+  const carbonIds = ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-auto'];
   const plusIds = carbonIds.filter((id) => id !== 'gemini-neon' && id !== 'gemini-carbon');
   for (const tier of ['pro', 'ultra', 'ultra_neon', 'unknown', undefined]) {
     assert.deepEqual(filterOpenClawModels(OPENCLAW_MODELS, tier).map((x) => x.id), carbonIds, `tier ${tier} keeps Neon and Carbon`);
@@ -144,9 +149,12 @@ test('Gemini Carbon is cataloged with Neon-equivalent metadata, aliased, and lis
   createGeminiAppOpenClawPlugin().register({ registerProvider: (p) => providers.push(p), registerCommand: () => {} });
   assert.equal(providers[0].isModernModelRef({ modelId: 'gemini-carbon' }), true);
   assert.equal(providers[0].isModernModelRef({ modelId: 'carbon' }), true);
+  // Helium Low now aliases to gemini-auto (temporaryChat), while explicit helium stays a modern ref.
+  assert.equal(providers[0].isModernModelRef({ modelId: 'gemini-helium' }), true);
+  assert.equal(providers[0].isModernModelRef({ modelId: 'gemini-helium-low' }), false);
 });
 
-test('plugin register(api) registers gemini-app provider and /gemini-quota command', () => {
+test('plugin register(api) registers gemini-app provider, /gemini-quota, and /gemini-clear-chats commands', () => {
   const providers = [];
   const commands = [];
   const plugin = createGeminiAppOpenClawPlugin();
@@ -161,8 +169,101 @@ test('plugin register(api) registers gemini-app provider and /gemini-quota comma
   assert.equal(providers[0].isModernModelRef({ modelId: 'gemini-neon' }), true);
   assert.equal(providers[0].isModernModelRef({ modelId: 'gemini-flash-lite' }), false);
   assert.equal(providers[0].formatApiKey({ type: 'oauth', access: 'tok_123' }), 'tok_123');
-  assert.equal(commands.length, 1);
-  assert.equal(commands[0].name, 'gemini-quota');
+  assert.deepEqual(commands.map((c) => c.name), ['gemini-quota', 'gemini-clear-chats']);
+});
+
+test('OpenClaw privacy notice appears in auth hint and login notes without extra account lookups', async () => {
+  let identityCalls = 0;
+  const provider = buildGeminiAppOpenClawProvider({
+    startLoopbackLogin: async () => ({
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+      done: Promise.resolve({ accessToken: 'tok_initial', refreshToken: 'tok_refresh_1', expiresInSeconds: 3600 }),
+      completeCallbackUrl: async () => {},
+      close() {},
+    }),
+    acceptGoogleMainTerms: async () => ({ accepted: true }),
+    fetchGoogleUsageInfo: async () => ({ payload: Buffer.from('synthetic') }),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    identifyGoogleAccount: async () => { identityCalls++; return { email: 'Dev@Example.com', subject: 'sub_1' }; },
+    refreshNativeCredential: async () => ({ accessToken: 'tok_scoped', refreshToken: 'tok_refresh_1', expiresInSeconds: 3600 }),
+  });
+  assert.match(provider.auth[0].hint, /Privacy: Neon\/Carbon\/Helium require Gemini History ON/i);
+  assert.match(provider.auth[0].hint, /dedicated Google account/i);
+  assert.match(provider.auth[0].hint, /turning History off forces Auto/i);
+
+  const promptNotes = [];
+  const res = await provider.auth[0].run({
+    isRemote: false,
+    openUrl: async () => {},
+    prompter: { note: async (msg) => { promptNotes.push(msg); }, progress: () => ({ update() {}, stop() {} }) },
+  });
+  assert.match(promptNotes[0], /Gemini History/);
+  assert.match(promptNotes[0], /https:\/\/myactivity\.google\.com\/product\/gemini/);
+  assert.equal(res.notes.some((n) => /Gemini History/.test(n) && /myactivity\.google\.com\/product\/gemini/.test(n)), true);
+  assert.equal(res.notes.some((n) => /force Auto model selection/.test(n)), true);
+  assert.equal(identityCalls, 1, 'privacy notice must not add any account lookup');
+});
+
+test('OpenClaw first-use privacy notice logs once per host log channel and never after sign-in', () => {
+  const logs = [];
+  const provider = buildGeminiAppOpenClawProvider({
+    privacyNoticeLog: (msg) => logs.push(msg),
+    openTurn: () => { throw new Error('stream must not be started'); },
+  });
+  const fnA = provider.createStreamFn({ modelId: 'gemini-neon' });
+  assert.equal(typeof fnA, 'function');
+  const fnB = provider.createStreamFn({ modelId: 'gemini-neon' });
+  assert.equal(typeof fnB, 'function');
+  provider.createStreamFn({ modelId: 'gemini-neon' });
+  assert.equal(logs.length, 1, 'first-use notice must not spam across provider uses');
+  assert.match(logs[0], /Gemini History/);
+  assert.match(logs[0], /https:\/\/myactivity\.google\.com\/product\/gemini/);
+  assert.match(logs[0], /dedicated Google account/i);
+  assert.match(logs[0], /force Auto model selection/);
+
+  // register(api) passes the OpenClaw host logger through and never writes to stdout/stderr.
+  const registerLogs = [];
+  const providers = [];
+  const commands = [];
+  const pluginLogs = [];
+  createGeminiAppOpenClawPlugin({ openTurn: () => { throw new Error('stream must not be started'); } }).register({
+    logger: { warn: (msg) => registerLogs.push(msg), info: (msg) => pluginLogs.push(msg) },
+    registerProvider: (p) => providers.push(p),
+    registerCommand: (c) => commands.push(c),
+  });
+  providers[0].createStreamFn({ modelId: 'gemini-neon' });
+  providers[0].createStreamFn({ modelId: 'gemini-helium' });
+  assert.equal(registerLogs.length, 1, 'host logger receives one warning per provider instance');
+  assert.equal(pluginLogs.length, 0);
+  assert.match(registerLogs[0], /https:\/\/myactivity\.google\.com\/product\/gemini/);
+});
+
+test('OpenClaw no log channel and post-login stream setup stay silent (no notice repeat)', async () => {
+  const logs = [];
+  const provider = buildGeminiAppOpenClawProvider({
+    privacyNoticeLog: (msg) => logs.push(msg),
+    startLoopbackLogin: async () => ({
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
+      done: Promise.resolve({ accessToken: 'tok_initial', refreshToken: 'tok_refresh_1', expiresInSeconds: 3600 }),
+      completeCallbackUrl: async () => {},
+      close() {},
+    }),
+    acceptGoogleMainTerms: async () => ({ accepted: true }),
+    fetchGoogleUsageInfo: async () => ({ payload: Buffer.from('synthetic') }),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    identifyGoogleAccount: async () => ({ email: 'Dev@Example.com', subject: 'sub_1' }),
+    refreshNativeCredential: async () => ({ accessToken: 'tok_scoped', refreshToken: 'tok_refresh_1', expiresInSeconds: 3600 }),
+  });
+  await provider.auth[0].run({
+    isRemote: false,
+    openUrl: async () => {},
+    prompter: { note: async () => {}, progress: () => ({ update() {}, stop() {} }) },
+  });
+  provider.createStreamFn({ modelId: 'gemini-neon' });
+  assert.equal(logs.length, 0, 'sign-in notes already displayed the notice, so no duplicate log line');
+
+  const silent = buildGeminiAppOpenClawProvider({ openTurn: () => { throw new Error('stream must not be started'); } });
+  assert.equal(typeof silent.createStreamFn({ modelId: 'gemini-neon' }), 'function');
 });
 
 test('OAuth login supports local browser flow, remote VPS callback flow, scoped exchange, and real refreshOAuth', async () => {
@@ -203,16 +304,17 @@ test('OAuth login supports local browser flow, remote VPS callback flow, scoped 
   assert.equal(openUrls.length, 1);
   assert.equal(openUrls[0], 'https://accounts.google.com/o/oauth2/auth?state=synthetic');
   assert.match(notes[0], /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?state=synthetic/);
+  assert.match(notes[0], /accepts native Gemini Terms of Service/i);
   assert.equal(notes[0].includes('undefined'), false);
   assert.equal(localRes.profiles[0].profileId, 'gemini-app:dev@example.com');
   assert.equal(localRes.profiles[0].credential.type, 'oauth');
   assert.equal(localRes.profiles[0].credential.access, 'tok_scoped_1');
   assert.equal(localRes.defaultModel, 'gemini-app/gemini-neon');
-  assert.equal(localRes.configPatch.models.providers['gemini-app'].models.length, 5);
+  assert.equal(localRes.configPatch.models.providers['gemini-app'].models.length, 4);
   // The end-of-login text follows the plan: Pro and Ultra mention Carbon, Plus does not.
   const loginNotes = (res) => res.notes[res.notes.length - 1];
   assert.equal(localRes.notes[0].includes('(AI Pro'), true);
-  assert.equal(loginNotes(localRes).includes('gemini-carbon (512k, Google AI Pro / Ultra)'), true);
+  assert.equal(loginNotes(localRes).includes('gemini-carbon (256k, Google AI Pro / Ultra)'), true);
   const plusProvider = buildGeminiAppOpenClawProvider({
     startLoopbackLogin: async () => ({
       authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
@@ -233,10 +335,10 @@ test('OAuth login supports local browser flow, remote VPS callback flow, scoped 
     assertCurrent() {},
   });
   assert.equal(plusRes.profiles[0].credential.subscriptionTier, 'plus');
-  assert.equal(plusRes.defaultModel, 'gemini-app/gemini-hydrogen');
+  assert.equal(plusRes.defaultModel, 'gemini-app/gemini-helium');
   assert.equal(loginNotes(plusRes).includes('gemini-neon'), false);
   assert.equal(loginNotes(plusRes).includes('gemini-carbon'), false);
-  assert.equal(plusRes.configPatch.models.providers['gemini-app'].models.length, 3);
+  assert.equal(plusRes.configPatch.models.providers['gemini-app'].models.length, 2);
   const ultraProvider = buildGeminiAppOpenClawProvider({
     startLoopbackLogin: async () => ({
       authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=synthetic',
@@ -257,8 +359,8 @@ test('OAuth login supports local browser flow, remote VPS callback flow, scoped 
     assertCurrent() {},
   });
   assert.equal(ultraRes.profiles[0].credential.subscriptionTier, 'ultra');
-  assert.equal(loginNotes(ultraRes).includes('gemini-carbon (512k, Google AI Pro / Ultra)'), true);
-  assert.equal(ultraRes.configPatch.models.providers['gemini-app'].models.length, 5);
+  assert.equal(loginNotes(ultraRes).includes('gemini-carbon (256k, Google AI Pro / Ultra)'), true);
+  assert.equal(ultraRes.configPatch.models.providers['gemini-app'].models.length, 4);
 
   // Remote VPS flow (copy-paste localhost callback URL)
   const remoteRes = await provider.auth[0].run({
@@ -381,7 +483,8 @@ test('createStreamFn honors OpenClaw requestAuth v1 with assertCurrent() and str
   assert.equal(doneEvent.reason, 'toolUse');
   assert.equal(seenToken, 'fresh_oauth_token');
   assert.equal(resolveCount, 1);
-  assert.equal(assertCurrentCount, 1);
+  // 1 pre-dispatch check + 1 pre-commit prefix-cache guard (default ON).
+  assert.equal(assertCurrentCount, 2);
   assert.equal(doneEvent.message.content.some((b) => b.type === 'toolCall' && b.name === 'read'), true);
 });
 
@@ -415,8 +518,8 @@ test('fetchUsageSnapshot maps GetUsageInfo rows and subscription tier to Provide
     fetchGoogleSubscription: async () => ({ payload: Buffer.from('synthetic-sub') }),
     decodeUsageInfo: () => ({
       usageRows: [
-        { label: 'Current usage', providerPercent: 24.6, providerTimestamp: '2026-11-20T12:00:00Z' },
         { label: 'Weekly limit', providerPercent: 52, providerTimestamp: null },
+        { label: 'Current usage', providerPercent: 24.6, providerTimestamp: '2026-11-20T12:00:00Z' },
       ],
     }),
     decodeSubscription: () => ({ tier: 'ultra' }),
@@ -430,7 +533,14 @@ test('fetchUsageSnapshot maps GetUsageInfo rows and subscription tier to Provide
   assert.equal(snap.windows[0].label, 'Current usage');
   assert.equal(snap.windows[0].usedPercent, 25);
   assert.equal(typeof snap.windows[0].resetAt, 'number');
+  assert.equal(snap.windows[1].label, 'Weekly limit');
   assert.equal(snap.windows[1].usedPercent, 52);
+
+  const rejectedProvider = buildGeminiAppOpenClawProvider({
+    fetchGoogleUsageInfo: async () => { throw Object.assign(new Error('HTTP 403'), { code: 'QUOTA_AUTH_REJECTED', status: 403 }); },
+  });
+  const rejectedSnap = await rejectedProvider.fetchUsageSnapshot({ token: 'tok_ok', timeoutMs: 5000 });
+  assert.match(rejectedSnap.error, /QUOTA_AUTH_REJECTED[\s\S]*Google Workspace or managed accounts/);
 
   // Injecting only fetchGoogleUsageInfo must NOT mis-decode GetUsageInfo payload as GetUserStatus tier
   const usageOnlyProvider = buildGeminiAppOpenClawProvider({
@@ -531,4 +641,58 @@ test('createStreamFn recovers from verified EMPTY_NATIVE_RESPONSE and re-resolve
   assert.deepEqual(seenTokens, ['fresh_token_1', 'fresh_token_2']);
   assert.equal(finalMsg.stopReason, 'stop');
   assert.equal(finalMsg.content.filter((b) => b.type === 'text').map((b) => b.text).join(''), 'OpenClaw recovered cleanly.');
+});
+
+test('createStreamFn fails closed on ordinary recovery when active OpenClaw account switches mid-request', async () => {
+  let activeProfile = 'account-A';
+  let resolveCount = 0;
+  const seenTokens = [];
+  let attempts = 0;
+  const provider = buildGeminiAppOpenClawProvider({
+    openTurn: (token) => {
+      seenTokens.push(token);
+      attempts++;
+      return {
+        cancel() {},
+        events: (async function* () {
+          // Simulate host switching active profile from account-A to account-B during attempt 1
+          activeProfile = 'account-B';
+          yield { type: 'frame', bytes: makeNeonFrame('', { complete: true }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+
+  const streamFn = provider.createStreamFn({
+    provider: 'gemini-app',
+    modelId: 'gemini-neon',
+    requestAuth: {
+      version: 1,
+      resolve: async () => {
+        resolveCount++;
+        const boundProfile = activeProfile;
+        return {
+          apiKey: `token_${boundProfile}_${resolveCount}`,
+          assertCurrent: () => {
+            if (activeProfile !== boundProfile) {
+              throw Object.assign(new Error('Active profile switched'), { code: 'OAUTH_ACCOUNT_CHANGED', status: 401 });
+            }
+          },
+        };
+      },
+    },
+  });
+
+  const stream = streamFn(
+    { id: 'gemini-neon', provider: 'gemini-app', api: 'openai-completions' },
+    { messages: [{ role: 'user', content: 'Private prompt for account A' }] },
+    { reasoning: 'medium' },
+  );
+  for await (const _ev of stream) {}
+  const finalMsg = await stream.result();
+  assert.equal(finalMsg.stopReason, 'error');
+  assert.match(finalMsg.errorMessage || '', /Credential identity changed|OAUTH_ACCOUNT_CHANGED/i);
+  assert.equal(attempts, 1, 'must NEVER replay account A prompt under account B');
+  assert.deepEqual(seenTokens, ['token_account-A_1']);
 });

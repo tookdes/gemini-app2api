@@ -5,11 +5,13 @@ import path from 'node:path';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { selectTests, childEnvironment, stageProduct, execute } from './run-offline-product.mjs';
+import { productTests } from './offline-product-tests.mjs';
 const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpdir(), 'product-runner-check-'));
 try {
   assert.equal(selectTests(['--list']), null);
   const files = selectTests(['--run']);
-  assert.equal(files.length, 86); assert.equal(new Set(files).size, files.length);
+  assert.ok(productTests.length >= 92);
+  assert.equal(files.length, productTests.length); assert.equal(new Set(files).size, productTests.length);
   assert.ok(files.includes('test/gateway-native-task.test.mjs'));
   assert.ok(files.includes('test/gateway-ordered-routing.test.mjs'));
   assert.ok(files.includes('test/gateway-web-agent.test.mjs'));

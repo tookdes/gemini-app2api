@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import {
   root,
   releaseWalkDirs,
+  GATEWAY_ADMIN_ASSETS,
   trackedFiles,
   sourceFiles,
   checkFiles,
@@ -59,9 +60,7 @@ for (const name of files)
 for (const name of [
   "src/gateway-server.mjs",
   "src/gateway/app.mjs",
-  "src/admin-v2/index.html",
-  "src/admin-v2/app.js",
-  "src/admin-v2/styles.css",
+  ...GATEWAY_ADMIN_ASSETS,
   "extensions/pi/index.js",
   "LICENSE",
 ])

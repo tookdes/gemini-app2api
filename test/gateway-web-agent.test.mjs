@@ -32,7 +32,7 @@ class FakeTransport {
     return {
       frames: 2,
       thinkingLevel: input.thinkingLevel,
-      observedMode: input.model === 'gemini-carbon' ? 8 : input.model === 'gemini-hydrogen' ? 1 : 3,
+      observedMode: input.model === 'gemini-carbon' ? 8 : ['gemini-hydrogen', 'gemini-helium', 'gemini-helium-low'].includes(input.model) ? 1 : 3,
       upstreamHttpStatus: 200,
       receivedBytes: Buffer.byteLength(reply.text),
       modelAttributionName: 'synthetic web agent',

@@ -6,7 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const files = Object.freeze([
   'test/models-metadata-offline.mjs',
@@ -16,6 +16,32 @@ const files = Object.freeze([
   'test/nonmonotonic-commit-boundary-offline.mjs',
   'scripts/verify-prompt-byte-limit.mjs',
 ]);
+
+function runChild(command, args, options, { timeoutMs = 45000, maxBytes = 2 * 1024 * 1024 } = {}) {
+  return new Promise(resolve => {
+    let bytes = 0, stdout = '', stderr = '', error = null, settled = false;
+    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const stop = () => { try { child.kill('SIGKILL'); } catch {} };
+    const timer = setTimeout(() => { error = Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT' }); stop(); }, timeoutMs);
+    const collect = (isErr) => (chunk) => {
+      bytes += chunk.length;
+      if (bytes > maxBytes) { error = Object.assign(new Error('OUTPUT_LIMIT'), { code: 'OUTPUT_LIMIT' }); stop(); return; }
+      if (isErr) stderr += chunk.toString('utf8');
+      else stdout += chunk.toString('utf8');
+    };
+    child.stdout.on('data', collect(false));
+    child.stderr.on('data', collect(true));
+    const finish = (status, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status, signal, stdout, stderr, error });
+    };
+    child.once('error', err => { error = err; finish(null, null); });
+    child.once('close', finish);
+  });
+}
+
 const args = process.argv.slice(2);
 if (args.length !== 1 || !['--run', '--list'].includes(args[0])) {
   console.error('Usage: node scripts/run-current-contract.mjs --list|--run\nScoped synthetic-only contract checks; NOT full product/release acceptance.');
@@ -39,24 +65,36 @@ if (args.length !== 1 || !['--run', '--list'].includes(args[0])) {
     PATH: process.env.PATH || '/usr/bin:/bin', HOME: home, USERPROFILE: home, TMPDIR: directory, TEMP: directory, TMP: directory,
     PI_CODING_AGENT_DIR: agent, PI_SCRATCH_DIR: directory, PI_OFFLINE: '1', NO_PROXY: 'localhost,127.0.0.1,::1', LANG: 'C',
   };
-  for (const [index, relative] of files.entries()) {
+  const guardUrl = pathToFileURL(path.join(root, 'scripts/offline-contract-network-guard.mjs')).href;
+  const tasks = files.map((relative, index) => {
     const full = path.join(root, relative), stat = fs.lstatSync(full);
     if (!stat.isFile() || stat.isSymbolicLink()) throw Error('UNSAFE_TEST_FILE');
     const sourceSha256 = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
-    const start = Date.now();
     const childHome = path.join(directory, `home-${index + 1}`), childAgent = path.join(childHome, 'agent');
     fs.mkdirSync(childAgent, { recursive: true, mode: 0o700 });
-    const result = spawnSync(process.execPath, ['--import', pathToFileURL(path.join(root, 'scripts/offline-contract-network-guard.mjs')).href, full], {
-      cwd: root, env: { ...env, HOME: childHome, USERPROFILE: childHome, PI_CODING_AGENT_DIR: childAgent },
-      timeout: 45000, killSignal: 'SIGKILL', maxBuffer: 2 * 1024 * 1024, encoding: 'utf8', windowsHide: true,
+    return { relative, index, full, sourceSha256, childHome, childAgent };
+  });
+  const settled = await Promise.all(tasks.map(async (task) => {
+    const start = Date.now();
+    const result = await runChild(process.execPath, ['--import', guardUrl, task.full], {
+      cwd: root, env: { ...env, HOME: task.childHome, USERPROFILE: task.childHome, PI_CODING_AGENT_DIR: task.childAgent },
     });
     const stdout = result.stdout || '', stderr = result.stderr || '';
-    fs.writeFileSync(path.join(directory, `${index + 1}.log`), stdout + stderr, { mode: 0o600 });
+    fs.writeFileSync(path.join(directory, `${task.index + 1}.log`), stdout + stderr, { mode: 0o600 });
     const passed = !result.error && result.status === 0 && !`${stdout}\n${stderr}`.includes('OFFLINE_NETWORK_DENIED');
-    report.checks.push({ file: relative, sourceSha256, passed, exitCode: result.status, signal: result.signal,
-      durationMs: Date.now() - start, ...(result.error ? { errorCode: result.error.code ?? result.error.name } : {}) });
-    console.log(`${passed ? 'PASS' : 'FAIL'} ${relative}`);
-    if (!passed) { console.error((stderr || stdout).slice(-2000)); break; }
+    return {
+      check: {
+        file: task.relative, sourceSha256: task.sourceSha256, passed, exitCode: result.status, signal: result.signal,
+        durationMs: Date.now() - start, ...(result.error ? { errorCode: result.error.code ?? result.error.name } : {}),
+      },
+      stdout,
+      stderr,
+    };
+  }));
+  for (const item of settled) {
+    report.checks.push(item.check);
+    console.log(`${item.check.passed ? 'PASS' : 'FAIL'} ${item.check.file}`);
+    if (!item.check.passed) console.error((item.stderr || item.stdout).slice(-2000));
   }
   report.passed = report.checks.length === files.length && report.checks.every(c => c.passed);
   report.finishedAt = new Date().toISOString();

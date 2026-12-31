@@ -1,6 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compilePromptTools, compileOutputSchema, validatePromptToolArguments, validateOutputValue } from '../src/prompt-tool-schema.mjs';
+import { spawnSync } from 'node:child_process';
+import {
+  PROMPT_TOOL_LIMITS,
+  compilePromptTools,
+  compileOutputSchema,
+  validatePromptToolArguments,
+  validateOutputValue,
+  parseMaxToolsEnv,
+  parseMaxToolDeclarationBytesEnv,
+  resolvePromptToolLimits,
+  resolvePromptToolLimitsEnv,
+} from '../src/prompt-tool-schema.mjs';
+import { normalizeChatRequest, normalizeResponsesRequest } from '../src/openai-contract.mjs';
+import { buildContinuationPlan } from '../src/gateway/continuation-cache.mjs';
+import { fixture } from './gateway-fixture.mjs';
 
 const tool = (name, parameters) => ({type:'function',function:{name,parameters}});
 const rejectsCode = (fn, code, param) => assert.throws(fn, e => e.code === code && (param === undefined || e.param === param));
@@ -115,4 +129,141 @@ test('compiled schemas are deeply frozen and private fast-path never weakens unc
   // Cross-WeakSet isolation: a tool-compiled schema with an unsupported output keyword is still rejected by validateOutputValue.
   const toolOnly = compilePromptTools([tool('loose', { type: 'object', properties: { s: { type: 'string', pattern: '^[a-z]+$' } } })]);
   rejectsCode(() => validateOutputValue({ s: 'abc' }, toolOnly.get('loose').parameters), 'UNSUPPORTED_OUTPUT_SCHEMA');
+});
+
+test('bounded startup tool declaration limits validate fail-fast, scale nodes proportionally, and never bleed ambient env (#51)', async (t) => {
+  // 1) Defaults stay strictly 256 tools / 512 KiB / 16384 nodes.
+  assert.equal(resolvePromptToolLimits(), PROMPT_TOOL_LIMITS);
+  assert.equal(resolvePromptToolLimitsEnv({}), PROMPT_TOOL_LIMITS);
+  assert.equal(PROMPT_TOOL_LIMITS.tools, 256);
+  assert.equal(PROMPT_TOOL_LIMITS.declarationBytes, 512 * 1024);
+  assert.equal(PROMPT_TOOL_LIMITS.declarationNodes, 16384);
+
+  // 2) Valid bounds and proportional node scaling (floor(bytes / 32), max 32768).
+  const raised = resolvePromptToolLimitsEnv({
+    GATEWAY_MAX_TOOLS: '512',
+    GATEWAY_MAX_TOOL_DECLARATION_BYTES: '1048576',
+  });
+  assert.equal(raised.tools, 512);
+  assert.equal(raised.declarationBytes, 1024 * 1024);
+  assert.equal(raised.declarationNodes, 32768);
+  assert.equal(raised.bytes, 256 * 1024);
+  assert.equal(raised.nodes, 4096);
+  assert.deepEqual(resolvePromptToolLimits(raised), raised);
+
+  const lowered = resolvePromptToolLimitsEnv({
+    GATEWAY_MAX_TOOLS: '1',
+    GATEWAY_MAX_TOOL_DECLARATION_BYTES: '16384',
+  });
+  assert.equal(lowered.tools, 1);
+  assert.equal(lowered.declarationBytes, 16384);
+  assert.equal(lowered.declarationNodes, 512);
+
+  // 3) Invalid env values fail fast.
+  for (const bad of ['0', '-1', '513', '1.5', 'abc', '256px']) {
+    rejectsCode(() => parseMaxToolsEnv(bad), 'INVALID_MAX_TOOLS');
+  }
+  for (const bad of ['0', '16383', '1048577', '-100', '1mb', '524288.5']) {
+    rejectsCode(() => parseMaxToolDeclarationBytesEnv(bad), 'INVALID_MAX_TOOL_DECLARATION_BYTES');
+  }
+
+  // 4) Zero ambient process.env bleed into pure compilePromptTools / normalizeChatRequest.
+  const prevTools = process.env.GATEWAY_MAX_TOOLS;
+  const prevBytes = process.env.GATEWAY_MAX_TOOL_DECLARATION_BYTES;
+  process.env.GATEWAY_MAX_TOOLS = '512';
+  process.env.GATEWAY_MAX_TOOL_DECLARATION_BYTES = '1048576';
+  try {
+    const tools300 = Array.from({ length: 300 }, (_, i) => tool(`mcp_t${i}`, { type: 'object', properties: { q: { type: 'string' } } }));
+    rejectsCode(() => compilePromptTools(tools300), 'TOOL_SIZE_LIMIT', 'tools.count');
+    rejectsCode(
+      () => normalizeChatRequest({ model: 'gemini-neon', messages: [{ role: 'user', content: 'hi' }], tools: tools300 }),
+      'TOOL_SIZE_LIMIT',
+      'tools.count',
+    );
+  } finally {
+    if (prevTools === undefined) delete process.env.GATEWAY_MAX_TOOLS; else process.env.GATEWAY_MAX_TOOLS = prevTools;
+    if (prevBytes === undefined) delete process.env.GATEWAY_MAX_TOOL_DECLARATION_BYTES; else process.env.GATEWAY_MAX_TOOL_DECLARATION_BYTES = prevBytes;
+  }
+
+  // 5) Explicit toolLimits unlock 512 tools / >512 KiB across Chat, Responses (incl. namespaces), and prefix-cache continuation plan.
+  const tools512 = Array.from({ length: 512 }, (_, i) => ({
+    type: 'function',
+    function: { name: `mcp_tool_${i}`, description: 'd'.repeat(1200), parameters: { type: 'object', properties: { arg: { type: 'string' } } } },
+  }));
+  assert.ok(Buffer.byteLength(JSON.stringify(tools512), 'utf8') > 512 * 1024);
+  const chatNorm = normalizeChatRequest(
+    { model: 'gemini-neon', messages: [{ role: 'user', content: 'run tool' }], tools: tools512 },
+    { toolLimits: raised },
+  );
+  assert.equal(chatNorm.tools.length, 512);
+  const plan = buildContinuationPlan(chatNorm);
+  assert.equal(plan.eligible, true);
+  assert.equal(plan.canSeed, true);
+
+  // 513th tool or per-tool 256 KiB ceiling still fails closed even with raised aggregate limits.
+  rejectsCode(
+    () => compilePromptTools([...tools512, tool('extra_513', {})], raised),
+    'TOOL_SIZE_LIMIT',
+    'tools.count',
+  );
+  rejectsCode(
+    () => compilePromptTools([tool('huge_single', { type: 'string', description: 'x'.repeat(270000) })], raised),
+    'TOOL_SIZE_LIMIT',
+    'tools.bytes',
+  );
+
+  // Responses flat & namespaced tools honor explicit toolLimits.
+  const respTools320 = Array.from({ length: 320 }, (_, i) => ({
+    type: 'function',
+    name: `resp_tool_${i}`,
+    parameters: { type: 'object', properties: { v: { type: 'string' } } },
+  }));
+  const respNorm = normalizeResponsesRequest(
+    { model: 'gemini-neon', input: 'hi', tools: respTools320 },
+    { toolLimits: raised, includePrompts: false },
+  );
+  assert.equal(respNorm.body.tools.length, 320);
+
+  // 6) End-to-end Gateway HTTP /v1/chat/completions & /v1/responses with raised toolLimits vs default Gateway.
+  const fDefault = await fixture({ accountCount: 1 });
+  t.after(fDefault.close);
+  const tools300 = Array.from({ length: 300 }, (_, i) => tool(`gw_t${i}`, { type: 'object', properties: { x: { type: 'string' } } }));
+  const defRes = await fDefault.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'hi' }], tools: tools300 },
+  });
+  assert.equal(defRes.status, 400);
+  const defJson = await defRes.json();
+  assert.equal(defJson.error.code, 'TOOL_SIZE_LIMIT');
+  assert.equal(defJson.error.param, 'tools.count');
+
+  const fRaised = await fixture({ accountCount: 1, toolLimits: raised });
+  t.after(fRaised.close);
+  const raisedChat = await fRaised.api('/v1/chat/completions', {
+    method: 'POST',
+    body: { model: 'gemini-neon', messages: [{ role: 'user', content: 'hi' }], tools: tools300 },
+  });
+  assert.equal(raisedChat.status, 200);
+  const raisedResp = await fRaised.api('/v1/responses', {
+    method: 'POST',
+    body: { model: 'gemini-neon', input: 'hi', tools: respTools320 },
+  });
+  assert.equal(raisedResp.status, 200);
+
+  // 7) gateway-server.mjs fails fast on invalid GATEWAY_MAX_TOOLS / GATEWAY_MAX_TOOL_DECLARATION_BYTES before touching state.
+  const badToolsStart = spawnSync(process.execPath, ['src/gateway-server.mjs'], {
+    env: { ...process.env, GATEWAY_MAX_TOOLS: '513' },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.notEqual(badToolsStart.status, 0);
+  assert.match(badToolsStart.stderr + badToolsStart.stdout, /INVALID_MAX_TOOLS/);
+
+  const badBytesStart = spawnSync(process.execPath, ['src/gateway-server.mjs'], {
+    env: { ...process.env, GATEWAY_MAX_TOOL_DECLARATION_BYTES: '999' },
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  assert.notEqual(badBytesStart.status, 0);
+  assert.match(badBytesStart.stderr + badBytesStart.stdout, /INVALID_MAX_TOOL_DECLARATION_BYTES/);
 });

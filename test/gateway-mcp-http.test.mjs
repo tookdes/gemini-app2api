@@ -58,8 +58,8 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
           ]),
         ),
         v(9, 1),
-        str(30, 'Used 4 Hydrogen model'),
-        v(41, 1),
+        str(30, 'Used auto model selection'),
+        v(41, 6),
         v(42, 1),
         m(8, m(2, Buffer.concat([str(1, 'google'), v(3, 4)]))),
       ]),
@@ -121,7 +121,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.deepEqual(pingBody.result, {});
 
   const listBody = await (await f.api('/mcp', { method: 'POST', body: { jsonrpc: '2.0', id: 3, method: 'tools/list' } })).json();
-  assert.deepEqual(listBody.result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_quota']);
+  assert.deepEqual(listBody.result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota']);
   // HTTP /mcp must NOT advertise local filesystem path on images schema
   const askSchema = listBody.result.tools.find((x) => x.name === 'ask_gemini').inputSchema;
   assert.equal(Object.hasOwn(askSchema.properties.images.items.properties, 'path'), false);
@@ -172,7 +172,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.equal(lfiBody.result.isError, true);
   assert.match(lfiBody.result.content[0].text, /LOCAL_IMAGE_PATH_DISABLED/);
 
-  // 5. gemini_search routes native_search through Gateway pool using gemini-hydrogen and formats verified Markdown sources
+  // 5. gemini_search routes native_search through Gateway pool using gemini-auto and formats verified Markdown sources
   let seenSearchOpts = null;
   f.robin.openTurn = (_token, opts) => {
     seenSearchOpts = opts;
@@ -196,8 +196,12 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   });
   const searchBody = await searchRes.json();
   assert.equal(searchBody.result.isError, undefined, searchBody.result.content?.[0]?.text);
-  assert.equal(seenSearchOpts.modeCategory, 1);
-  assert.equal(seenSearchOpts.thinkingLevel, 1);
+  assert.equal(seenSearchOpts.modeCategory, null);
+  assert.equal(seenSearchOpts.thinkingLevel, null);
+  assert.equal(seenSearchOpts.smartModelSelection, true);
+  assert.equal(seenSearchOpts.temporaryChat, true);
+  assert.equal(searchBody.result._meta.model, 'gemini-auto');
+  assert.equal(searchBody.result._meta.grounding_verified, true);
   assert.equal(seenSearchOpts.allowNativeTools, true);
   assert.match(searchBody.result.content[0].text, /Grounded gateway answer\./);
   assert.match(searchBody.result.content[0].text, /### Sources/);
@@ -258,7 +262,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.equal(bridgeLines.length, 3);
   assert.equal(bridgeLines.find((x) => x.id === 10).result.serverInfo.name, 'gemini-app2api');
   assert.deepEqual(bridgeLines.find((x) => x.id === 11).result, {});
-  assert.deepEqual(bridgeLines.find((x) => x.id === 12).result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_quota']);
+  assert.deepEqual(bridgeLines.find((x) => x.id === 12).result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota']);
 
   // 8. maxPromptBytes is enforced on POST /mcp ask_gemini
   f.store.updateSettings({ maxPromptBytes: 64 });
@@ -309,11 +313,42 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
     body: { jsonrpc: '2.0', id: 101, method: 'ping' },
   })).status, 200);
 
-  // 12. gemini_quota distinguishes usageRows snapshots (remainingPercent: null) from "none recorded yet"
+  // 12. gemini_quota emits per-tier structuredContent + usageRows windows without blending tiers
+  f.store.data.accounts[0].subscription = {
+    source: 'official',
+    provider: 'google-robin',
+    rpc: 'GetUserStatus',
+    status: 'ok',
+    nativeTier: 2,
+  };
   f.store.data.accounts[0].quota = {
     source: 'official',
+    provider: 'google-robin',
+    status: 'ok',
     remainingPercent: null,
-    usageRows: [{ label: 'Weekly limit', providerPercent: 32, percentMeaning: 'used' }],
+    usageRows: [
+      { label: 'Weekly limit', providerPercent: 32, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[1]' },
+      { label: 'Current usage', providerPercent: 10, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[0]' },
+      // Untrusted row without sourcePath -> safeQuota marks percentMeaning='unspecified'; must NOT invent remaining %
+      { label: 'Unspecified row', providerPercent: 75, percentMeaning: 'unspecified' },
+      // Custom/PII-looking label with trusted sourcePath -> canonicalized to generic "Usage window 1"
+      { label: 'private-user@example.com custom limit', providerPercent: 25, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[2]' },
+    ],
+    updatedAt: new Date().toISOString(),
+  };
+  f.store.data.accounts[1].subscription = {
+    source: 'official',
+    provider: 'google-robin',
+    rpc: 'GetUserStatus',
+    status: 'ok',
+    nativeTier: 4,
+  };
+  f.store.data.accounts[1].quota = {
+    source: 'official',
+    provider: 'google-robin',
+    status: 'ok',
+    remainingPercent: null,
+    usageRows: [{ label: 'Current usage', providerPercent: 0, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[0]' }],
     updatedAt: new Date().toISOString(),
   };
   f.store.save();
@@ -321,7 +356,59 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
     method: 'POST',
     body: { jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'gemini_quota', arguments: {} } },
   })).json();
-  assert.match(rowQuotaBody.result.content[0].text, /1 account\(s\) recorded/);
+  assert.match(rowQuotaBody.result.content[0].text, /2 account\(s\) recorded/);
+  assert.match(rowQuotaBody.result.content[0].text, /Quota \[pro\].*Current usage 90% left, Weekly limit 68% left, Usage window 1 75% left/);
+  assert.match(rowQuotaBody.result.content[0].text, /Quota \[plus\].*Current usage 100% left/);
+  assert.doesNotMatch(rowQuotaBody.result.content[0].text, /avg across 2 account/);
+  assert.doesNotMatch(rowQuotaBody.result.content[0].text, /Unspecified row/);
+  assert.doesNotMatch(rowQuotaBody.result.content[0].text, /private-user@example\.com/);
+  const sc = rowQuotaBody.result.structuredContent;
+  assert.equal(sc.snapshotCount, 2);
+  assert.deepEqual(sc.tiers.map((t) => t.tier), ['pro', 'plus']);
+  assert.equal(sc.tiers[0].windows.length, 3);
+  assert.equal(sc.tiers[0].windows[0].label, 'Current usage');
+  assert.equal(sc.tiers[0].windows[0].avgRemainingPercent, 90);
+  assert.equal(sc.tiers[0].windows[1].label, 'Weekly limit');
+  assert.equal(sc.tiers[0].windows[1].avgRemainingPercent, 68);
+  assert.equal(sc.tiers[0].windows[2].label, 'Usage window 1');
+  assert.equal(sc.tiers[0].windows[2].avgRemainingPercent, 75);
+  assert.equal(sc.tiers[1].windows[0].avgRemainingPercent, 100);
+  assert.equal(JSON.stringify(sc).includes('@'), false);
+
+  // 12b. Disabled accounts are excluded from gemini_quota totals, tiers, and quota snapshots
+  f.store.data.accounts[1].enabled = false;
+  f.store.save();
+  try {
+    const disabledQuotaBody = await (await f.api('/mcp', {
+      method: 'POST',
+      body: { jsonrpc: '2.0', id: 1021, method: 'tools/call', params: { name: 'gemini_quota', arguments: {} } },
+    })).json();
+    const dsc = disabledQuotaBody.result.structuredContent;
+    assert.equal(dsc.totalAccounts, 1);
+    assert.equal(dsc.eligibleAccounts, 1);
+    assert.equal(dsc.snapshotCount, 1);
+    assert.deepEqual(dsc.tiers.map((t) => t.tier), ['pro']);
+    assert.equal(dsc.tiers[0].accountCount, 1);
+    assert.equal(dsc.tiers[0].windows[0].avgRemainingPercent, 90);
+    assert.match(disabledQuotaBody.result.content[0].text, /Eligible accounts: 1 \/ 1 total/);
+    assert.match(disabledQuotaBody.result.content[0].text, /1 account\(s\) recorded/);
+    assert.doesNotMatch(disabledQuotaBody.result.content[0].text, /\bplus\b/i);
+  } finally {
+    f.store.data.accounts[1].enabled = true;
+    f.store.save();
+  }
+
+  // 13. Gateway POST /mcp preserves -32601 Method not found for resources/list and resources/read (standalone UI stays isolated)
+  const gwResList = await (await f.api('/mcp', {
+    method: 'POST',
+    body: { jsonrpc: '2.0', id: 103, method: 'resources/list' },
+  })).json();
+  assert.equal(gwResList.error.code, -32601);
+  const gwResRead = await (await f.api('/mcp', {
+    method: 'POST',
+    body: { jsonrpc: '2.0', id: 104, method: 'resources/read', params: { uri: 'ui://gemini-app/account.html' } },
+  })).json();
+  assert.equal(gwResRead.error.code, -32601);
   assert.doesNotMatch(rowQuotaBody.result.content[0].text, /none recorded yet/);
 
   // 13. bin/gemini-gateway mcp bridge translates notifications/cancelled into HTTP abort cancelling upstream work
@@ -421,7 +508,7 @@ test('Gateway POST /mcp is session-less: session headers are ignored and the cha
   });
   const f = await fixture({ accountCount: 2, queueWaitMs: 5000, queueMaxPending: 16 });
   t.after(f.close);
-  f.app.provider.openTurn = reply('Sessionless MCP reply');
+  f.robin.openTurn = reply('Sessionless MCP reply');
 
   const session = { 'X-Session-ID': 'mcp_sessionless_probe' };
   const chat = (content) => f.api('/v1/chat/completions', {
@@ -473,7 +560,7 @@ test('Gateway POST /mcp is session-less: session headers are ignored and the cha
   // 4. MCP-only traffic carrying a session header creates no session record at all.
   const f2 = await fixture({ accountCount: 2, queueWaitMs: 5000, queueMaxPending: 16 });
   t.after(f2.close);
-  f2.app.provider.openTurn = reply('MCP only reply');
+  f2.robin.openTurn = reply('MCP only reply');
   const r4 = await f2.api('/mcp', {
     method: 'POST',
     headers: { 'X-Session-ID': 'mcp_only_session' },
@@ -499,6 +586,68 @@ test('gemini_quota omits disabled accounts and their stale snapshots from active
     ],
   });
   assert.match(summary, /1 \/ 1 total \(1 verified\)/);
-  assert.match(summary, /1 account\(s\)\): 20%/);
+  assert.match(summary, /Quota \[pro\] \(1 acc\): 20% left/);
   assert.doesNotMatch(summary, /other|private@|100%/);
+
+});
+
+test('Gateway POST /mcp gemini_quota projects live routableModels from pool eligibility', async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+
+  const callQuota = async () => {
+    const res = await f.api('/mcp', {
+      method: 'POST',
+      body: {
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'gemini_quota', arguments: {} },
+      },
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).result;
+  };
+
+  // 1. Pro account (nativeTier: 2): neon + carbon + helium + auto
+  f.store.data.accounts[0].subscription = {
+    source: 'official',
+    provider: 'google-robin',
+    rpc: 'GetUserStatus',
+    status: 'ok',
+    nativeTier: 2,
+    updatedAt: new Date().toISOString(),
+  };
+  f.store.save();
+  const proRes = await callQuota();
+  assert.equal(proRes.isError, undefined);
+  assert.deepEqual(proRes.structuredContent.routableModels, [
+    'gemini-neon',
+    'gemini-carbon',
+    'gemini-helium',
+    'gemini-auto',
+  ]);
+
+  // 2. Plus account (nativeTier: 4): excludes neon & carbon, keeps helium/auto
+  f.store.data.accounts[0].subscription.nativeTier = 4;
+  f.store.save();
+  const plusRes = await callQuota();
+  assert.deepEqual(plusRes.structuredContent.routableModels, [
+    'gemini-helium',
+    'gemini-auto',
+  ]);
+
+  // 3. Free-only pool (nativeTier: 1): excludes neon/carbon/helium, keeps auto
+  f.store.data.accounts[0].subscription.nativeTier = 1;
+  f.store.save();
+  const freeRes = await callQuota();
+  assert.deepEqual(freeRes.structuredContent.routableModels, [
+    'gemini-auto',
+  ]);
+
+  // 4. Disabled/empty pool: routableModels is empty array (never pretends static models are live)
+  f.store.data.accounts[0].enabled = false;
+  f.store.save();
+  const emptyRes = await callQuota();
+  assert.deepEqual(emptyRes.structuredContent.routableModels, []);
 });

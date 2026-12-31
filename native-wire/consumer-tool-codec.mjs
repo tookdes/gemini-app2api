@@ -4,7 +4,7 @@
 import crypto from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { parse, lengthDelimited as m, varintField as v, varint as unsignedVarint, MAX_MESSAGE_BYTES } from './protobuf.mjs';
-import { buildClientGenerate, buildRequestMetadata, attachmentKindForMime, NATIVE_VERSION } from './robin-current.mjs';
+import { buildClientGenerate, buildRequestMetadata, attachmentKindForMime, MUSIC_DESKTOP_CAPABILITIES, NATIVE_VERSION } from './robin-current.mjs';
 export const TOOL_LIMITS = Object.freeze({ tools: 64, calls: 32, depth: 16, nodes: 4096, bytes: 256 * 1024, frameBytes: 1024 * 1024 });
 // Native ClientCapability wire 379, distinct from in-memory enum 394 or metadata CapabilityType.
 const CLIENT_TOOLS_CAPABILITY = 379;
@@ -212,15 +212,37 @@ export function encodeClientFunctionCallResult(calls,contents){
   }));
 }
 export const encodeConsumerResultsEnd = turnSequence => cat(sequence(turnSequence), m(1011, m(2, Buffer.alloc(0))));
-export function buildConsumerToolInitial({ userText, images = [], systemText, tools = [], toolChoice = 'auto', turnSequence = 1, clientMetadata, identifiers, continuation, agentChat = false, featureMode = null, clientToolsFeature = false, operationFeature = true, halfCloseFeature = false, localSession = false, clientToolsCapability = false, clientFunctionCapabilities = false, ownedDeviceId, remoteDeviceName, remoteDeviceType, remoteDesktopInfo, modeCategory, thinkingLevel = ARGON_THINKING_LEVEL, temporaryChat = true, allowNativeTools = false, nativeToolMode = null, smartModelSelection = false } = {}, { maxInputBytes = TOOL_LIMITS.bytes } = {}) {
+export function buildConsumerToolInitial({ userText, images = [], systemText, tools = [], toolChoice = 'auto', turnSequence = 1, clientMetadata, identifiers, continuation, agentChat = false, featureMode = null, clientToolsFeature = false, operationFeature = true, halfCloseFeature = false, localSession = false, clientToolsCapability = false, clientFunctionCapabilities = false, ownedDeviceId, remoteDeviceName, remoteDeviceType, remoteDesktopInfo, modeCategory, thinkingLevel = ARGON_THINKING_LEVEL, temporaryChat = true, allowNativeTools = false, nativeToolMode = null, smartModelSelection = false, videoAspectRatio = '16:9', videoFormat = 'mp4' } = {}, { maxInputBytes = TOOL_LIMITS.bytes } = {}) {
   if (!Number.isSafeInteger(maxInputBytes) || maxInputBytes < 1 || maxInputBytes > MAX_MESSAGE_BYTES) rejectTool('INVALID_NATIVE_INPUT_LIMIT');
-  string(userText, maxInputBytes); if (systemText !== undefined) string(systemText); if (typeof allowNativeTools !== 'boolean') rejectTool('INVALID_NATIVE_TOOLS_PERMISSION'); if (nativeToolMode !== null && nativeToolMode !== 'google' && nativeToolMode !== 'youtube_tool') rejectTool('INVALID_NATIVE_TOOL_MODE'); if (nativeToolMode !== null && !allowNativeTools) rejectTool('INVALID_NATIVE_TOOL_MODE'); if (allowNativeTools && tools.length) rejectTool('NATIVE_TOOLS_WITH_DECLARATIONS'); if (typeof agentChat !== 'boolean') rejectTool('INVALID_AGENT_CONTEXT'); if (typeof clientToolsFeature !== 'boolean') rejectTool('INVALID_CLIENT_TOOLS_FEATURE'); if (typeof operationFeature !== 'boolean') rejectTool('INVALID_OPERATION_FEATURE'); if (typeof halfCloseFeature !== 'boolean') rejectTool('INVALID_HALF_CLOSE_FEATURE'); if (typeof localSession !== 'boolean') rejectTool('INVALID_LOCAL_SESSION'); if (typeof clientToolsCapability !== 'boolean') rejectTool('INVALID_CLIENT_TOOLS_CAPABILITY'); if (typeof clientFunctionCapabilities !== 'boolean') rejectTool('INVALID_CLIENT_FUNCTION_CAPABILITIES');
+  string(userText, maxInputBytes); if (systemText !== undefined) string(systemText); if (typeof allowNativeTools !== 'boolean') rejectTool('INVALID_NATIVE_TOOLS_PERMISSION'); if (nativeToolMode !== null && nativeToolMode !== 'google' && nativeToolMode !== 'youtube_tool' && nativeToolMode !== 'image_generation' && nativeToolMode !== 'music_generation' && nativeToolMode !== 'video_generation') rejectTool('INVALID_NATIVE_TOOL_MODE'); if (nativeToolMode !== null && !allowNativeTools) rejectTool('INVALID_NATIVE_TOOL_MODE'); if (allowNativeTools && tools.length) rejectTool('NATIVE_TOOLS_WITH_DECLARATIONS'); if (typeof agentChat !== 'boolean') rejectTool('INVALID_AGENT_CONTEXT'); if (typeof clientToolsFeature !== 'boolean') rejectTool('INVALID_CLIENT_TOOLS_FEATURE'); if (typeof operationFeature !== 'boolean') rejectTool('INVALID_OPERATION_FEATURE'); if (typeof halfCloseFeature !== 'boolean') rejectTool('INVALID_HALF_CLOSE_FEATURE'); if (typeof localSession !== 'boolean') rejectTool('INVALID_LOCAL_SESSION'); if (typeof clientToolsCapability !== 'boolean') rejectTool('INVALID_CLIENT_TOOLS_CAPABILITY'); if (typeof clientFunctionCapabilities !== 'boolean') rejectTool('INVALID_CLIENT_FUNCTION_CAPABILITIES');
   if (typeof smartModelSelection !== 'boolean') rejectTool('INVALID_SMART_MODEL_SELECTION');
   if (allowNativeTools) {
     if (!Array.isArray(images)) rejectTool('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
     if (images.length) {
-      if (nativeToolMode !== 'google') rejectTool(nativeToolMode === 'youtube_tool' ? 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED' : 'NATIVE_SEARCH_IMAGES_UNSUPPORTED');
-      if (images.some(img => attachmentKindForMime(img?.mimeType) !== 'image')) rejectTool('NATIVE_SEARCH_MEDIA_UNSUPPORTED');
+      if (nativeToolMode !== 'google' && nativeToolMode !== 'image_generation' && nativeToolMode !== 'video_generation') {
+        rejectTool(
+          nativeToolMode === 'youtube_tool'
+            ? 'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED'
+            : nativeToolMode === 'music_generation'
+              ? 'NATIVE_MUSIC_GENERATION_MEDIA_UNSUPPORTED'
+              : 'NATIVE_SEARCH_IMAGES_UNSUPPORTED',
+        );
+      }
+      const invalidMedia = nativeToolMode === 'video_generation'
+        ? images.some(img => {
+            const kind = attachmentKindForMime(img?.mimeType);
+            return kind !== 'image' && kind !== 'video';
+          })
+        : images.some(img => attachmentKindForMime(img?.mimeType) !== 'image');
+      if (invalidMedia) {
+        rejectTool(
+          nativeToolMode === 'image_generation'
+            ? 'NATIVE_IMAGE_GENERATION_MEDIA_UNSUPPORTED'
+            : nativeToolMode === 'video_generation'
+              ? 'NATIVE_VIDEO_GENERATION_MEDIA_UNSUPPORTED'
+              : 'NATIVE_SEARCH_MEDIA_UNSUPPORTED',
+        );
+      }
     }
   }
   if(ownedDeviceId!==undefined&&(typeof ownedDeviceId!=='string'||!/^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/.test(ownedDeviceId)))rejectTool('INVALID_OWNED_DEVICE_ID');if(ownedDeviceId!==undefined&&!localSession)rejectTool('OWNED_DEVICE_REQUIRES_LOCAL_SESSION');
@@ -234,12 +256,15 @@ export function buildConsumerToolInitial({ userText, images = [], systemText, to
   if (halfCloseFeature && !taskRemote && (!registry.size || !clientToolsFeature)) rejectTool('HALF_CLOSE_REQUIRES_CLIENT_TOOLS');
   if (!operationFeature && (!registry.size || !clientToolsFeature)) rejectTool('OPERATION_OMISSION_REQUIRES_CLIENT_TOOLS');
   if (halfCloseFeature && !operationFeature) rejectTool('HALF_CLOSE_REQUIRES_OPERATION_FEATURE');
-  const metadata = { ...(clientMetadata ?? { clientType: 21, languageCode: 'en', interfaceLanguageCode: 'en', clientVersion: NATIVE_VERSION, clientInstanceId: crypto.randomUUID(), triggerType: 1, uiSource: 1 }), clientFunctionCapabilities };
+  const imageGenerationCapabilities = nativeToolMode === 'image_generation';
+  const musicGenerationCapabilities = nativeToolMode === 'music_generation';
+  const videoGenerationCapabilities = nativeToolMode === 'video_generation';
+  const metadata = { ...(clientMetadata ?? { clientType: 21, languageCode: 'en', interfaceLanguageCode: 'en', clientVersion: NATIVE_VERSION, clientInstanceId: crypto.randomUUID(), triggerType: 1, uiSource: 1 }), clientFunctionCapabilities, imageGenerationCapabilities, musicGenerationCapabilities, videoGenerationCapabilities };
   const omitThinking = smartModelSelection && thinkingLevel === null;
   if (!omitThinking && (!Number.isSafeInteger(thinkingLevel) || thinkingLevel < 0 || thinkingLevel > 4)) rejectTool('INVALID_THINKING_LEVEL');
   if (typeof temporaryChat !== 'boolean') rejectTool('INVALID_TEMPORARY_CHAT');
   const disableNativeTools = !(registry.size || allowNativeTools);
-  const base = buildClientGenerate({ userText, images, systemText, identifiers, clientMetadata: metadata, temporaryChat, smartModelSelection, disableNativeTools });
+  const base = buildClientGenerate({ userText, images, systemText, identifiers, clientMetadata: metadata, temporaryChat, smartModelSelection, disableNativeTools, generateMessageTree: imageGenerationCapabilities || musicGenerationCapabilities || videoGenerationCapabilities, musicGeneration: musicGenerationCapabilities, videoGeneration: videoGenerationCapabilities, videoAspectRatio, videoFormat });
   const inlineDesktopInfo = cat(...[...registry.values()].map(tool => m(2, tool.declaration)), ...(ownedDeviceId===undefined?[]:[s(6,ownedDeviceId)]), ...(clientToolsCapability ? [m(7, unsignedVarint(CLIENT_TOOLS_CAPABILITY))] : []));
   const desktopInfo = Buffer.isBuffer(remoteDesktopInfo) ? remoteDesktopInfo : inlineDesktopInfo;
   const remoteTarget = registry.size || taskRemote
@@ -254,7 +279,8 @@ export function buildConsumerToolInitial({ userText, images = [], systemText, to
   const omitMode = smartModelSelection && (modeCategory === undefined || modeCategory === null);
   const requestedMode = omitMode ? null : (modeCategory === undefined ? ARGON_MODE_CATEGORY : modeCategory);
   if (!omitMode && (!Number.isSafeInteger(requestedMode) || requestedMode < 0 || requestedMode > 255)) rejectTool('INVALID_MODE_CATEGORY');
-  const template = cat(base, ...(featureMode===null?[]:[v(26,featureMode)]), ...(omitMode ? [] : [v(47, requestedMode)]), ...(omitThinking ? [] : [v(48, thinkingLevel)]), ...(agentChat ? [v(49, 1)] : []), ...(remoteTarget ? [remoteTarget] : []));
+  const musicDesktopInfo = musicGenerationCapabilities ? m(3, m(7, Buffer.concat(MUSIC_DESKTOP_CAPABILITIES.map(unsignedVarint)))) : null;
+  const template = cat(base, ...(featureMode===null?[]:[v(26,featureMode)]), ...(omitMode ? [] : [v(47, requestedMode)]), ...(omitThinking ? [] : [v(48, thinkingLevel)]), ...(agentChat ? [v(49, 1)] : []), ...(remoteTarget ? [remoteTarget] : musicDesktopInfo ? [m(51, musicDesktopInfo)] : []));
   if (continuation !== undefined && !Buffer.isBuffer(continuation)) rejectTool('INVALID_OWN_CONTINUATION');
   // Proven empty InitialRequest.ext1013 marker; NOT an outer update carrier or declaration list.
   const initial = cat(m(1, buildRequestMetadata(metadata)), ...(continuation === undefined ? [] : [m(6, continuation)]), m(1001, m(1, template)), m(1004, Buffer.alloc(0)), ...(registry.size && operationFeature ? [m(1009, Buffer.alloc(0))] : []), ...(halfCloseFeature ? [m(1010, Buffer.alloc(0))] : []), ...(clientToolsFeature ? [m(1013, Buffer.alloc(0))] : []));

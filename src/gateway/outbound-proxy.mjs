@@ -6,6 +6,62 @@ import https from 'node:https';
 import http2 from 'node:http2';
 import net from 'node:net';
 import tls from 'node:tls';
+
+export const DEFAULT_OUTBOUND_USER_AGENT = 'node';
+export const MAX_OUTBOUND_USER_AGENT_LENGTH = 256;
+const VALID_USER_AGENT_RE = /^[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?$/;
+let warnedInvalidUserAgent = false;
+let runtimeOutboundUserAgent = null;
+let runtimeOutboundUserAgentOwner = null;
+
+export function isValidOutboundUserAgent(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_OUTBOUND_USER_AGENT_LENGTH && VALID_USER_AGENT_RE.test(trimmed);
+}
+
+export function setRuntimeOutboundUserAgent(raw, owner = null) {
+  if (raw === null || raw === undefined || (typeof raw === 'string' && !raw.trim())) {
+    if (owner === null || runtimeOutboundUserAgentOwner === owner) {
+      runtimeOutboundUserAgent = null;
+      runtimeOutboundUserAgentOwner = null;
+    }
+    return null;
+  }
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!isValidOutboundUserAgent(trimmed)) {
+    throw new TypeError('Invalid outbound User-Agent');
+  }
+  runtimeOutboundUserAgent = trimmed;
+  runtimeOutboundUserAgentOwner = owner;
+  return trimmed;
+}
+
+export function clearRuntimeOutboundUserAgent(owner = null) {
+  if (owner === null || runtimeOutboundUserAgentOwner === owner) {
+    runtimeOutboundUserAgent = null;
+    runtimeOutboundUserAgentOwner = null;
+  }
+}
+
+/** Single source of truth for Google outbound User-Agent (HTTP/2 gRPC, media, OAuth, ToS).
+ * Precedence: live Gateway runtime setting (when env === process.env) > GEMINI_USER_AGENT > default ('node').
+ */
+export function resolveOutboundUserAgent(env = process.env, { warn = env === process.env } = {}) {
+  if (env === process.env && runtimeOutboundUserAgent) return runtimeOutboundUserAgent;
+  const raw = env?.GEMINI_USER_AGENT;
+  if (typeof raw !== 'string') return DEFAULT_OUTBOUND_USER_AGENT;
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_OUTBOUND_USER_AGENT;
+  if (trimmed.length > MAX_OUTBOUND_USER_AGENT_LENGTH || !VALID_USER_AGENT_RE.test(trimmed)) {
+    if (warn && !warnedInvalidUserAgent) {
+      warnedInvalidUserAgent = true;
+      try { process.stderr.write('[gemini-app2api] Invalid GEMINI_USER_AGENT; using default User-Agent.\n'); } catch {}
+    }
+    return DEFAULT_OUTBOUND_USER_AGENT;
+  }
+  return trimmed;
+}
 import { Duplex, Readable } from 'node:stream';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
@@ -264,19 +320,28 @@ function normalizeHeaders(headers) {
   return out;
 }
 
+function ensureOutboundUserAgentHeader(headers, env) {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === 'user-agent') return headers;
+  }
+  headers['user-agent'] = resolveOutboundUserAgent(env);
+  return headers;
+}
+
 export async function fetchWithProxy(url, init = {}, {
   env = process.env, fetchImpl = fetch, tlsOptions = {}, boundedDirect = false,
 } = {}) {
+  const headers = ensureOutboundUserAgentHeader(normalizeHeaders(init.headers), env);
+  const effectiveInit = { ...init, headers };
   const proxyUrl = fetchImpl === fetch ? resolveOutboundProxy(url, env) : null;
   // Web Agent opt-in: keep its header ceiling and redirect handling identical
   // for direct/NO_PROXY and CONNECT. Do not replace generic fetch semantics.
-  if (!proxyUrl && (!boundedDirect || fetchImpl !== fetch)) return fetchImpl(url, init);
+  if (!proxyUrl && (!boundedDirect || fetchImpl !== fetch)) return fetchImpl(url, effectiveInit);
   const target = url instanceof URL ? url : new URL(url);
-  if (target.protocol !== 'https:') return fetchImpl(url, init);
+  if (target.protocol !== 'https:') return fetchImpl(url, effectiveInit);
   const targetHost = stripBrackets(target.hostname);
   const targetPort = Number(target.port) || 443;
   const body = normalizeRequestBody(init.body);
-  const headers = normalizeHeaders(init.headers);
   if (body && headers['content-length'] === undefined && headers['Content-Length'] === undefined) {
     headers['Content-Length'] = String(body.length);
   }

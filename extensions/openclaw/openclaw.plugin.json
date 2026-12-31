@@ -1,14 +1,26 @@
 {
   "id": "gemini-app",
   "name": "Gemini App",
-  "description": "Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Carbon, Hydrogen, Flash Lite, Auto) using your Google Gemini subscription via OAuth.",
+  "description": "Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Carbon, Helium, Auto) using your Google Gemini subscription via OAuth.",
   "categories": ["models"],
   "providers": ["gemini-app"],
   "autoEnableWhenConfiguredProviders": ["gemini-app"],
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
-    "properties": {}
+    "properties": {
+      "prefixCache": {
+        "type": "boolean",
+        "default": true,
+        "description": "Stateless prefix caching using in-memory Robin continuation handles (on by default; set to false or GEMINI_OPENCLAW_PREFIX_CACHE=0 to opt out; saves prompt payload bytes and avoids creating a new Gemini history chat on every turn; explicit Neon/Carbon/Helium turns persist in Gemini history, only Auto stays temporaryChat)."
+      },
+      "maxRecoveryRetries": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 2,
+        "description": "Optional cap on bounded non-transport automatic-recovery retries (tool_protocol, structured_output, empty_response, provider_soft_error, incomplete_response): 0, 1, or 2 (or GEMINI_MAX_RECOVERY_RETRIES). Does not disable transport retries."
+      }
+    }
   },
   "modelIdNormalization": {
     "providers": {
@@ -17,8 +29,12 @@
           "gemini-argon": "gemini-neon",
           "neon": "gemini-neon",
           "carbon": "gemini-carbon",
-          "hydrogen": "gemini-hydrogen",
-          "flash-lite": "gemini-flash-lite",
+          "gemini-hydrogen": "gemini-helium",
+          "hydrogen": "gemini-helium",
+          "helium": "gemini-helium",
+          "gemini-helium-low": "gemini-auto",
+          "gemini-flash-lite": "gemini-auto",
+          "flash-lite": "gemini-auto",
           "auto": "gemini-auto"
         }
       }
@@ -37,7 +53,7 @@
             "reasoning": true,
             "input": ["text", "image"],
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 512000,
+            "contextWindow": 256000,
             "maxTokens": 16384
           },
           {
@@ -46,26 +62,17 @@
             "reasoning": true,
             "input": ["text", "image"],
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 512000,
+            "contextWindow": 256000,
             "maxTokens": 16384
           },
           {
-            "id": "gemini-hydrogen",
-            "name": "Gemini Hydrogen",
+            "id": "gemini-helium",
+            "name": "Gemini Helium",
             "reasoning": true,
             "input": ["text", "image"],
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 512000,
+            "contextWindow": 256000,
             "maxTokens": 16384
-          },
-          {
-            "id": "gemini-flash-lite",
-            "name": "Gemini Flash Lite",
-            "reasoning": true,
-            "input": ["text", "image"],
-            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-            "contextWindow": 128000,
-            "maxTokens": 8192
           },
           {
             "id": "gemini-auto",

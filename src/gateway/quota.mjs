@@ -165,9 +165,72 @@ export function safeQuota(value) {
     helpItems: Array.isArray(r.helpItems) ? r.helpItems.slice(0, 16).filter(h => h && typeof h.label === "string" && typeof h.description === "string").map(h => ({ label: h.label.slice(0, 512), description: h.description.slice(0, 2048) })) : [],
   })) : []);
   const times = { budgetsUpdatedAt: safeTime(value.budgetsUpdatedAt) || (budgets.length ? safeTime(value.updatedAt) : null), refillsUpdatedAt: safeTime(value.refillsUpdatedAt) || (refills.length ? safeTime(value.updatedAt) : null), usageUpdatedAt: safeTime(value.usageUpdatedAt) || (usageRows.length ? safeTime(value.updatedAt) : null) };
-  return { source: value.source === "official" && value.provider === "google-robin" ? "official" : "unknown", status: ["ok", "missing", "error", "unqueried"].includes(value.status) ? value.status : "unknown", updatedAt: safeTime(value.updatedAt), ...times, lastAttemptAt: safeTime(value.lastAttemptAt), errorCode: SAFE_ERRORS.has(value.errorCode) || value.errorCode === "INVALID_QUOTA_METADATA" ? value.errorCode : null, budgets, refills, usageRows, provider: "google-robin", remainingPercent: budgets.length === 1 ? budgets[0].remainingPercent : null, ...(typeof value.observedModel === "string" && ["gemini-neon", "gemini-carbon", "gemini-argon", "gemini-argon-thinking", "gemini-hydrogen", "gemini-flash", "gemini-flash-lite", "gemini-3.1-pro-preview", "gemini-3.1-flash-preview"].includes(value.observedModel) ? { observedModel: value.observedModel } : {}) };
+  return { source: value.source === "official" && value.provider === "google-robin" ? "official" : "unknown", status: ["ok", "missing", "error", "unqueried"].includes(value.status) ? value.status : "unknown", updatedAt: safeTime(value.updatedAt), ...times, lastAttemptAt: safeTime(value.lastAttemptAt), errorCode: SAFE_ERRORS.has(value.errorCode) || value.errorCode === "INVALID_QUOTA_METADATA" ? value.errorCode : null, budgets, refills, usageRows, provider: "google-robin", remainingPercent: budgets.length === 1 ? budgets[0].remainingPercent : null, ...(typeof value.observedModel === "string" && ["gemini-neon", "gemini-carbon", "gemini-argon", "gemini-argon-thinking", "gemini-helium", "gemini-helium-low", "gemini-hydrogen", "gemini-auto", "gemini-flash", "gemini-flash-lite", "gemini-3.1-pro-preview", "gemini-3.1-flash-preview"].includes(value.observedModel) ? { observedModel: value.observedModel === 'gemini-hydrogen' ? 'gemini-helium' : (value.observedModel === 'gemini-helium-low' || value.observedModel === 'gemini-flash-lite') ? 'gemini-auto' : value.observedModel } : {}) };
 }
 export function quotaFailureCode(error) { return SAFE_ERRORS.has(error?.code) ? error.code : "QUOTA_REFRESH_FAILED"; }
+
+export function formatQuotaAuthRejectedGuidance(loginCommand) {
+  return `Google rejected the quota lookup (QUOTA_AUTH_REJECTED). Google Workspace or managed accounts may not expose consumer quota windows, so chat may still work; if sign-in expired or chat also fails, run \`${loginCommand}\` to sign in again.`;
+}
+
+export function formatQuotaResetDisplay(rawTimestamp, nowMs = Date.now()) {
+  if (typeof rawTimestamp !== "string" || !rawTimestamp.trim()) return "";
+  const raw = rawTimestamp.trim();
+  const ms = /^\d{4}-\d{2}-\d{2}T/.test(raw) ? Date.parse(raw) : Number.NaN;
+  if (!Number.isFinite(ms)) return ` (resets: ${raw})`;
+  let localText = raw;
+  try {
+    localText = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(ms));
+  } catch {
+    localText = raw;
+  }
+  const diffMs = ms - nowMs;
+  if (diffMs <= 0) return ` (reset time passed, ${localText})`;
+  if (diffMs < 60_000) return ` (resetting soon, ${localText})`;
+  const totalMins = Math.ceil(diffMs / 60_000);
+  const d = Math.floor(totalMins / 1440);
+  const h = Math.floor((totalMins % 1440) / 60);
+  const m = totalMins % 60;
+  const countdown = d >= 1
+    ? (h > 0 ? `in ${d}d ${h}h` : `in ${d}d`)
+    : h >= 1
+      ? (m > 0 ? `in ${h}h ${m}m` : `in ${h}h`)
+      : `in ${m}m`;
+  return ` (resets ${countdown}, ${localText})`;
+}
+
+/** Extract the earliest future reset/refill timestamp from a decoded GetUsageInfo
+ * or passive quota observation. Prefers exhausted (>=100% used) usage rows when
+ * present, falling back to the earliest future usageRow / budget / refill timestamp.
+ */
+export function extractEarliestQuotaReset(quotaInfo, nowMs = Date.now()) {
+  if (!quotaInfo || typeof quotaInfo !== "object") return null;
+  const parseFuture = (raw) => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    const ms = Date.parse(raw.trim());
+    return Number.isFinite(ms) && ms > nowMs ? { resetAtMs: ms, resetAtIso: new Date(ms).toISOString() } : null;
+  };
+  const rows = sortQuotaUsageRows(quotaInfo.usageRows || []);
+  const exhausted = rows.filter((r) => typeof r?.providerPercent === "number" && Number.isFinite(r.providerPercent) && r.providerPercent >= 100);
+  for (const list of [exhausted, rows]) {
+    let earliest = null;
+    for (const r of list) {
+      const parsed = parseFuture(r?.providerTimestamp);
+      if (parsed && (!earliest || parsed.resetAtMs < earliest.resetAtMs)) earliest = parsed;
+    }
+    if (earliest) return earliest;
+  }
+  let earliest = null;
+  for (const b of Array.isArray(quotaInfo.budgets) ? quotaInfo.budgets : []) {
+    const parsed = parseFuture(b?.refillAt);
+    if (parsed && (!earliest || parsed.resetAtMs < earliest.resetAtMs)) earliest = parsed;
+  }
+  for (const r of Array.isArray(quotaInfo.refills) ? quotaInfo.refills : []) {
+    const parsed = parseFuture(r?.refillAt);
+    if (parsed && (!earliest || parsed.resetAtMs < earliest.resetAtMs)) earliest = parsed;
+  }
+  return earliest;
+}
 
 export function quotaUsageRowRank(row) {
   const label = typeof row?.label === "string"

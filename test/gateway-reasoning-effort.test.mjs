@@ -50,12 +50,12 @@ test("six effort names map explicitly and survive canonical re-normalization on 
     none: 0,
     minimal: 0,
     low: 1,
-    medium: 2,
+    medium: 4,
     high: 2,
     xhigh: 2,
   });
-  for (const api of ["chat", "responses"])
-    for (const model of ["gemini-neon", "gemini-carbon", "gemini-hydrogen", "gemini-flash-lite"])
+  for (const api of ["chat", "responses"]) {
+    for (const model of ["gemini-neon", "gemini-carbon", "gemini-helium"])
       for (const [effort, level] of Object.entries(REASONING_EFFORT_LEVELS)) {
         const canonical = normalize(api, {
           ...input(api),
@@ -75,6 +75,16 @@ test("six effort names map explicitly and survive canonical re-normalization on 
           buildCanonicalPrompt(direct),
         );
       }
+    for (const alias of ["gemini-auto", "gemini-flash-lite", "models/gemini-flash-lite"]) {
+      const canonical = normalize(api, {
+        ...input(api),
+        model: alias,
+        ...effortInput(api, "high"),
+      });
+      assert.equal(canonical.model, "gemini-auto");
+      assert.equal(canonical.thinking_level, null);
+    }
+  }
 });
 test("defaults, legacy no-summary configuration and explicit numeric levels stay unchanged", () => {
   for (const api of ["chat", "responses"]) {
@@ -167,7 +177,7 @@ test("invalid effort names/types, ambiguous controls and unsupported reasoning r
       );
   }
 });
-test("native search permits neon efforts resolving to levels 0, 1, or 2 while keeping thinking_level 4 rejected and native_youtube restricted to level 2", () => {
+test("native search permits neon efforts resolving to synchronous levels 0, 1, 2, or 4 while keeping Deep Think 3 rejected and native_youtube restricted to level 2", () => {
   for (const api of ["chat", "responses"]) {
     for (const [effort, level] of Object.entries(REASONING_EFFORT_LEVELS)) {
       assert.equal(
@@ -179,14 +189,22 @@ test("native search permits neon efforts resolving to levels 0, 1, or 2 while ke
         level,
       );
     }
+    assert.equal(
+      normalize(api, {
+        ...input(api),
+        native_search: true,
+        thinking_level: 4,
+      }).thinking_level,
+      4,
+    );
     assert.throws(
       () =>
         normalize(api, {
           ...input(api),
           native_search: true,
-          thinking_level: 4,
+          thinking_level: 3,
         }),
-      (e) => e.code === "UNSUPPORTED_NATIVE_SEARCH_MODE",
+      (e) => e.code === "NATIVE_DEEP_THINK_UNSUPPORTED",
     );
     const ytInput =
       api === "chat"
@@ -196,11 +214,11 @@ test("native search permits neon efforts resolving to levels 0, 1, or 2 while ke
       normalize(api, {
         ...ytInput,
         native_youtube: true,
-        ...effortInput(api, "medium"),
+        ...effortInput(api, "high"),
       }).thinking_level,
       2,
     );
-    for (const effort of ["none", "minimal", "low"])
+    for (const effort of ["none", "minimal", "low", "medium"])
       assert.throws(
         () =>
           normalize(api, {

@@ -20,7 +20,7 @@ for (const locale of ['en', 'zh-HK']) test(`removed compact settings stay absent
   await page.setViewportSize({ width: 390, height: 844 });
   await login(page); await route(page, 'settings');
   for (const selector of ['#setting-contextCompaction', '#setting-compactionThresholdKiB', '#context-compaction-help', '#compaction-threshold-help']) await expect(page.locator(selector)).toHaveCount(0);
-  await expect(page.locator('#setting-continuation')).toContainText(locale === 'en' ? 'the gateway does not summarize it' : '閘道唔會另做摘要');
+  await expect(page.locator('#setting-continuation')).toContainText(locale === 'en' ? 'the gateway does not summarize it' : '閘道不會另做摘要');
   const field = page.locator('#setting-maxConcurrent'), save = page.locator('#save-settings');
   await expect(field).toHaveValue('8'); await expect(save).toBeDisabled();
   await expect(save).toHaveCSS('background-image', 'none'); await expect(save).toHaveCSS('box-shadow', 'none');

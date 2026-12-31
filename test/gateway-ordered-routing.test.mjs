@@ -621,3 +621,45 @@ test("strict generation 429: usage lookup is bounded by the turn deadline and pr
   assert.equal(f.app.accounts.quotaPending.size, 0);
   assert.equal((await pool.run(req, chosen)).accountId, A);
 });
+
+test("strict order honors the media route's explicit free-tier exclusion without changing ordinary order", async t => {
+  const { pool, accounts } = poolFor(t);
+  const official = nativeTier => ({ source: "official", provider: "google-robin", rpc: "GetUserStatus", status: "ok", nativeTier });
+  accounts.find(a => a.id === A).subscription = official(1);
+  accounts.find(a => a.id === B).subscription = official(2);
+  const mediaReq = { ...req, model: "gemini-hydrogen" };
+  assert.equal((await pool.run(mediaReq, chosen)).accountId, A);
+  assert.equal((await pool.run({ ...mediaReq, excludeConfirmedFree: true }, chosen)).accountId, B);
+  await assert.rejects(pool.run({ ...mediaReq, excludeConfirmedFree: true, preferredAccountId: A }, chosen), { code: "SESSION_ACCOUNT_UNAVAILABLE" });
+});
+
+test("high-resolution image routing respects confirmed tier under strict order", async t => {
+  const { pool, accounts } = poolFor(t);
+  const official = nativeTier => ({ source: "official", provider: "google-robin", rpc: "GetUserStatus", status: "ok", nativeTier });
+  accounts.find(a => a.id === A).subscription = official(4);
+  accounts.find(a => a.id === B).subscription = official(2);
+  const mediaReq = { ...req, model: "gemini-hydrogen", requireConfirmedHighResImageTier: true };
+  assert.equal((await pool.run(mediaReq, chosen)).accountId, B);
+  await assert.rejects(pool.run({ ...mediaReq, preferredAccountId: A }, chosen), { code: "SESSION_ACCOUNT_UNAVAILABLE" });
+});
+
+test("Anthropic and Gemini REST admissions obey strict order and stop on an unavailable primary", async t => {
+  for (const [path, body] of [
+    ["/v1/messages", { model, max_tokens: 256, messages: [{ role: "user", content: "Fixture" }] }],
+    ["/v1beta/models/gemini-neon:generateContent", { contents: [{ role: "user", parts: [{ text: "Fixture" }] }] }],
+  ]) {
+    const f = await fixture({ accountCount: 3, accountOrder: order, queueWaitMs: 0, turns: ["first", "second"] });
+    t.after(f.close);
+    const selected = [];
+    const run = f.app.provider.runTurn.bind(f.app.provider);
+    f.app.provider.runTurn = (account, ...rest) => { selected.push(account); return run(account, ...rest); };
+    const send = () => f.api(path, { method: "POST", body });
+    assert.equal((await send()).status, 200, path);
+    assert.equal((await send()).status, 200, path);
+    assert.deepEqual(selected, [A, A], path);
+    f.store.data.accounts.find(x => x.id === A).status = "auth_error";
+    const rejected = await send();
+    assert.equal(rejected.status, 503, path);
+    assert.deepEqual(selected, [A, A], path);
+  }
+});

@@ -1,16 +1,16 @@
 // Native Gemini main-service terms only. Triggered by a user-initiated OAuth login.
 import crypto from "node:crypto";
 import { parse, lengthDelimited as message, varintField as integer } from "../../native-wire/protobuf.mjs";
-import { GrpcMessageReader, frameGrpcMessage, buildRequestMetadata, GATEWAY_USER_AGENT } from "../../native-wire/robin-current.mjs";
+import { GrpcMessageReader, frameGrpcMessage, buildRequestMetadata } from "../../native-wire/robin-current.mjs";
 import { decodeGrpcMessage, sanitizeUpstreamMessage } from "./native-evidence.mjs";
-import { connectHttp2 } from "./outbound-proxy.mjs";
+import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.mjs";
 export const TERMS_VERSION_RPC = "/assistant.mobile.robin.RobinService/GetTermsOfServiceVersion";
 export const TERMS_ACCEPT_RPC = "/assistant.mobile.robin.RobinService/AcceptTermsOfService";
 const origin = "https://robinfrontend-pa.googleapis.com";
 const fail = (code, status = 502) => Object.assign(new Error(code), { code, status });
 const SAFE = new Set(["TOS_CREDENTIAL_REQUIRED", "TOS_CANCELLED", "TOS_TIMEOUT", "TOS_RATE_LIMITED", "TOS_AUTH_REJECTED", "TOS_HTTP_REJECTED", "TOS_INVALID_STATUS", "TOS_PRECONDITION_REQUIRED", "TOS_UPSTREAM_REJECTED", "TOS_CONNECTION_FAILED", "TOS_STREAM_RESET", "TOS_STREAM_FAILED", "TOS_STREAM_CLOSED_EARLY", "TOS_RESPONSE_TOO_LARGE", "TOS_INVALID_RESPONSE", "TOS_INCOMPLETE_RESPONSE", "TOS_VERSION_MISSING", "TOS_COMPLETION_FAILED"]);
 export const termsFailureCode = error => SAFE.has(error?.code) ? error.code : "TOS_COMPLETION_FAILED";
-export async function termsRpc(accessToken, rpc, payload, { signal, timeoutMs = 10000, connect = connectHttp2 } = {}) {
+export async function termsRpc(accessToken, rpc, payload, { signal, timeoutMs = 10000, connect = connectHttp2, userAgent = resolveOutboundUserAgent() } = {}) {
   if (![TERMS_VERSION_RPC, TERMS_ACCEPT_RPC].includes(rpc) || !Buffer.isBuffer(payload) || payload.length > 4096) throw fail("TOS_INVALID_RESPONSE");
   if (typeof accessToken !== "string" || !accessToken || accessToken.length > 65536 || /\s/.test(accessToken)) throw fail("TOS_CREDENTIAL_REQUIRED", 401);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15000) throw fail("TOS_INVALID_RESPONSE", 400);
@@ -69,7 +69,7 @@ export async function termsRpc(accessToken, rpc, payload, { signal, timeoutMs = 
       client.on("error", () => finish(fail("TOS_CONNECTION_FAILED")));
       try { watchSocket(client.socket); } catch {}
       client.once?.("connect", onConnect);
-      request = client.request({ ":method": "POST", ":path": rpc, authorization: "Bearer " + accessToken, "content-type": "application/grpc", te: "trailers", "grpc-timeout": timeoutMs + "m", "user-agent": GATEWAY_USER_AGENT });
+      request = client.request({ ":method": "POST", ":path": rpc, authorization: "Bearer " + accessToken, "content-type": "application/grpc", te: "trailers", "grpc-timeout": timeoutMs + "m", "user-agent": userAgent });
       request.on("response", status); request.on("trailers", status);
       request.on("data", chunk => {
         if (settled) return; received += chunk.length;
@@ -128,12 +128,13 @@ export async function acceptGoogleMainTerms(accessToken, { signal, timeoutMs, rp
   if (!Number.isSafeInteger(at) || at < 0) throw fail("TOS_INVALID_RESPONSE");
   // The native main-terms builder uses the numeric oneof setter (wire 6),
   // not the old standalone enum (wire 1). Locale is already in metadata.
+  const userAgent = resolveOutboundUserAgent();
   const body = Buffer.concat([
-    message(4, Buffer.from(GATEWAY_USER_AGENT)), integer(5, 21),
+    message(4, Buffer.from(userAgent)), integer(5, 21),
     integer(6, versionNo), message(7, termsMetadata(language)),
     message(10, Buffer.concat([integer(1, seconds), ...(nanos ? [integer(2, nanos)] : [])])),
   ]);
-  const rpcOptions = { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+  const rpcOptions = { signal, ...(timeoutMs !== undefined ? { timeoutMs } : {}), userAgent };
   const accepted = fields(await rpc(accessToken, TERMS_ACCEPT_RPC, body, rpcOptions));
   one(accepted, 1, 2);
   return { status: "accepted", version: versionNo, legacyVersion: versionNo, versionResponseSha256: current.versionResponseSha256, acceptedAt: new Date(at).toISOString() };

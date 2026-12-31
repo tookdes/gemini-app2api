@@ -16,6 +16,7 @@ test('traceMcpRuntimeClosure resolves zero-dependency ESM closure with no child_
   assert.ok(files.includes('extensions/mcp/server.js'));
   assert.ok(files.includes('extensions/mcp/tools.js'));
   assert.ok(files.includes('extensions/mcp/auth.js'));
+  assert.ok(files.includes('extensions/mcp/account-app.js'));
   assert.ok(files.includes('src/native-provider.mjs'));
   assert.equal(files.includes('src/gateway/state.mjs'), false);
   for (const f of files) {

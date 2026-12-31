@@ -2,7 +2,7 @@
 // Codex 0.148.0 ResponseItem uses function_call { namespace?, name, ... }.
 // Internal aliases never appear on the Responses wire. Symbols cannot be supplied
 // by JSON clients and survive canonical-body/result object spreads, not JSON output.
-import { PROMPT_TOOL_LIMITS } from './prompt-tool-schema.mjs';
+import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits } from './prompt-tool-schema.mjs';
 import { plainObject, protocolError } from './tool-protocol.mjs';
 export const RESPONSE_TOOL_IDENTITIES = Symbol('responseToolIdentities');
 const fail = (code, param = null) => { throw protocolError(code, 400, param); };
@@ -15,11 +15,12 @@ const name = value => {
   return value;
 };
 
-export function normalizeResponsesTools(payload) {
+export function normalizeResponsesTools(payload, toolLimits = undefined) {
+  const limits = toolLimits === undefined ? PROMPT_TOOL_LIMITS : resolvePromptToolLimits(toolLimits);
   const source = payload.tools === undefined ? [] : payload.tools;
   if (!Array.isArray(source)) fail('INVALID_TOOL_DECLARATION');
-  if (source.length > PROMPT_TOOL_LIMITS.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
-  if (Buffer.byteLength(JSON.stringify(source)) > PROMPT_TOOL_LIMITS.declarationBytes) fail('TOOL_SIZE_LIMIT', 'tools.bytes');
+  if (source.length > limits.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
+  if (Buffer.byteLength(JSON.stringify(source)) > limits.declarationBytes) fail('TOOL_SIZE_LIMIT', 'tools.bytes');
   const declarations = [], namespaces = new Set(), reserved = new Set(), identities = new Map(), aliases = new Map();
   const add = (tool, namespace, description) => {
     if (!plainObject(tool)) fail('INVALID_TOOL_DECLARATION');
@@ -27,7 +28,7 @@ export function normalizeResponsesTools(payload) {
     keys(tool, ['type', 'name', 'description', 'parameters', 'strict']);
     name(tool.name);
     if (tool.description !== undefined && typeof tool.description !== 'string') fail('INVALID_TOOL_DECLARATION');
-    if (declarations.length >= PROMPT_TOOL_LIMITS.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
+    if (declarations.length >= limits.tools) fail('TOOL_SIZE_LIMIT', 'tools.count');
     declarations.push({ tool, namespace, description });
     if (namespace === undefined) reserved.add(tool.name);
   };

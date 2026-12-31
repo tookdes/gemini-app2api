@@ -3,9 +3,9 @@
  */
 import { lengthDelimited as message, varintField, varint, parse, MAX_MESSAGE_BYTES } from './protobuf.mjs';
 import { TextDecoder } from 'node:util';
+import zlib from 'node:zlib';
 
-export const NATIVE_VERSION = '1.135.1.1291';
-export const GATEWAY_USER_AGENT = 'gemini-app2api/1.0';
+export const NATIVE_VERSION = '1.159.4.1815';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 function text(value) {
   if (typeof value !== 'string') throw new TypeError('Expected string');
@@ -37,11 +37,31 @@ const stringValue = (fields, number) => {
   const value = field(fields, number);
   return value === undefined ? null : utf8.decode(value);
 };
+export const IMAGE_GENERATION_CAPABILITIES = Object.freeze([1, 374, 579]);
+export const MUSIC_GENERATION_CAPABILITIES = Object.freeze([1, 374, 579, 615, 647]);
+export const VIDEO_GENERATION_CAPABILITIES = Object.freeze([
+  1, 346, 363, 374, 418, 429, 430, 435, 455, 529, 550, 579, 591, 639, 641, 667, 705, 732, 738, 822, 824,
+]);
+export const VIDEO_ASPECT_RATIO_COMPANION_IDS = Object.freeze({
+  '16:9': 16,
+  '9:16': 17,
+});
+export const VIDEO_FORMAT_COMPANION_IDS = Object.freeze({
+  mp4: null,
+  gif: 66,
+});
+export const VIDEO_AUTO_MODEL_ID = '8c46e95b1a07cecc';
+export const FEATURE_MODE_MUSIC_GENERATION = 21;
+export const MUSIC_DESKTOP_CAPABILITIES = Object.freeze([362, 373]);
+
 /** Native ROBINRequestMetadata subset. No device IDs or hardware attestation. */
-export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false } = {}) {
+export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false, imageGenerationCapabilities = false, musicGenerationCapabilities = false, videoGenerationCapabilities = false } = {}) {
   if (!Number.isSafeInteger(clientType) || clientType < 0 || clientType > 255) throw new Error('Explicit client type required');
   if (typeof clientFunctionCapabilities !== 'boolean') throw new TypeError('Invalid client-function capabilities');
   if (typeof subscriptionTierCapability !== 'boolean') throw new TypeError('Invalid subscription-tier capability');
+  if (typeof imageGenerationCapabilities !== 'boolean') throw new TypeError('Invalid image-generation capabilities');
+  if (typeof musicGenerationCapabilities !== 'boolean') throw new TypeError('Invalid music-generation capabilities');
+  if (typeof videoGenerationCapabilities !== 'boolean') throw new TypeError('Invalid video-generation capabilities');
   const fields = [];
   if (triggerType !== undefined) {if (!Number.isSafeInteger(triggerType)||triggerType<0)throw new Error('Invalid trigger');fields.push(message(1,varintField(1,triggerType)));}
   if (interfaceLanguageCode !== undefined) fields.push(message(2, string(1, interfaceLanguageCode)));
@@ -49,11 +69,18 @@ export function buildRequestMetadata({ clientType, languageCode, interfaceLangua
   fields.push(varintField(4, clientType));
   if (languageCode !== undefined) fields.push(string(7, languageCode));
   if (uiSource !== undefined) {if (!Number.isSafeInteger(uiSource)||uiSource<0)throw new Error('Invalid UI source');fields.push(varintField(5,uiSource));}
-  // Metadata CapabilityType values (field 6.2), distinct from DesktopInfo capability enum 379.
-  // 529 = ENABLE_USER_SUBSCRIPTION_TIER; 668/669 = CLIENT_TOOLS / ROBIN_OP_CLIENT_FUNCTION_CALL.
+  // Metadata CapabilityType values (field 6.2), distinct from DesktopInfo capability enum (362/373/379).
+  // 1/374/579 = IMAGE_GENERATION / IMAGE_GENERATION_ASPECT_RATIO / IMAGE_GENERATION_GEMPIX2;
+  // 346/429/435/550/705 = VIDEO_GENERATION / VEO3 / GENERIC_ASYNC_HANDLING / INPUT_COMPANIONS / AI_CREDITS;
+  // 529 = ENABLE_USER_SUBSCRIPTION_TIER; 615/647 = KALLO / KALLO_DOWNLOAD_OPTIONS (Lyria music gen);
+  // 668/669 = CLIENT_TOOLS / ROBIN_OP_CLIENT_FUNCTION_CALL.
   const capabilities = [];
-  if (subscriptionTierCapability) capabilities.push(529);
-  if (clientFunctionCapabilities) capabilities.push(668, 669);
+  const pushCap = (cap) => { if (!capabilities.includes(cap)) capabilities.push(cap); };
+  if (imageGenerationCapabilities) for (const cap of IMAGE_GENERATION_CAPABILITIES) pushCap(cap);
+  if (musicGenerationCapabilities) for (const cap of MUSIC_GENERATION_CAPABILITIES) pushCap(cap);
+  if (videoGenerationCapabilities) for (const cap of VIDEO_GENERATION_CAPABILITIES) pushCap(cap);
+  if (subscriptionTierCapability) pushCap(529);
+  if (clientFunctionCapabilities) { pushCap(668); pushCap(669); }
   if (capabilities.length) fields.push(message(6, message(2, Buffer.concat(capabilities.map(varint)))));
   if (clientInstanceId !== undefined) fields.push(string(23, clientInstanceId));
   return Buffer.concat(fields);
@@ -78,13 +105,24 @@ export const NATIVE_ATTACHMENT_EXTENSIONS = Object.freeze({
   'video/webm': 'webm',
   'video/quicktime': 'mov',
   'video/mpeg': 'mpeg',
+  'application/pdf': 'pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'text/csv': 'csv',
+  'application/json': 'json',
+  'text/html': 'html',
+  'application/xml': 'xml',
+  'text/xml': 'xml',
 });
 export function attachmentKindForMime(mimeType) {
   if (typeof mimeType !== 'string' || !Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) return null;
   if (mimeType.startsWith('image/')) return 'image';
   if (mimeType.startsWith('audio/')) return 'audio';
   if (mimeType.startsWith('video/')) return 'video';
-  return null;
+  return 'document';
 }
 function imageAttachments(images) {
   if (!Array.isArray(images) || images.length > MAX_NATIVE_IMAGE_ATTACHMENTS) throw new TypeError('Invalid native images');
@@ -94,7 +132,9 @@ function imageAttachments(images) {
     const kind = attachmentKindForMime(mimeType);
     const id = image?.blobId;
     if (!extension || !kind || Object.hasOwn(image, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s|[\x00-\x1f\x7f]/u.test(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
-    const blob = Buffer.concat([string(1, id), varintField(2, 1), string(3, mimeType), varintField(4, 1)]);
+    // Verified UserQueryAttachment.Blob.FileType: FILE_TYPE_PDF/XLSX = 11, FILE_TYPE_IMAGE/DEFAULT = 1.
+    const fileType = mimeType === 'application/pdf' || mimeType === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ? 11 : 1;
+    const blob = Buffer.concat([string(1, id), varintField(2, fileType), string(3, mimeType), varintField(4, 1)]);
     return message(3, Buffer.concat([message(1, blob), string(2, `${kind}-${index + 1}.${extension}`)]));
   });
 }
@@ -103,11 +143,35 @@ function imageAttachments(images) {
  * Model IDs and mode numbers are passed explicitly by caller policy.
  * Built-in tools, overage credits and smart model selection default off.
  */
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true } = {}) {
+export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4' } = {}) {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
   if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
-  const fields = [message(1, Buffer.concat([string(1, userText), ...imageAttachments(images)]))];
-  if (modelId !== undefined) fields.push(message(3, string(2, modelId)));
+  if (typeof generateMessageTree !== 'boolean') throw new TypeError('Invalid generate message tree flag');
+  if (typeof musicGeneration !== 'boolean') throw new TypeError('Invalid music generation flag');
+  if (typeof videoGeneration !== 'boolean') throw new TypeError('Invalid video generation flag');
+  if (musicGeneration && videoGeneration) throw new Error('Cannot enable both musicGeneration and videoGeneration');
+  let videoCompanionIds = null;
+  if (videoGeneration) {
+    if (!Object.hasOwn(VIDEO_ASPECT_RATIO_COMPANION_IDS, videoAspectRatio)) {
+      throw new RangeError(`Unsupported video aspect ratio: ${videoAspectRatio}`);
+    }
+    if (!Object.hasOwn(VIDEO_FORMAT_COMPANION_IDS, videoFormat)) {
+      throw new RangeError(`Unsupported video format: ${videoFormat}`);
+    }
+    videoCompanionIds = [VIDEO_ASPECT_RATIO_COMPANION_IDS[videoAspectRatio]];
+    const formatCompanionId = VIDEO_FORMAT_COMPANION_IDS[videoFormat];
+    if (formatCompanionId !== null) videoCompanionIds.push(formatCompanionId);
+  }
+  const queryParts = [string(1, userText), ...imageAttachments(images)];
+  // Query.user_query_attached_context (5) -> media_gen_context (5) -> music_gen (3) or video_gen (1) + source (11=3)
+  if (musicGeneration) {
+    queryParts.push(message(5, message(5, message(3, Buffer.alloc(0)))));
+  } else if (videoGeneration) {
+    queryParts.push(message(5, message(5, Buffer.concat([message(1, Buffer.alloc(0)), varintField(11, 3)]))));
+  }
+  const fields = [message(1, Buffer.concat(queryParts))];
+  const effectiveModelId = modelId !== undefined ? modelId : (videoGeneration ? VIDEO_AUTO_MODEL_ID : undefined);
+  if (effectiveModelId !== undefined) fields.push(message(3, string(2, effectiveModelId)));
   if (identifiers !== undefined) {
     const ids = [];
     for (const [name, number] of [['conversationId', 1], ['parentRequestId', 2], ['parentResponseId', 3]]) {
@@ -116,15 +180,126 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
     fields.push(message(4, Buffer.concat(ids)));
   }
   fields.push(varintField(5, 1));
+  if (generateMessageTree) fields.push(message(8, varintField(1, 1)));
   if (clientMetadata !== undefined) fields.push(message(13, buildRequestMetadata(clientMetadata)));
   fields.push(varintField(15, disableNativeTools ? 1 : 0));
+  if (videoGeneration) {
+    // Verified mobile Veo wire contract: requested_bard_mode (17)=2, robin_mode (18)=1 (CLASSIC),
+    // client_input_companion_selection (35)={1: [16|17]} (Landscape/Portrait), intentionally omitting field 26.
+    fields.push(varintField(17, 2), varintField(18, 1));
+  }
+  if (musicGeneration) fields.push(varintField(26, FEATURE_MODE_MUSIC_GENERATION));
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
+  if (videoCompanionIds !== null) fields.push(message(35, message(1, Buffer.concat(videoCompanionIds.map(varint)))));
+  // Request-scoped protection, independent of temporary chat, tools and account preferences.
+  fields.push(varintField(39, 1)); // isPersonalContextDisabled
   if (includePolicyFlags) fields.push(varintField(55, 0), varintField(56, smartModelSelection ? 1 : 0));
   const output = Buffer.concat(fields);
   if (output.length > MAX_MESSAGE_BYTES) throw new RangeError('Message exceeds budget');
   return output;
+}
+
+const MAX_THOUGHT_SUMMARY_BYTES = 16384;
+// Gemini 4 Neon emits non-tool thought-summary entries on field 6/8 when answering
+// without invoking a tool: strictly { 1: <utf8 text>, 6: { 1: <identical utf8 text> } }
+// with no field-2 ToolInvocation. Recognize only that exact benign shape where supported.
+function isThoughtSummaryStatus(statusFields) {
+  if (statusFields.length !== 2) return false;
+  const label = statusFields.find((field) => field.number === 1 && field.wire === 2);
+  const wrapper = statusFields.find((field) => field.number === 6 && field.wire === 2);
+  if (
+    !label ||
+    label.payload.length === 0 ||
+    label.payload.length > MAX_THOUGHT_SUMMARY_BYTES ||
+    !wrapper || wrapper.payload.length > label.payload.length + 16
+  ) {
+    return false;
+  }
+  try {
+    const text = utf8.decode(label.payload);
+    if (
+      !text.trim() ||
+      !Buffer.from(text, "utf8").equals(label.payload) ||
+      /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/u.test(text) ||
+      !/[^\s\p{Cf}]/u.test(text)
+    ) {
+      return false;
+    }
+    const wrapped = parse(wrapper.payload);
+    return (
+      wrapped.length === 1 &&
+      wrapped[0].number === 1 &&
+      wrapped[0].wire === 2 &&
+      wrapped[0].payload.equals(label.payload)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// ClientGenerateResponse uses 6/8. SavedGenerateResponse (Veo polling) uses repeated 5/6.
+// No permission is inferred from the requested model, mode or a human-readable label.
+const VIDEO_TOOL_IDS = new Set(['video_generation', 'veo', 'veo_tool', 'generate_video']);
+function expectedInvocation(mode, toolId, final, { allowDataAnalysis = false } = {}) {
+  switch (mode) {
+    case 'google': return toolId === 'google' || (allowDataAnalysis && toolId === 'data_analysis_tool');
+    case 'youtube_tool': return toolId === mode;
+    case 'video_generation': return VIDEO_TOOL_IDS.has(toolId);
+    case 'music_generation': return toolId === 'music_gen';
+    // Nano Banana 3 reports data_analysis_tool progress, not a final invocation.
+    // A validated generated image is still required; never accept a final analysis call.
+    case 'image_generation': return !final && toolId === 'data_analysis_tool';
+    default: return false;
+  }
+}
+export const MAX_NATIVE_TOOL_STATUS_REPORTS = 256;
+export function inspectNativeToolReports(fields, mode = null, remaining = MAX_NATIVE_TOOL_STATUS_REPORTS, { saved = false, hasImage = false, allowDataAnalysis = false } = {}) {
+  const progressField = saved ? 5 : 6, finalField = saved ? 6 : 8;
+  const events = [];
+  let count = 0, unexpected = 0, unexpectedToolInvocations = 0;
+  const invalid = () => { throw Object.assign(new Error(), { code: 'INVALID_NATIVE_RESPONSE' }); };
+  const unique = (list, n, wire = 2) => {
+    const matches = list.filter(f => f.number === n);
+    if (matches.length > 1 || (matches.length && matches[0].wire !== wire)) invalid();
+    return matches[0];
+  };
+  if (!saved) unique(fields, progressField);
+  for (const status of fields) {
+    if (status.number !== progressField && status.number !== finalField) continue;
+    if (++count > remaining) throw Object.assign(new Error(), { code: 'NATIVE_TOOL_STATUS_LIMIT' });
+    if (status.wire !== 2) invalid();
+    const final = status.number === finalField;
+    const parts = parse(status.payload);
+    const mutation = unique(parts, 4, 0); // LAMDAStatusUpdateResponse.mutatingOpStarted
+    if (mutation && (mutation.payload.length !== 1 || mutation.payload[0] !== 0)) {
+      unexpected++;
+      if (mutation.payload.length === 1 && mutation.payload[0] === 1) unexpectedToolInvocations++;
+    }
+    const invocation = unique(parts, 2);
+    if (!invocation) {
+      // Nano Banana 3 ends its asset frame with an empty text marker (8.1).
+      // No tool identity or other status field can be hidden in this exact shape.
+      const imageEnd = mode === 'image_generation' && hasImage && parts.length === 1 &&
+        parts[0].number === 1 && parts[0].wire === 2 && parts[0].payload.length === 0;
+      if (final && !imageEnd && (mode === 'youtube_tool' || !isThoughtSummaryStatus(parts))) unexpected++;
+      continue;
+    }
+    const tool = parse(invocation.payload), id = unique(tool, 1), state = unique(tool, 3, 0);
+    if (id?.payload.length > 128) invalid();
+    const toolId = id ? utf8.decode(id.payload) : null;
+    const validToolId = Boolean(toolId && Buffer.from(toolId, 'utf8').equals(id.payload));
+    if (!validToolId || !expectedInvocation(mode, toolId, final, { allowDataAnalysis })) {
+      unexpected++;
+      if (validToolId) unexpectedToolInvocations++;
+      continue;
+    }
+    const stateEnum = state ? scalar(tool, 3) : null;
+    if (state && (!Number.isSafeInteger(stateEnum) || stateEnum > 0x7fffffff)) invalid();
+    events.push({ channel: final ? 'finalToolInvocations' : 'statusUpdate', toolId, stateEnum });
+  }
+  return { count, unexpected, unexpectedToolInvocations, events };
 }
 
 /** Decode already-parsed ClientGenerateResponse fields (single-pass helper). */
@@ -179,12 +354,15 @@ export function frameGrpcMessage(bytes) {
 
 /** Portable streaming frame reader. No network, token, App or IPC dependencies. */
 export class GrpcMessageReader {
-  constructor({ maxBytes = MAX_MESSAGE_BYTES } = {}) {
+  constructor({ maxBytes = MAX_MESSAGE_BYTES, maxDecodedBytes = maxBytes } = {}) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_MESSAGE_BYTES) throw new RangeError('Invalid frame budget');
+    if (!Number.isSafeInteger(maxDecodedBytes) || maxDecodedBytes < 1 || maxDecodedBytes > MAX_MESSAGE_BYTES) throw new RangeError('Invalid decoded frame budget');
     this.maxBytes = maxBytes;
+    this.maxDecodedBytes = maxDecodedBytes;
     this.header = Buffer.allocUnsafe(5);
     this.headerBytes = 0;
     this.expectedLength = null;
+    this.expectedCompressed = false;
     this.payloadChunks = [];
     this.payloadBytes = 0;
     this.closed = false;
@@ -193,6 +371,12 @@ export class GrpcMessageReader {
     if (this.closed) throw new Error('Reader already closed');
     if (!Buffer.isBuffer(bytes)) throw new TypeError('Expected Buffer');
     const frames = [];
+    let decodedBytes = 0;
+    const decode = payload => {
+      const out = this.#decodeFrame(payload, this.maxDecodedBytes - decodedBytes);
+      if (this.expectedCompressed) decodedBytes += out.length;
+      return out;
+    };
     let offset = 0;
     while (offset < bytes.length) {
       if (this.expectedLength === null) {
@@ -201,12 +385,15 @@ export class GrpcMessageReader {
         this.headerBytes += take;
         offset += take;
         if (this.headerBytes < 5) continue;
-        if (this.header[0] !== 0) throw new Error('Compressed gRPC messages not supported');
+        const flag = this.header[0];
+        if (flag !== 0 && flag !== 1) throw new Error('Invalid gRPC frame flag');
+        this.expectedCompressed = flag === 1;
         const length = this.header.readUInt32BE(1);
         if (length > this.maxBytes) throw new RangeError('gRPC frame exceeds budget');
         if (length === 0) {
-          frames.push(Buffer.alloc(0));
+          frames.push(decode(Buffer.alloc(0)));
           this.headerBytes = 0;
+          this.expectedCompressed = false;
           continue;
         }
         this.expectedLength = length;
@@ -219,22 +406,31 @@ export class GrpcMessageReader {
       this.payloadBytes += take;
       const owned = Buffer.from(slice);
       if (this.payloadChunks.length === 0 && this.payloadBytes === this.expectedLength) {
-        frames.push(owned);
+        frames.push(decode(owned));
         this.headerBytes = 0;
         this.expectedLength = null;
+        this.expectedCompressed = false;
         this.payloadBytes = 0;
         continue;
       }
       this.payloadChunks.push(owned);
       if (this.payloadBytes === this.expectedLength) {
-        frames.push(Buffer.concat(this.payloadChunks, this.expectedLength));
+        frames.push(decode(Buffer.concat(this.payloadChunks, this.expectedLength)));
         this.headerBytes = 0;
         this.expectedLength = null;
+        this.expectedCompressed = false;
         this.payloadChunks = [];
         this.payloadBytes = 0;
       }
     }
     return frames;
+  }
+  /** gzip-compressed gRPC message payloads stay bounded per frame and per push() output budget. */
+  #decodeFrame(payload, remainingBytes) {
+    if (!this.expectedCompressed) return payload;
+    if (payload.length === 0) throw new Error('Compressed gRPC frame is empty');
+    if (remainingBytes < 1) throw new RangeError('gRPC decoded frame budget exceeded');
+    return zlib.gunzipSync(payload, { maxOutputLength: remainingBytes });
   }
   finish() {
     this.closed = true;

@@ -37,11 +37,15 @@ test('URL and IP checks block local, metadata, reserved, mapped and alternate nu
 });
 
 test('public download pins DNS, validates bytes and sends only fixed noncredential headers', async t => {
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  process.env.GEMINI_USER_AGENT = 'custom-google-only/9.9';
+  t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
   const h = await harness(t, imageResponse);
   const images = await downloadRemoteImages([{ url: remote }], {}, h);
   assert.deepEqual(images, [decodeImageBytes(PNG, 'image/png')]);
   assert.equal(h.seen.length, 1); assert.equal(h.seen[0].url, remote);
   assert.deepEqual(Object.keys(h.seen[0].options.headers).sort(), ['accept', 'accept-encoding', 'user-agent']);
+  assert.equal(h.seen[0].options.headers['user-agent'], 'node', 'third-party image download must stay isolated from GEMINI_USER_AGENT');
   assert.equal(h.seen[0].options.agent, false); assert.equal(JSON.stringify(images).includes('signature'), false);
 });
 

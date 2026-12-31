@@ -8,7 +8,7 @@ import { root, checkFiles } from './release-files.mjs';
 import { buildPiPackage, ALLOWED_PI_RUNTIME_FILES, PI_DOC_FILES } from './build-pi-package.mjs';
 import { scanEcmaModule } from './js-module-scanner.mjs';
 
-const MAX_UNPACKED_BYTES = 500 * 1024;
+export const MAX_UNPACKED_BYTES = 768 * 1024;
 
 export async function verifyPiPackageStaging({
   baseRoot = root,
@@ -202,8 +202,10 @@ export async function verifyPiPackageStaging({
         '});',
         'assert.equal(providers.length, 1);',
         'assert.equal(providers[0].id, "gemini-app");',
-        'assert.equal(providers[0].models.length, 5);',
-        'assert.deepEqual(commands.map((c) => c.name), ["gemini-quota"]);',
+        'assert.equal(providers[0].models.length, 4);',
+        'assert.deepEqual(commands.map((c) => c.name), ["gemini-quota", "gemini-thoughts", "gemini-history", "gemini-clear-chats"]);',
+        'assert.equal(typeof commands.find(c => c.name === "gemini-history").spec.handler, "function");',
+        'assert.equal(typeof commands.find(c => c.name === "gemini-clear-chats").spec.handler, "function");',
       ].join('\n');
 
       const guardPath = path.join(baseRoot, 'scripts', 'offline-contract-network-guard.mjs');
@@ -294,8 +296,7 @@ export async function verifyPiPackageStaging({
         );
         assert.match(cliResult.stdout, /gemini-neon/);
         assert.match(cliResult.stdout, /gemini-carbon/);
-        assert.match(cliResult.stdout, /gemini-hydrogen/);
-        assert.match(cliResult.stdout, /gemini-flash-lite/);
+        assert.match(cliResult.stdout, /gemini-helium/);
         assert.match(cliResult.stdout, /gemini-auto/);
         cliSmoke = 'passed';
       }

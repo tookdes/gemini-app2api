@@ -15,10 +15,10 @@ export function measurePromptImagePayload(body) {
       if (!part || typeof part !== 'object') continue;
       if (part.type === 'image_url' && typeof part.image_url?.url === 'string') {
         imageCount++;
-        imageUrlChars += part.image_url.url.length;
+        imageUrlChars += Buffer.byteLength(part.image_url.url, 'utf8');
       } else if (part.type === 'input_image' && typeof part.image_url === 'string') {
         imageCount++;
-        imageUrlChars += part.image_url.length;
+        imageUrlChars += Buffer.byteLength(part.image_url, 'utf8');
       }
     }
   };
@@ -29,7 +29,7 @@ export function measurePromptImagePayload(body) {
     for (const item of body.input) {
       if (item?.type === 'input_image' && typeof item.image_url === 'string') {
         imageCount++;
-        imageUrlChars += item.image_url.length;
+        imageUrlChars += Buffer.byteLength(item.image_url, 'utf8');
       } else {
         scanParts(item?.content);
         scanParts(item?.output);
@@ -39,14 +39,20 @@ export function measurePromptImagePayload(body) {
   return { imageCount, imageUrlChars };
 }
 
-export function estimateUsage({ promptChars = 0, imageCount = 0, outputBytes = 0, cachedPromptChars = 0 } = {}) {
+export function estimateUsage({ promptChars = 0, imageCount = 0, outputBytes = 0, cachedPromptChars = 0, cachedImageCount = 0 } = {}) {
   const safePrompt = Number.isFinite(promptChars) && promptChars > 0 ? promptChars : 0;
   const safeImages = Number.isInteger(imageCount) && imageCount > 0 ? imageCount : 0;
   const safeOutput = Number.isFinite(outputBytes) && outputBytes > 0 ? outputBytes : 0;
   const safeCached = Number.isFinite(cachedPromptChars) && cachedPromptChars > 0 ? cachedPromptChars : 0;
+  const safeCachedImages = Number.isInteger(cachedImageCount) && cachedImageCount > 0
+    ? Math.min(safeImages, cachedImageCount)
+    : 0;
   const prompt = Math.ceil(safePrompt / CHARS_PER_TOKEN) + safeImages * TOKENS_PER_IMAGE;
   const completion = Math.ceil(safeOutput / CHARS_PER_TOKEN);
-  const cachedTokens = safeCached > 0 ? Math.min(prompt, Math.floor(safeCached / CHARS_PER_TOKEN)) : 0;
+  const rawCachedTokens =
+    (safeCached > 0 ? Math.floor(safeCached / CHARS_PER_TOKEN) : 0) +
+    safeCachedImages * TOKENS_PER_IMAGE;
+  const cachedTokens = rawCachedTokens > 0 ? Math.min(prompt, rawCachedTokens) : 0;
   return {
     prompt_tokens: prompt,
     completion_tokens: completion,

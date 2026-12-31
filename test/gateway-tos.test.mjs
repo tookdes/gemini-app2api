@@ -7,6 +7,9 @@ import { frameGrpcMessage } from '../native-wire/robin-current.mjs';
 import { acceptGoogleMainTerms, termsRpc, TERMS_VERSION_RPC, TERMS_ACCEPT_RPC } from '../src/gateway/terms.mjs';
 
 test('explicit OAuth consent accepts only returned main terms; failure/cancel retain login without generation or touching other accounts', async t => {
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  delete process.env.GEMINI_USER_AGENT;
+  t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
   const calls = []; let rejectAccept = false, holdVersion = false, omitNumericVersion = false;
   const connect = origin => {
     assert.equal(origin, 'https://robinfrontend-pa.googleapis.com');
@@ -47,7 +50,7 @@ test('explicit OAuth consent accepts only returned main terms; failure/cancel re
   assert.equal(calls[1].fields.find(f => f.number === 5).payload[0], 21);
   assert.equal(calls[1].fields.find(f => f.number === 6).payload[0], 25);
   assert.equal(calls[1].fields.some(f => f.number === 1), false);
-  assert.equal(calls[1].fields.find(f => f.number === 4).payload.toString(), 'gemini-app2api/1.0');
+  assert.equal(calls[1].fields.find(f => f.number === 4).payload.toString(), 'node');
   const added = f.store.data.accounts[1]; assert.equal(added.terms.status, 'accepted'); assert.equal(added.terms.version, 25);
   assert.equal(f.app.accounts.list()[1].authenticationStatus, 'signed_in');
   assert.ok(Object.values(f.app.accounts.list()[1].modelStates).every(s => s.state === 'unverified'));
@@ -137,4 +140,21 @@ test('termsRpc distinguishes underlying socket early close (TOS_STREAM_CLOSED_EA
       return true;
     },
   );
+});
+
+test('acceptGoogleMainTerms sends consistent GEMINI_USER_AGENT override in both HTTP/2 header and protobuf field 4 (#37)', async t => {
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  process.env.GEMINI_USER_AGENT = 'ops-tos-client/1.5';
+  t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
+  const seen = [];
+  const res = await acceptGoogleMainTerms('synthetic-token', {
+    rpc: async (_tok, rpcPath, payload, opts) => {
+      seen.push({ rpcPath, fields: parse(payload), userAgent: opts?.userAgent });
+      return rpcPath === TERMS_VERSION_RPC ? Buffer.concat([integer(1, 2), integer(2, 9)]) : Buffer.alloc(0);
+    },
+  });
+  assert.equal(res.status, 'accepted');
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].userAgent, 'ops-tos-client/1.5');
+  assert.equal(seen[1].fields.find(f => f.number === 4).payload.toString('utf8'), 'ops-tos-client/1.5');
 });

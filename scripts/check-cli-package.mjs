@@ -79,11 +79,11 @@ export async function verifyCliPackageStaging({ baseRoot } = {}) {
     assert.equal(parsedModels.mode, 'oauth');
     const neon = parsedModels.models.find((m) => m.id === 'gemini-neon');
     const auto = parsedModels.models.find((m) => m.id === 'gemini-auto');
-    assert.equal(neon?.contextWindow, 512000);
+    assert.equal(neon?.contextWindow, 256000);
     assert.equal(neon?.maxOutputTokens, 16384);
     assert.equal(neon?.thinking, true);
     const carbon = parsedModels.models.find((m) => m.id === 'gemini-carbon');
-    assert.equal(carbon?.contextWindow, 512000);
+    assert.equal(carbon?.contextWindow, 256000);
     assert.equal(carbon?.maxOutputTokens, 16384);
     assert.equal(carbon?.thinking, true);
     assert.equal(carbon?.default, false);

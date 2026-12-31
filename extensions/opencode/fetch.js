@@ -2,120 +2,76 @@ import crypto from 'node:crypto';
 import { NativeDirectProvider } from '../../src/native-provider.mjs';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.mjs';
 import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
-import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
-import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
-import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.mjs';
-import { toChatAnnotations } from '../../src/openai-contract.mjs';
-import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
+import {
+  automaticRecoveryKind as defaultAutomaticRecoveryKind,
+  maxAutomaticRecoveryRetries,
+  resolveMaxRecoveryRetriesEnv,
+} from '../../src/gateway/automatic-recovery.mjs';
+import {
+  PLUGIN_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+  continuationProviderOptions,
+  createContinuationTurn,
+} from '../../src/gateway/continuation-turn.mjs';
+import { measurePromptImagePayload } from '../../src/openai-usage.mjs';
+import {
+  CANONICAL_PROMPT_CHARS,
+  freeTierEffectiveModel,
+  ignoresThinkingInput,
+  normalizeChatRequest,
+  resolveDefaultThinkingLevelEnv,
+} from '../../src/openai-contract.mjs';
 import { normalizeOpenCodeModelId } from './models.js';
+import { normalizeMediaParts } from './media.js';
+import {
+  applyReasoningEffortInput,
+  buildJsonCompletionResponse,
+  getRequestHeader,
+  getRequestSignal,
+  getRequestUrl,
+  jsonErrorResponse,
+  measurePromptChars,
+  readRequestJson,
+  resolveQuotaRetryAfterSeconds,
+} from './fetch-http.js';
+import {
+  clearAllGeminiConversations,
+  createOpenCodeAutoCleanup,
+  resolveOpenCodeAutoDeleteConversations,
+} from './fetch-cleanup.js';
+import {
+  DEFAULT_SSE_HIGH_WATER_BYTES,
+  DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  DEFAULT_SSE_PREFIX_BUFFER_BYTES,
+  MAX_SSE_PREFIX_BUFFER_BYTES,
+  OPENCODE_SSE_PREFIX_BUFFER_BYTES_ENV,
+  KEEPALIVE_INTERVAL_MS,
+  parseOpenCodeSsePrefixBufferBytes,
+  resolveOpenCodeSsePrefixBufferBytes,
+  createOpenCodeSseResponse,
+} from './fetch-sse.js';
 
-const KEEPALIVE_INTERVAL_MS = 15_000;
-const DEFAULT_TIMEOUT_MS = 300_000;
-const DEFAULT_SSE_HIGH_WATER_BYTES = 256 * 1024;
-const DEFAULT_SSE_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_OPENCODE_TIMEOUT_MS = 300_000;
+const DEFAULT_TIMEOUT_MS = DEFAULT_OPENCODE_TIMEOUT_MS;
 
-const NON_RETRYABLE_ERROR_CODES = new Set([
-  'NATIVE_PRECONDITION_REQUIRED',
-  'MODEL_DOWNGRADE_REJECTED',
-  'NATIVE_RESPONSE_REFUSED',
-  'NATIVE_ASYNC_RESPONSE_UNSUPPORTED',
-  'NATIVE_DEEP_THINK_UNSUPPORTED',
-  'OAUTH_LOGGED_OUT',
-  'OAUTH_REFRESH_FAILED',
-  'OAUTH_ACCOUNT_CHANGED',
-]);
-
-function jsonErrorResponse(error) {
-  const code = typeof error?.code === 'string' && error.code ? error.code : 'UPSTREAM_ERROR';
-  // Standalone OpenCode bridge maps deterministic precondition failures to 412 so AI SDK does not
-  // waste retries on 5xx; shared gateway /v1/* keeps its documented 502 contract unchanged.
-  const status = code === 'NATIVE_PRECONDITION_REQUIRED'
-    ? 412
-    : Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
-      ? error.status
-      : code === 'NATIVE_PERMISSION_OR_AUTH' ||
-          code === 'OAUTH_REFRESH_FAILED' ||
-          code === 'OAUTH_LOGGED_OUT' ||
-          code === 'OAUTH_ACCOUNT_CHANGED'
-        ? 401
-        : code === 'NATIVE_QUOTA_EXHAUSTED' || code === 'NATIVE_QUOTA_INSUFFICIENT'
-          ? 429
-          : 502;
-  const type = status === 429
-    ? 'rate_limit_error'
-    : status === 401 || status === 403
-      ? 'authentication_error'
-      : status >= 500
-        ? 'server_error'
-        : 'invalid_request_error';
-  const upstreamMessage = extractSafeUpstreamMessage(error, { singleLine: true });
-  const message = code === 'NATIVE_PRECONDITION_REQUIRED'
-    ? `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, restart OpenCode with GEMINI_OPENCODE_ACCEPT_TERMS=1 and run /connect again.`
-    : upstreamMessage
-      ? `${code} (upstream: ${upstreamMessage})`
-      : error?.message || code;
-  const headers = { 'content-type': 'application/json' };
-  if (status === 413 || NON_RETRYABLE_ERROR_CODES.has(code)) {
-    headers['x-should-retry'] = 'false';
-  }
-  return new Response(
-    JSON.stringify({
-      error: {
-        message,
-        type,
-        code,
-        param: error?.param ?? null,
-      },
-    }),
-    {
-      status,
-      headers,
-    },
-  );
-}
-
-function measurePromptChars(payload) {
-  if (!Array.isArray(payload?.messages)) return 0;
-  let total = 0;
-  for (const m of payload.messages) {
-    if (typeof m?.content === 'string') total += m.content.length;
-    else if (Array.isArray(m?.content)) {
-      for (const p of m.content) {
-        if (typeof p?.text === 'string') total += p.text.length;
-      }
-    }
-    if (Array.isArray(m?.tool_calls)) {
-      total += JSON.stringify(m.tool_calls).length;
-    }
-  }
-  if (Array.isArray(payload?.tools) && payload.tools.length) {
-    total += JSON.stringify(payload.tools).length;
-  }
-  return total;
-}
-
-async function readRequestJson(input, init) {
-  if (typeof init?.body === 'string') return JSON.parse(init.body);
-  if (init?.body instanceof Uint8Array) return JSON.parse(Buffer.from(init.body).toString('utf8'));
-  if (init?.body instanceof ArrayBuffer) return JSON.parse(Buffer.from(init.body).toString('utf8'));
-  if (input instanceof Request) return await input.clone().json();
-  throw Object.assign(new Error('Expected JSON request body'), { code: 'INVALID_JSON', status: 400 });
-}
-
-function getRequestUrl(input) {
-  if (typeof input === 'string') return input;
-  if (input instanceof URL) return input.href;
-  if (input && typeof input.url === 'string') return input.url;
-  return '';
-}
-
-function getRequestSignal(input, init) {
-  return init?.signal ?? (input instanceof Request ? input.signal : undefined);
-}
+export {
+  DEFAULT_SSE_PREFIX_BUFFER_BYTES,
+  MAX_SSE_PREFIX_BUFFER_BYTES,
+  OPENCODE_SSE_PREFIX_BUFFER_BYTES_ENV,
+  parseOpenCodeSsePrefixBufferBytes,
+  resolveOpenCodeSsePrefixBufferBytes,
+  resolveOpenCodeAutoDeleteConversations,
+  createOpenCodeAutoCleanup,
+  clearAllGeminiConversations,
+};
 
 export function createOpenCodeFetch({
   resolveAccessToken,
   getSubscriptionTier = () => 'unknown',
+  getAccountEpoch = null,
+  getActiveRuntime = null,
+  getClientInstanceId = null,
+  getCachedUsage = null,
+  now = Date.now,
   openTurn = defaultOpenDirectTurn,
   uploadImages,
   automaticRecoveryKind = defaultAutomaticRecoveryKind,
@@ -124,25 +80,149 @@ export function createOpenCodeFetch({
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
   sseHighWaterBytes = DEFAULT_SSE_HIGH_WATER_BYTES,
   sseMaxBufferedBytes = DEFAULT_SSE_MAX_BUFFERED_BYTES,
+  ssePrefixBufferBytes = undefined,
+  streamThoughts = false,
+  prefixCache = true,
+  defaultReasoningEffort = undefined,
+  maxRecoveryRetries = undefined,
+  continuationCache: providedContinuationCache = null,
+  blobCache: providedBlobCache = null,
+  autoDeleteConversations = undefined,
+  deleteConversation = undefined,
+  autoCleanup: providedAutoCleanup = null,
+  env = process.env,
 } = {}) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
   }
-  const blobCache = createImageBlobCache();
+  const blobCache = providedBlobCache || createImageBlobCache();
+  const effectiveOpenTurn =
+    openTurn === defaultOpenDirectTurn
+      ? (token, turnOpts) => defaultOpenDirectTurn(token, turnOpts, { env })
+      : openTurn;
+  const prefixCacheEnabled = Boolean(prefixCache);
+  const effectiveDefaultThinkingLevel = resolveDefaultThinkingLevelEnv(env, defaultReasoningEffort);
+  const effectiveMaxRecoveryRetries = resolveMaxRecoveryRetriesEnv(env, maxRecoveryRetries);
+  const effectiveSsePrefixBufferBytes = resolveOpenCodeSsePrefixBufferBytes(env, ssePrefixBufferBytes);
+  let continuationCache = providedContinuationCache;
+  const managedCleanup = providedAutoCleanup
+    ? null
+    : createOpenCodeAutoCleanup({
+        env,
+        autoDeleteConversations,
+        openTurn,
+        deleteConversation,
+        getContinuationCache: () => continuationCache,
+      });
+  const autoCleanup = providedAutoCleanup || managedCleanup.autoCleanup;
+  if (prefixCacheEnabled && !continuationCache) {
+    continuationCache = managedCleanup.createContinuationCache();
+  }
+  const tokenHmacSecret = crypto.randomBytes(32);
+  let lastEpochOwner = null;
 
-  async function runWithRetry({ rawBody, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved }) {
+  const makeSweepTokenGetter = (credSnap) => (targetAccountId) => {
+    if (!credSnap || targetAccountId !== credSnap.owner) return null;
+    if (credSnap.runtime && !credSnap.runtime.isActive()) return null;
+    if (typeof credSnap.isCurrent === 'function' && !credSnap.isCurrent()) return null;
+    return credSnap.token || null;
+  };
+
+  const reconcileObservedConversations = (observedConversations, credSnap) => {
+    if (!credSnap) return;
+    const rt = credSnap.runtime || null;
+    if (rt && !rt.isActive()) return;
+    if (typeof credSnap.isCurrent === 'function' && !credSnap.isCurrent()) return;
+    const targetCache = rt ? rt.continuationCache : continuationCache;
+    const targetCleanup = rt ? rt.autoCleanup : autoCleanup;
+    for (const convId of observedConversations) {
+      if (targetCache?.hasActiveConversation(credSnap.owner, convId)) {
+        targetCleanup.remove(credSnap.owner, convId);
+      } else {
+        targetCleanup.enqueue(credSnap.owner, convId);
+      }
+    }
+    void targetCleanup.triggerSweep({ getAccessToken: makeSweepTokenGetter(credSnap) });
+  };
+
+  const clearPrefixCache = (accountId = null) => {
+    const dynamicRt = typeof getActiveRuntime === 'function' ? getActiveRuntime() : null;
+    if (dynamicRt) {
+      return dynamicRt.clearPrefixCache(accountId);
+    }
+    if (managedCleanup) {
+      return managedCleanup.clearPrefixCache(accountId);
+    }
+    if (typeof accountId === 'string' && accountId) {
+      const removed = continuationCache?.evictByAccount(accountId) ?? 0;
+      autoCleanup.removeAccount(accountId);
+      return removed;
+    }
+    return continuationCache?.clear() ?? 0;
+  };
+
+  const resolveOpaqueOwner = (token, epoch, runtime = null) => {
+    if (runtime?.id) {
+      return `oc:${runtime.id}:${epoch ?? 0}`;
+    }
+    if (epoch !== undefined && epoch !== null) {
+      const owner = `oc:${epoch}`;
+      if (lastEpochOwner && lastEpochOwner !== owner) {
+        continuationCache?.evictByOwner(lastEpochOwner);
+      }
+      lastEpochOwner = owner;
+      managedCleanup?.seenAccountIds.add(owner);
+      return owner;
+    }
+    const digest = crypto.createHmac('sha256', tokenHmacSecret).update(token).digest('hex');
+    const owner = `oc-tok:${digest}`;
+    managedCleanup?.seenAccountIds.add(owner);
+    return owner;
+  };
+
+  async function runWithRetry({
+    rawBody,
+    requestedModel,
+    magpieEffort = '',
+    signal,
+    onDelta,
+    onAttemptReset,
+    getOutputCommitState,
+    onModelResolved,
+    onContinuationTurn,
+    onObservedConversation,
+    onResolvedCredential,
+    onProviderAttempt,
+  }) {
     let attempts = 0;
+    let providerAttempts = 0;
     let recoveryCode;
     let recoveryReason;
     let authRefreshed = false;
     let pinnedAccountEpoch;
+    let pinnedRuntime = null;
+    let continuationTurn = null;
+    let activeCanonical = null;
+    let activeCanonicalModel = null;
+    let activeCanonicalAuto = null;
+    let activeOwner = null;
 
-    while (true) {
+    const isCommitted = () => {
+      const commitState = getOutputCommitState();
+      return (
+        commitState.publishedBytes > 0 ||
+        commitState.toolCallCount > 0 ||
+        commitState.streamCommitted === true
+      );
+    };
+
+    const resolveVerifiedCredential = async ({ forceRefresh = false } = {}) => {
       let currentToken;
       let currentTier;
       let currentEpoch;
+      let currentRuntime = null;
       try {
-        const resolved = await resolveAccessToken({ signal, forceRefresh: authRefreshed });
+        const resolved = await resolveAccessToken({ signal, forceRefresh });
         if (typeof resolved === 'string') {
           currentToken = resolved;
           currentTier = getSubscriptionTier();
@@ -150,6 +230,7 @@ export function createOpenCodeFetch({
           currentToken = resolved?.accessToken;
           currentTier = resolved?.subscriptionTier ?? getSubscriptionTier();
           currentEpoch = resolved?.accountEpoch;
+          currentRuntime = resolved?.runtime ?? null;
         }
         if (typeof currentToken !== 'string' || !currentToken) {
           throw Object.assign(new Error('OAuth did not return a valid access token'), {
@@ -157,79 +238,315 @@ export function createOpenCodeFetch({
             status: 401,
           });
         }
-        // Pin retries strictly to the original request's account epoch so switching accounts
-        // between attempt 1 and automatic recovery/auth retry never replays Account A's prompt to Account B.
+        // Pin retries and continuation fallbacks strictly to the original request's account runtime & epoch
+        // so switching accounts or revoking a runtime never replays Account A's prompt to Account B.
+        if (currentRuntime && !currentRuntime.isActive()) {
+          throw Object.assign(new Error('Google Gemini account runtime was revoked; retry request.'), {
+            code: 'OAUTH_ACCOUNT_CHANGED',
+            status: 401,
+          });
+        }
+        if (pinnedRuntime === null) {
+          pinnedRuntime = currentRuntime;
+        } else if (currentRuntime !== pinnedRuntime || !pinnedRuntime.isActive()) {
+          throw Object.assign(new Error('Google Gemini account changed before retry; aborting to prevent cross-account replay.'), {
+            code: 'OAUTH_ACCOUNT_CHANGED',
+            status: 401,
+          });
+        }
         if (pinnedAccountEpoch === undefined) {
           pinnedAccountEpoch = currentEpoch;
         } else if (currentEpoch !== undefined && currentEpoch !== pinnedAccountEpoch) {
+          if (lastEpochOwner) continuationCache?.evictByOwner(lastEpochOwner);
+          throw Object.assign(new Error('Google Gemini account changed before retry; aborting to prevent cross-account replay.'), {
+            code: 'OAUTH_ACCOUNT_CHANGED',
+            status: 401,
+          });
+        }
+        if (
+          typeof getAccountEpoch === 'function' &&
+          pinnedAccountEpoch !== undefined &&
+          getAccountEpoch() !== pinnedAccountEpoch
+        ) {
+          if (lastEpochOwner) continuationCache?.evictByOwner(lastEpochOwner);
           throw Object.assign(new Error('Google Gemini account changed before retry; aborting to prevent cross-account replay.'), {
             code: 'OAUTH_ACCOUNT_CHANGED',
             status: 401,
           });
         }
       } catch (err) {
-        throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
-          code: err?.code || 'OAUTH_REFRESH_FAILED',
-          status: 401,
-        });
-      }
-
-      // Compute effective model & gemini-auto AFTER resolving the active account's token and tier.
-      const effectiveModel = currentTier === 'free' ? 'gemini-auto' : requestedModel;
-      const isAuto = effectiveModel === 'gemini-auto';
-      const payload = { ...rawBody, model: effectiveModel };
-      if (isAuto) {
-        delete payload.thinking_level;
-        delete payload.reasoning_effort;
-        delete payload.reasoning;
-      }
-      onModelResolved?.(effectiveModel);
-
-      const provider = new NativeDirectProvider(
-        { getValidAccessToken: async () => currentToken },
-        {
-          openTurn,
-          ...(uploadImages ? { uploadImages } : {}),
-          blobCache,
-          modelAlias: payload.model,
-          allowAutoModel: isAuto,
-          timeoutMs,
-        },
-      );
-
-      try {
-        return await provider.runTurn('opencode-session', payload, onDelta, {
-          incrementalOutput: Boolean(payload.stream),
-          deferToolCalls: true,
-          signal,
-          recoveryCode,
-          recoveryReason,
-          getOutputCommitState,
-          timeoutMs,
-        });
-      } catch (err) {
-        const commitState = getOutputCommitState();
-        const committed = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
-        if (!committed && !signal?.aborted) {
-          if ((err?.code === 'NATIVE_PERMISSION_OR_AUTH' || err?.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
-            authRefreshed = true;
-            continue;
-          }
-          const kind = automaticRecoveryKind(err, payload.model, { allowAutoModel: isAuto });
-          const maxRetries = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
-          if (kind && kind !== 'quota' && attempts < maxRetries) {
-            attempts++;
-            recoveryCode = err.code;
-            recoveryReason = err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null;
-            continue;
+        if (err?.code === 'OAUTH_LOGGED_OUT' || err?.code === 'OAUTH_ACCOUNT_CHANGED') {
+          if (lastEpochOwner) {
+            continuationCache?.evictByOwner(lastEpochOwner);
+            lastEpochOwner = null;
           }
         }
-        throw err;
+        if (err?.code === 'REQUEST_DEADLINE' || signal?.reason?.code === 'REQUEST_DEADLINE') {
+          throw Object.assign(new Error('Gemini turn timed out during auth.'), {
+            code: 'NATIVE_TURN_TIMEOUT',
+            status: 504,
+          });
+        }
+        if (signal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+          throw Object.assign(new Error('Request aborted'), {
+            code: 'NATIVE_TURN_ABORTED',
+            status: 499,
+          });
+        }
+        const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 401;
+        throw Object.assign(new Error(err instanceof Error ? err.message : String(err)), {
+          code: typeof err?.code === 'string' && err.code ? err.code : 'OAUTH_REFRESH_FAILED',
+          status,
+        });
       }
+      // Free accounts may select only the free-tier models; anything else resolves to Auto.
+      const effectiveModel = currentTier === 'free' ? freeTierEffectiveModel(requestedModel) : requestedModel;
+      const isAuto = effectiveModel === 'gemini-auto';
+      return { currentToken, currentTier, currentEpoch, currentRuntime, effectiveModel, isAuto };
+    };
+
+    const recordTurnConversation = (turnObj) => {
+      const convId = turnObj?.conversationId ?? turnObj?.continuationHandle?.conversationId ?? null;
+      if (convId) onObservedConversation?.(convId);
+    };
+    const recordTurnErrorConversation = (turnErr) => {
+      const convId = turnErr?.conversationId ?? turnErr?.partialResult?.conversationId ?? null;
+      if (convId) onObservedConversation?.(convId);
+    };
+
+    try {
+      while (true) {
+        let { currentToken, currentEpoch, currentRuntime, effectiveModel, isAuto } = await resolveVerifiedCredential({
+          forceRefresh: authRefreshed,
+        });
+
+        // Compute effective model & gemini-auto AFTER resolving the active account's token and tier.
+        const payload = { ...rawBody, model: effectiveModel };
+        // Models without a caller-facing thinking control ignore caller thinking hints entirely:
+        // skip effort normalization/validation (conflicting or unknown values are ignored, not rejected)
+        // and strip every thinking field before canonicalization.
+        if (ignoresThinkingInput(effectiveModel, { nativeTool: Boolean(payload.native_search || payload.native_youtube) })) {
+          delete payload.thinking_level;
+          delete payload.reasoning_effort;
+          delete payload.reasoningEffort;
+          delete payload.reasoning;
+        } else {
+          applyReasoningEffortInput(payload, magpieEffort);
+        }
+        onModelResolved?.(effectiveModel);
+
+        const activeRt = currentRuntime || pinnedRuntime;
+        const activeCache = activeRt
+          ? (prefixCacheEnabled ? activeRt.ensureContinuationCache() : null)
+          : continuationCache;
+        const activeBlobCache = activeRt ? activeRt.blobCache : blobCache;
+        const activeCleanup = activeRt ? activeRt.autoCleanup : autoCleanup;
+
+        const resolvedOwner = resolveOpaqueOwner(currentToken, currentEpoch, activeRt);
+        const isCredStillCurrent = () =>
+          (!activeRt || activeRt.isActive()) &&
+          (typeof getAccountEpoch !== 'function' ||
+            pinnedAccountEpoch === undefined ||
+            getAccountEpoch() === pinnedAccountEpoch);
+        const credSnap = {
+          token: currentToken,
+          owner: resolvedOwner,
+          isCurrent: isCredStillCurrent,
+          runtime: activeRt,
+        };
+        onResolvedCredential?.(credSnap);
+        void activeCleanup.triggerSweep({ getAccessToken: makeSweepTokenGetter(credSnap) });
+
+        let owner = resolvedOwner;
+        if (activeCache) {
+          if (
+            !continuationTurn ||
+            activeOwner !== owner ||
+            activeCanonicalModel !== effectiveModel ||
+            activeCanonicalAuto !== isAuto
+          ) {
+            continuationTurn?.dispose();
+            activeCanonical = normalizeChatRequest(payload, {
+              allowAutoModel: isAuto,
+              defaultThinkingLevel: effectiveDefaultThinkingLevel,
+            });
+            activeCanonicalModel = effectiveModel;
+            activeCanonicalAuto = isAuto;
+            activeOwner = owner;
+            continuationTurn = createContinuationTurn({
+              cache: activeCache,
+              enabled: true,
+              isEnabled: () => prefixCacheEnabled && isCredStillCurrent(),
+              canonical: activeCanonical,
+              owner,
+              partition: '',
+              availableAccountIds: new Set([owner]),
+              signal,
+              fallbackCodes: PLUGIN_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+              delivery: {
+                isReplayBlocked: () => isCommitted(),
+                discard: () => {
+                  onAttemptReset?.();
+                },
+              },
+            });
+            onContinuationTurn?.(continuationTurn, activeCanonical?.[CANONICAL_PROMPT_CHARS] ?? null);
+          }
+        }
+
+        const resolvedClientInstanceId =
+          activeRt?.clientInstanceId ??
+          (typeof getClientInstanceId === 'function' ? getClientInstanceId() : null);
+        const provider = new NativeDirectProvider(
+          { getValidAccessToken: async () => currentToken },
+          {
+            openTurn: effectiveOpenTurn,
+            ...(uploadImages ? { uploadImages } : {}),
+            blobCache: activeBlobCache,
+            ...(resolvedClientInstanceId ? { clientInstanceId: resolvedClientInstanceId } : {}),
+            modelAlias: payload.model,
+            allowAutoModel: isAuto,
+            timeoutMs,
+          },
+        );
+
+        try {
+          let result;
+          if (continuationTurn) {
+            result = await continuationTurn.runAttempt({
+              accountId: owner,
+              recoveryCode,
+              recoveryReason,
+              onFallback: async ({ accountId: prevOwner }) => {
+                // Re-resolve credentials before fallback replay so logout, account switches,
+                // runtime revocation, or tier/model changes fail closed instead of replaying stale state.
+                const next = await resolveVerifiedCredential({ forceRefresh: false });
+                const nextOwner = resolveOpaqueOwner(next.currentToken, next.currentEpoch, next.currentRuntime || pinnedRuntime);
+                if (
+                  nextOwner !== prevOwner ||
+                  next.effectiveModel !== effectiveModel ||
+                  next.isAuto !== isAuto ||
+                  (pinnedRuntime && (!pinnedRuntime.isActive() || next.currentRuntime !== pinnedRuntime))
+                ) {
+                  throw Object.assign(
+                    new Error('Google Gemini account or model state changed before continuation fallback.'),
+                    { code: 'OAUTH_ACCOUNT_CHANGED', status: 401 },
+                  );
+                }
+                currentToken = next.currentToken;
+                onResolvedCredential?.({
+                  token: currentToken,
+                  owner: nextOwner,
+                  isCurrent: isCredStillCurrent,
+                  runtime: next.currentRuntime || pinnedRuntime,
+                });
+                return { accountId: nextOwner, canSeed: true };
+              },
+              dispatch: async (wireOptions) => {
+                providerAttempts++;
+                onProviderAttempt?.(providerAttempts);
+                try {
+                  const turnResult = await provider.runTurn(owner, activeCanonical, onDelta, {
+                    preNormalized: true,
+                    incrementalOutput: Boolean(payload.stream),
+                    holdSoftErrorPrefix: Boolean(payload.stream),
+                    includeThoughts: Boolean(streamThoughts),
+                    deferToolCalls: true,
+                    rejectParallelCallSalvage: true,
+                    signal,
+                    recoveryCode,
+                    recoveryReason,
+                    getOutputCommitState,
+                    timeoutMs,
+                    ...continuationProviderOptions(wireOptions),
+                  });
+                  recordTurnConversation(turnResult);
+                  return turnResult;
+                } catch (dispatchErr) {
+                  recordTurnErrorConversation(dispatchErr);
+                  throw dispatchErr;
+                }
+              },
+            });
+          } else {
+            providerAttempts++;
+            onProviderAttempt?.(providerAttempts);
+            try {
+              result = await provider.runTurn('opencode-session', payload, onDelta, {
+                incrementalOutput: Boolean(payload.stream),
+                holdSoftErrorPrefix: Boolean(payload.stream),
+                includeThoughts: Boolean(streamThoughts),
+                deferToolCalls: true,
+                rejectParallelCallSalvage: true,
+                defaultThinkingLevel: effectiveDefaultThinkingLevel,
+                signal,
+                recoveryCode,
+                recoveryReason,
+                getOutputCommitState,
+                timeoutMs,
+              });
+              recordTurnConversation(result);
+            } catch (dispatchErr) {
+              recordTurnErrorConversation(dispatchErr);
+              throw dispatchErr;
+            }
+          }
+          return {
+            result,
+            continuationTurn,
+            canonicalPromptChars: activeCanonical?.[CANONICAL_PROMPT_CHARS] ?? null,
+            providerAttempts,
+          };
+        } catch (err) {
+          if (err?.code === 'NATIVE_TURN_TIMEOUT' && err.nativeEvidence?.phase) {
+            err.message = `Gemini turn timed out during ${err.nativeEvidence.phase}.`;
+          }
+          if (err?.code === 'NATIVE_QUOTA_EXHAUSTED') {
+            const cachedUsageWindows =
+              typeof credSnap?.runtime?.getCachedUsage === 'function'
+                ? credSnap.runtime.getCachedUsage()
+                : typeof getCachedUsage === 'function' && credSnap?.isCurrent?.() !== false
+                  ? getCachedUsage()
+                  : null;
+            err.retryAfterSeconds = resolveQuotaRetryAfterSeconds(err, {
+              effectiveModel: payload.model,
+              cachedUsageWindows,
+              nowMs: now(),
+            });
+          }
+          const committed = isCommitted();
+          if (!committed && !signal?.aborted) {
+            if ((err?.code === 'NATIVE_PERMISSION_OR_AUTH' || err?.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
+              authRefreshed = true;
+              onAttemptReset?.();
+              continue;
+            }
+            const kind = automaticRecoveryKind(err, payload.model, { allowAutoModel: isAuto });
+            const maxRetries = maxAutomaticRecoveryRetries(kind, effectiveMaxRecoveryRetries);
+            if (kind && kind !== 'quota' && attempts < maxRetries) {
+              attempts++;
+              recoveryCode = err.code;
+              recoveryReason = err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null;
+              onAttemptReset?.();
+              continue;
+            }
+            if (kind && kind !== 'quota' && kind !== 'transport' && attempts >= maxRetries) {
+              err.recoveryExhausted = true;
+            }
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      continuationTurn?.dispose();
+      if (err && typeof err === 'object' && providerAttempts > 0) {
+        err.providerAttempts = providerAttempts;
+      }
+      throw err;
     }
   }
 
-  return async function openCodeGeminiFetch(input, init = {}) {
+  const openCodeGeminiFetch = async function openCodeGeminiFetch(input, init = {}) {
     const rawUrl = getRequestUrl(input);
     let pathname = '';
     try {
@@ -244,14 +561,18 @@ export function createOpenCodeFetch({
 
     const callerSignal = getRequestSignal(input, init);
     let rawBody;
+    const magpieEffort = getRequestHeader(input, init, 'x-magpie-effort');
     try {
       rawBody = await readRequestJson(input, init);
+      normalizeMediaParts(rawBody);
     } catch (err) {
-      return jsonErrorResponse(Object.assign(err, { code: 'INVALID_JSON', status: 400 }));
+      return jsonErrorResponse(Object.assign(err, {
+        code: err?.code || 'INVALID_JSON',
+        status: err?.status || 400,
+      }));
     }
 
     const requestedModel = normalizeOpenCodeModelId(rawBody?.model);
-    let effectiveModel = requestedModel;
 
     const stream = Boolean(rawBody?.stream);
     const includeUsage = Boolean(rawBody?.stream_options?.include_usage);
@@ -260,413 +581,119 @@ export function createOpenCodeFetch({
     const created = Math.floor(Date.now() / 1000);
     const completionId = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
 
-    if (!stream) {
-      try {
-        const result = await runWithRetry({
-          rawBody,
-          requestedModel,
-          signal: callerSignal,
-          onDelta: () => {},
-          getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0 }),
-          onModelResolved: (m) => { effectiveModel = m; },
-        });
-        const outputBytes = Buffer.byteLength(
-          (result.content || '') + (result.calls?.length ? JSON.stringify(result.calls) : ''),
-          'utf8',
-        );
-        const usage = estimateUsage({ promptChars, imageCount, outputBytes });
-        const finishReason = result.incomplete ? null : result.calls?.length ? 'tool_calls' : 'stop';
-        const message = {
-          role: 'assistant',
-          content: result.calls?.length && !result.content ? null : (result.content || ''),
-          ...(result.calls?.length ? { tool_calls: result.calls } : {}),
-          ...(result.annotations?.length ? { annotations: toChatAnnotations(result.annotations) } : {}),
-        };
-        return new Response(
-          JSON.stringify({
-            id: result.id || completionId,
-            object: 'chat.completion',
-            created,
-            model: result.model || effectiveModel,
-            ...(result.incomplete ? { status: 'incomplete', incomplete_details: result.incompleteDetails ?? { reason: 'interrupted' } } : {}),
-            choices: [{ index: 0, message, finish_reason: finishReason }],
-            usage,
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      } catch (err) {
-        return jsonErrorResponse(err);
-      }
-    }
-
-    // Streaming SSE response: defer HTTP 200 headers until first verified output (or completion)
-    // so pre-output validation / auth / upstream errors return genuine 4xx/5xx JSON responses,
-    // and link ReadableStream.cancel() to abort the underlying Google HTTP/2 turn.
-    const encoder = new TextEncoder();
-    const streamAbort = new AbortController();
-    const onCallerAbort = () => streamAbort.abort(callerSignal?.reason || new Error('Aborted'));
-    if (callerSignal) {
-      if (callerSignal.aborted) streamAbort.abort(callerSignal.reason);
-      else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-    }
-
-    let resolveStart;
-    let rejectStart;
-    let startSettled = false;
-    const startGate = new Promise((resolve, reject) => {
-      resolveStart = () => {
-        if (!startSettled) {
-          startSettled = true;
-          resolve();
-        }
-      };
-      rejectStart = (err) => {
-        if (!startSettled) {
-          startSettled = true;
-          reject(err);
-        }
-      };
-    });
-
-    const highWaterBytes = Number.isSafeInteger(sseHighWaterBytes) && sseHighWaterBytes > 0
-      ? sseHighWaterBytes
-      : DEFAULT_SSE_HIGH_WATER_BYTES;
-    const maxBufferedBytes = Number.isSafeInteger(sseMaxBufferedBytes) && sseMaxBufferedBytes >= highWaterBytes
-      ? sseMaxBufferedBytes
-      : Math.max(DEFAULT_SSE_MAX_BUFFERED_BYTES, highWaterBytes);
-
-    const pendingChunks = [];
-    let pendingHead = 0;
-    let pendingBytes = 0;
-    let streamController = null;
-    let streamReady = false;
-    let streamEnded = false;
-    let streamClosed = false;
-    let streamError = null;
-    let drainWaiters = [];
-    let publishedBytes = 0;
-    let toolCallCount = 0;
-    let sentRole = false;
-    let emittedAny = false;
-    let keepaliveTimer = null;
-    let deadlineTimer = null;
-
-    const currentQueuedBytes = () => {
-      const ctrlQueued = streamController
-        ? Math.max(0, highWaterBytes - (streamController.desiredSize ?? highWaterBytes))
-        : 0;
-      return pendingBytes + ctrlQueued;
-    };
-
-    const wakeDrainWaiters = () => {
-      if (!drainWaiters.length) return;
-      const waiters = drainWaiters;
-      drainWaiters = [];
-      for (const resolve of waiters) resolve();
-    };
-
-    const cleanup = () => {
-      if (keepaliveTimer) {
-        clearInterval(keepaliveTimer);
-        keepaliveTimer = null;
-      }
-      if (deadlineTimer) {
-        clearTimeout(deadlineTimer);
-        deadlineTimer = null;
-      }
-      if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
-      streamAbort.signal.removeEventListener('abort', wakeDrainWaiters);
-    };
-    streamAbort.signal.addEventListener('abort', wakeDrainWaiters, { once: true });
-    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      deadlineTimer = setTimeout(() => {
-        streamAbort.abort(
-          Object.assign(new Error('OpenCode stream timeout'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }),
-        );
-      }, timeoutMs);
-      deadlineTimer.unref?.();
-    }
-
-    const abortSlowConsumer = (err) => {
-      if (!streamClosed) {
-        streamClosed = true;
-        streamError = err;
-        pendingChunks.length = 0;
-        pendingHead = 0;
-        pendingBytes = 0;
-        cleanup();
-        if (streamController) {
-          try {
-            streamController.error(err);
-          } catch {}
-        }
-        streamAbort.abort(err);
-      }
-      wakeDrainWaiters();
-    };
-
-    const flushPending = () => {
-      while (
-        streamController &&
-        !streamClosed &&
-        pendingHead < pendingChunks.length &&
-        (streamController.desiredSize ?? 1) > 0
-      ) {
-        const chunk = pendingChunks[pendingHead];
-        pendingChunks[pendingHead++] = undefined;
-        pendingBytes = Math.max(0, pendingBytes - chunk.byteLength);
-        try {
-          streamController.enqueue(chunk);
-        } catch {
-          streamClosed = true;
-          pendingChunks.length = 0;
-          pendingHead = 0;
-          pendingBytes = 0;
-          cleanup();
-          streamAbort.abort(new Error('Stream consumer closed'));
-          break;
-        }
-      }
-      if (pendingHead >= pendingChunks.length) {
-        pendingChunks.length = 0;
-        pendingHead = 0;
-      } else if (pendingHead > 64 && pendingHead * 2 >= pendingChunks.length) {
-        pendingChunks.splice(0, pendingHead);
-        pendingHead = 0;
-      }
-      if (streamEnded && !streamClosed && streamController && pendingHead >= pendingChunks.length) {
-        streamClosed = true;
-        try {
-          streamController.close();
-        } catch {}
-      }
-      if (streamClosed || currentQueuedBytes() < highWaterBytes) {
-        wakeDrainWaiters();
-      }
-    };
-
-    const waitForDrain = () => {
-      if (streamClosed || !streamReady || streamAbort.signal.aborted || currentQueuedBytes() < highWaterBytes) {
-        return Promise.resolve();
-      }
-      return new Promise((resolve) => {
-        drainWaiters.push(resolve);
-      });
-    };
-
-    const pushSse = (text, { keepalive = false } = {}) => {
-      if (streamClosed) return Promise.resolve();
-      if (keepalive && currentQueuedBytes() > 0) {
-        // Coalesce/skip keepalive comments when data or a prior keepalive is already buffered.
-        return Promise.resolve();
-      }
-      const bytes = encoder.encode(text);
-      if (!keepalive && currentQueuedBytes() + bytes.byteLength > maxBufferedBytes) {
-        const err = Object.assign(
-          new Error(`SSE consumer buffer exceeded ${maxBufferedBytes} byte limit`),
-          { code: 'SLOW_CONSUMER_BUFFER_LIMIT', status: 503 },
-        );
-        abortSlowConsumer(err);
-        throw err;
-      }
-      if (streamController && pendingHead >= pendingChunks.length && (streamController.desiredSize ?? 1) > 0) {
-        try {
-          streamController.enqueue(bytes);
-        } catch {
-          streamClosed = true;
-          cleanup();
-          streamAbort.abort(new Error('Stream consumer closed'));
-          wakeDrainWaiters();
-          return Promise.resolve();
-        }
-      } else {
-        pendingChunks.push(bytes);
-        pendingBytes += bytes.byteLength;
-        if (streamController) flushPending();
-      }
-      return keepalive ? Promise.resolve() : waitForDrain();
-    };
-
-    const finishSse = () => {
-      cleanup();
-      streamEnded = true;
-      if (streamController) {
-        flushPending();
-      }
-      wakeDrainWaiters();
-    };
-
-    const sendDeltaChunk = (delta, finishReason = null, extra = {}) => {
-      const chunk = {
-        id: completionId,
-        object: 'chat.completion.chunk',
-        created,
-        model: effectiveModel,
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
-        ...(includeUsage ? { usage: null } : {}),
-        ...extra,
-      };
-      return pushSse(`data: ${JSON.stringify(chunk)}\n\n`);
-    };
-
-    const sendUsageChunk = (usage) => {
-      const chunk = {
-        id: completionId,
-        object: 'chat.completion.chunk',
-        created,
-        model: effectiveModel,
-        choices: [],
-        usage,
-      };
-      return pushSse(`data: ${JSON.stringify(chunk)}\n\n`);
-    };
-
-    const ensureRoleSent = () => {
-      if (!sentRole) {
-        sendDeltaChunk({ role: 'assistant' }, null);
-        sentRole = true;
-        resolveStart();
-        if (keepaliveMs > 0 && !keepaliveTimer) {
-          keepaliveTimer = setInterval(() => {
-            pushSse(': keepalive\n\n', { keepalive: true });
-          }, keepaliveMs);
-          keepaliveTimer.unref?.();
-        }
-      }
-    };
-
-    (async () => {
-      try {
-        const result = await runWithRetry({
-          rawBody,
-          requestedModel,
-          signal: streamAbort.signal,
-          getOutputCommitState: () => ({ publishedBytes, toolCallCount }),
-          onModelResolved: (m) => { effectiveModel = m; },
-          onDelta: async (ev) => {
-            if (!ev || typeof ev !== 'object') return;
-            if (ev.reset && !emittedAny) return;
-            if (typeof ev.content === 'string' && ev.content.length > 0) {
-              ensureRoleSent();
-              emittedAny = true;
-              publishedBytes += Buffer.byteLength(ev.content, 'utf8');
-              await sendDeltaChunk({ content: ev.content }, null);
-            }
-            if (ev.call) {
-              ensureRoleSent();
-              emittedAny = true;
-              const index = toolCallCount++;
-              publishedBytes += Buffer.byteLength(JSON.stringify(ev.call), 'utf8');
-              await sendDeltaChunk({ tool_calls: [{ index, ...ev.call }] }, null);
-            }
-          },
-        });
-
-        ensureRoleSent();
-        const finishReason = toolCallCount > 0 || result.calls?.length ? 'tool_calls' : 'stop';
-        const annotations = result.annotations?.length ? toChatAnnotations(result.annotations) : null;
-        await sendDeltaChunk(annotations ? { annotations } : {}, finishReason);
-        if (includeUsage) {
-          const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
-          await sendUsageChunk(usage);
-        }
-        await pushSse('data: [DONE]\n\n');
-      } catch (err) {
-        if (!startSettled) {
-          rejectStart(streamError || err);
-          cleanup();
-          streamEnded = true;
-          streamClosed = true;
-          wakeDrainWaiters();
-          return;
-        }
-        if (streamClosed || err?.code === 'SLOW_CONSUMER_BUFFER_LIMIT') {
-          return;
-        }
-        try {
-          if (
-            canCompleteInterruptedOutput({
-              error: err,
-              publishedBytes,
-              callCount: toolCallCount,
-              hasVisibleText: publishedBytes > 0,
-              aborted: streamAbort.signal.aborted === true,
-              allowPrefixPartialOnTransport: false,
-              salvageToolErrors: true,
-              toolErrors: TOOL_ERRORS,
-            })
-          ) {
-            await sendDeltaChunk({}, toolCallCount > 0 ? 'tool_calls' : 'stop', { incomplete: true });
-            if (includeUsage) {
-              const usage = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
-              await sendUsageChunk(usage);
-            }
-            await pushSse('data: [DONE]\n\n');
-          } else {
-            const upstreamMessage = extractSafeUpstreamMessage(err, { singleLine: true });
-            const errCode = err?.code || 'UPSTREAM_ERROR';
-            await pushSse(
-              `data: ${JSON.stringify({
-                error: {
-                  code: errCode,
-                  message: upstreamMessage
-                    ? `${errCode} (upstream: ${upstreamMessage})`
-                    : err?.message || 'Generation failed',
-                },
-                incomplete: true,
-              })}\n\n`,
-            );
-            await pushSse('data: [DONE]\n\n');
-          }
-        } catch {
-          // Slow consumer overflow or closed stream already transitioned streamController/streamAbort.
-        }
-      } finally {
-        finishSse();
-      }
-    })();
-
-    try {
-      await startGate;
-    } catch (err) {
-      return jsonErrorResponse(err);
-    }
-
-    const sseStream = new ReadableStream(
-      {
-        start(controller) {
-          streamController = controller;
-          streamReady = true;
-          if (streamError) {
-            try {
-              controller.error(streamError);
-            } catch {}
-            return;
-          }
-          flushPending();
-        },
-        pull() {
-          flushPending();
-        },
-        cancel(reason) {
-          streamClosed = true;
-          pendingChunks.length = 0;
-          pendingHead = 0;
-          pendingBytes = 0;
-          cleanup();
-          streamAbort.abort(reason instanceof Error ? reason : new Error('Stream cancelled by consumer'));
-          wakeDrainWaiters();
-        },
-      },
-      new ByteLengthQueuingStrategy({ highWaterMark: highWaterBytes }),
+    const resolveEffectivePromptChars = (turn, canonicalChars) => (
+      turn?.active &&
+      turn.status !== 'bypass' &&
+      Number.isFinite(canonicalChars) &&
+      canonicalChars > 0
+        ? canonicalChars
+        : promptChars
     );
 
-    return new Response(sseStream, {
-      status: 200,
-      headers: {
-        'content-type': 'text/event-stream',
-        'cache-control': 'no-cache',
-      },
+    if (!stream) {
+      let effectiveModel = requestedModel;
+      let activeTurn = null;
+      const observedConversations = new Set();
+      let latestCred = null;
+      const jsonAbort = new AbortController();
+      const onCallerAbort = () => jsonAbort.abort(callerSignal?.reason ?? new Error('Request aborted'));
+      if (callerSignal?.aborted) {
+        onCallerAbort();
+      } else {
+        callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      let jsonDeadlineTimer = null;
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        jsonDeadlineTimer = setTimeout(() => {
+          jsonAbort.abort(Object.assign(new Error('OpenCode request timeout'), { code: 'REQUEST_DEADLINE', status: 504 }));
+        }, timeoutMs);
+        jsonDeadlineTimer.unref?.();
+      }
+      try {
+        const { result, continuationTurn, canonicalPromptChars, providerAttempts } = await runWithRetry({
+          rawBody,
+          requestedModel,
+          magpieEffort,
+          signal: jsonAbort.signal,
+          onDelta: () => {},
+          getOutputCommitState: () => ({ publishedBytes: 0, toolCallCount: 0, streamCommitted: false }),
+          onModelResolved: (m) => { effectiveModel = m; },
+          onContinuationTurn: (t) => { activeTurn = t; },
+          onObservedConversation: (convId) => { observedConversations.add(convId); },
+          onResolvedCredential: (credSnap) => { latestCred = credSnap; },
+        });
+        activeTurn = continuationTurn;
+        if (result?.continuationHandle?.conversationId) {
+          observedConversations.add(result.continuationHandle.conversationId);
+        }
+        const response = buildJsonCompletionResponse({
+          result,
+          completionId,
+          created,
+          effectiveModel,
+          effectivePromptChars: resolveEffectivePromptChars(continuationTurn, canonicalPromptChars),
+          imageCount,
+          continuationTurn,
+          providerAttempts,
+        });
+        continuationTurn?.commit(result, { incomplete: Boolean(result.incomplete) });
+        return response;
+      } catch (err) {
+        if (jsonAbort.signal.reason?.code === 'REQUEST_DEADLINE') {
+          return jsonErrorResponse(Object.assign(new Error(err?.message || 'OpenCode request timeout'), {
+            code: 'NATIVE_TURN_TIMEOUT',
+            status: 504,
+            ...(Number.isSafeInteger(err?.providerAttempts) && err.providerAttempts > 0
+              ? { providerAttempts: err.providerAttempts }
+              : {}),
+          }));
+        }
+        return jsonErrorResponse(err);
+      } finally {
+        if (jsonDeadlineTimer) clearTimeout(jsonDeadlineTimer);
+        callerSignal?.removeEventListener('abort', onCallerAbort);
+        activeTurn?.dispose();
+        reconcileObservedConversations(observedConversations, latestCred);
+      }
+    }
+
+    return await createOpenCodeSseResponse({
+      runWithRetry,
+      rawBody,
+      requestedModel,
+      magpieEffort,
+      callerSignal,
+      timeoutMs,
+      keepaliveMs,
+      sseHighWaterBytes,
+      sseMaxBufferedBytes,
+      ssePrefixBufferBytes: effectiveSsePrefixBufferBytes,
+      streamThoughts,
+      includeUsage,
+      promptChars,
+      imageCount,
+      created,
+      completionId,
+      resolveEffectivePromptChars,
+      reconcileObservedConversations,
     });
   };
+
+  openCodeGeminiFetch.clearPrefixCache = clearPrefixCache;
+  openCodeGeminiFetch.getAutoCleanupSnapshot = () => {
+    const dynamicRt = typeof getActiveRuntime === 'function' ? getActiveRuntime() : null;
+    return (dynamicRt ? dynamicRt.autoCleanup : autoCleanup).snapshot();
+  };
+  openCodeGeminiFetch.clearAllConversations = (opts = {}) =>
+    clearAllGeminiConversations({
+      getAccessToken: async () => {
+        const resolved = await resolveAccessToken({});
+        return typeof resolved === 'string' ? resolved : resolved?.accessToken;
+      },
+      continuationCache: (typeof getActiveRuntime === 'function' ? getActiveRuntime()?.continuationCache : null) || continuationCache,
+      clearPrefixCache,
+      ...opts,
+    });
+
+  return openCodeGeminiFetch;
 }

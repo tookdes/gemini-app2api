@@ -1,6 +1,7 @@
 // Bounded admin diagnostics. Upstream error headers are text, never executable HTML.
 import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.mjs';
-import { NATIVE_MODELS } from '../openai-contract.mjs';
+import { MAX_NATIVE_TOOL_STATUS_REPORTS } from '../../native-wire/robin-current.mjs';
+import { NATIVE_MODELS, canonicalModel } from '../openai-contract.mjs';
 const bounded = (value, min, max) =>
   Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
 // Fixed protocol reason strings only; arbitrary GOAWAY opaque data is never retained.
@@ -87,8 +88,8 @@ export function safeAccountError(value) {
       typeof value.code === "string" && /^[A-Z0-9_]{1,80}$/.test(value.code)
         ? value.code
         : "NATIVE_TURN_FAILED",
-    ...(NATIVE_MODELS.includes(value.model) || value.model === "gemini-argon" || value.model === "gemini-flash"
-      ? { model: value.model }
+    ...(NATIVE_MODELS.includes(canonicalModel(value.model)) || value.model === "gemini-flash"
+      ? { model: canonicalModel(value.model) }
       : {}),
     nativeEvidence,
   };
@@ -112,6 +113,7 @@ export function safeNativeEvidence(value) {
   const nativeThoughtBytes = bounded(value.nativeThoughtBytes, 0, 8 * 1024 * 1024);
   const nativeResponseRevisions = bounded(value.nativeResponseRevisions, 0, 4096);
   const nativeCompletenessState = bounded(value.nativeCompletenessState, 0, 0x7fffffff);
+  const implicitGoogleReports = bounded(value.implicitGoogleReports, 1, MAX_NATIVE_TOOL_STATUS_REPORTS);
   return {
     phase: phases.has(value.phase) ? value.phase : null,
     upstreamHttpStatus: bounded(value.upstreamHttpStatus, 100, 599),
@@ -138,6 +140,7 @@ export function safeNativeEvidence(value) {
     ...(nativeShareableTextBytes !== null ? { nativeShareableTextBytes } : {}),
     ...(nativeThoughtBytes !== null ? { nativeThoughtBytes } : {}),
     ...(nativeResponseRevisions !== null ? { nativeResponseRevisions } : {}),
+    ...(implicitGoogleReports !== null ? { implicitGoogleReports } : {}),
     ...(typeof value.nativeResponseIdentityVerified === 'boolean' ? { nativeResponseIdentityVerified: value.nativeResponseIdentityVerified } : {}),
     ...(['provider_publish', 'snapshot_stream', 'snapshot_identity', 'delivery_reset', 'delivery_final'].includes(value.nonMonotonicSite) ? { nonMonotonicSite: value.nonMonotonicSite } : {}),
     ...(typeof value.sameResponseIdentity === 'boolean' ? { sameResponseIdentity: value.sameResponseIdentity } : {}),

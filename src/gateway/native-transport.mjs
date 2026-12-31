@@ -121,6 +121,7 @@ export function openDirectTurn(
     remoteDeviceType,
     remoteDesktopInfo,
     videoAspectRatio = "16:9",
+    videoFormat = "mp4",
     emitHeaders = false,
     diagnostic,
     onHeaders,
@@ -170,6 +171,7 @@ export function openDirectTurn(
     remoteDeviceType,
     remoteDesktopInfo,
     videoAspectRatio,
+    videoFormat,
     clientMetadata: {
       clientType: 21,
       languageCode: "en",

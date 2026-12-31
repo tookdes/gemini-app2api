@@ -135,7 +135,28 @@ test('canonical images are idempotent and retain ordered user/history associatio
 
 test('unsupported image roles, details, file IDs and native search conflicts reject explicitly', () => {
   for (const role of ['system', 'developer', 'assistant', 'tool']) rejected(() => normalizeChatRequest({ messages: [{ role, content: [image()] }] }), 'UNSUPPORTED_IMAGE_ROLE');
-  for (const detail of ['low', 'high', null, 1]) rejected(() => normalizeChatRequest({ messages: [user([image(url(PNG), detail)])] }), 'UNSUPPORTED_IMAGE_DETAIL');
+  for (const detail of ['original', 'medium', '', null, 1, {}]) rejected(() => normalizeChatRequest({ messages: [user([image(url(PNG), detail)])] }), 'UNSUPPORTED_IMAGE_DETAIL');
+  for (const detail of ['auto', 'high', 'low']) {
+    const chatBody = normalizeChatRequest({ messages: [user([image(url(PNG), detail)])] });
+    assert.equal(chatBody.messages[0].content[0].image_url.detail, 'auto');
+    assert.deepEqual(buildCanonicalPrompt(chatBody).images.map(x => x.data), [PNG]);
+    const respDirect = normalizeResponsesRequest({
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'inspect' }, { type: 'input_image', image_url: url(PNG), detail }] }],
+    });
+    assert.equal(respDirect.body.messages[0].content[1].image_url.detail, 'auto');
+    assert.deepEqual(buildCanonicalPrompt(respDirect.body).images.map(x => x.data), [PNG]);
+    const respToolOut = normalizeResponsesRequest({
+      input: [
+        { role: 'user', content: 'view screenshot' },
+        { type: 'function_call', call_id: 'call_view_1', name: 'view_image', arguments: '{"path":"a.png"}' },
+        { type: 'function_call_output', call_id: 'call_view_1', output: [{ type: 'input_image', image_url: url(PNG), detail }] },
+      ],
+      tools: [{ type: 'function', name: 'view_image', parameters: { type: 'object', properties: { path: { type: 'string' } } } }],
+    });
+    const canonicalToolImg = buildCanonicalPrompt(respToolOut.body);
+    assert.deepEqual(canonicalToolImg.images.map(x => x.data), [PNG]);
+  }
+  rejected(() => normalizeChatRequest({ messages: [user([image('data:image/png;base64,AAAA', 'high')])] }), 'INVALID_IMAGE_BYTES');
   rejected(() => normalizeResponsesRequest({ input: [{ role: 'user', content: [{ type: 'input_image', file_id: 'file_fixture' }] }] }), 'UNSUPPORTED_PARAMETER');
   rejected(() => normalizeResponsesRequest({ input: [{ role: 'assistant', content: [{ type: 'input_image', image_url: url(PNG) }] }] }), 'UNSUPPORTED_IMAGE_ROLE');
   // Static user images are supported on native_search (Chat + Responses), while native_youtube stays text-only.

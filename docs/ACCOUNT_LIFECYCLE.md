@@ -8,7 +8,7 @@ The `GetUserStatus` request includes `RequestMetadata` advertising `CapabilityTy
 
 This reflects Google's reported access tier, **not billing owner, price, renewal date, or proof of purchase**. The RPC does not establish active/cancelled/trial/forced billing details; `nativeState` and `membershipStatus` remain `null`/unknown rather than being invented. On upstream refresh failure, the prior snapshot is retained alongside error status; the UI shows current tier as unknown and any earlier observation as last confirmed (while local 30-second throttle notices preserve the current confirmed tier badge). Only bounded enum metadata is stored; raw provider responses are discarded. Passive overview reads use the local subscription snapshot only, while the explicit **Refresh all** action queries Google usage batches (see [OPERATIONS.md](OPERATIONS.md#compact-daily-console-and-real-usage-refresh)).
 
-查詢會讀取 Google 唯讀 `GetUserStatus` 嘅訂閱欄位，唔會生成內容、重置／更改配額，亦唔更新已保存 quota 數值。層級同付款／續訂狀態、OAuth、模型可用性分開；未知／失敗如實顯示，不改帳戶開關、API key、條款或模型成功紀錄。
+查詢會讀取 Google 唯讀 `GetUserStatus` 的訂閱欄位，不會生成內容、重置／更改配額，亦不更新已保存的 quota 數值。層級與付款／續訂狀態、OAuth、模型可用性分開；未知／失敗如實顯示，不更改帳戶開關、API key、條款或模型成功紀錄。
 
 ## Explicit consent for Gemini main terms
 
@@ -16,7 +16,7 @@ Google sign-in defaults to **sign-in only**. The adjacent **Accept Gemini ToS / 
 
 Each account card visibly shows **Acceptance recorded / 已記錄接受**, **Acceptance failed / 接受失敗**, or **Not confirmed / 未確認**. Unknown means no local confirmation exists, not proof that the user has not accepted in the official Gemini App. A signed-in account can use **Accept terms**, then independently confirm **I agree · accept terms**. Cancel sends no acceptance. Alternatively, you can open the official Gemini App, accept there, and return to explicitly Test or use the account; external acceptance is not automatically reflected in local receipts. An accepted receipt records an earlier operation, not a live check of subsequent App state.
 
-登入旁邊嘅條款開關預設關閉；開啟代表明確同意登入後接受 Gemini 主服務條款。帳戶卡可獨立確認接受，或自行到官方 Gemini App 接受。未確認只代表本機冇確認紀錄，唔會假設 App 內一定未接受。條款操作唔會自動生成內容、啟用停用中帳戶或宣稱模型可用。
+登入旁邊的條款開關預設關閉；開啟代表明確同意登入後接受 Gemini 主服務條款。帳戶卡可獨立確認接受，或自行至官方 Gemini App 接受。未確認僅代表本機尚無確認紀錄，不會假設 App 內一定未接受。條款操作不會自動生成內容、啟用停用中帳戶或宣稱模型可用。
 
 Both `GetTermsOfServiceVersion` and `AcceptTermsOfService` carry the same client-type and UI-source metadata as the gateway's native generation codec (omitting source metadata is rejected upstream with HTTP 200 / gRPC 13 `Tos version is not available for source: SOURCE_UNSPECIFIED`). The gateway requires the numeric version from lookup response field `2` and submits acceptance fields `4`/`5`/`6`/`7`/`10` (runtime user-agent `node` or validated `GEMINI_USER_AGENT` — avoid putting secrets or PII in `GEMINI_USER_AGENT` since it is also submitted in ToS field `4`, declared client, numeric main version in wire field `6`, request metadata, and timestamp). It does not borrow device IDs or App versions, hardcode terms versions, fabricate audit tokens, substitute the standalone field `1` enum, or submit Live/MCP/privacy-preference fields; a missing numeric version stops before acceptance.
 
@@ -34,7 +34,7 @@ Automated consent tests (`test/gateway-onboarding.test.mjs` and `test/browser/te
 4. Create a separate client API key in **API keys**. A normal caller request to a declared model is the first provider inference. Only a completely validated response matching the selected model's native mode records **Last verified** for that account and model.
 5. An upstream prerequisite rejection fails that request and records the sanitized error evidence. It does not create a local model block or require a manual retry allowance; a later caller request may try again. OAuth grant validity remains separate.
 
-登入只確認身份，模型證據起初為未驗證；正常 caller 得到完整有效回應後才記錄曾成功。上游拒絕會回錯誤並保留紀錄，但唔會因此封鎖模型或要求本機人手解鎖。真正 OAuth grant 失效、停用帳戶及容量限制仍然分開處理。
+登入僅確認身份，模型證據起初為未驗證；正常 caller 得到完整有效回應後才記錄曾成功。上游拒絕會回傳錯誤並保留紀錄，但不會因此封鎖模型或要求本機手動解鎖。真正 OAuth grant 失效、停用帳戶及容量限制仍然分開處理。
 
 ## Independent states / 分開狀態
 
@@ -47,13 +47,13 @@ Automated consent tests (`test/gateway-onboarding.test.mjs` and `test/browser/te
 | `rejected` | A model-scoped upstream precondition rejection was observed. | Diagnostic only; no local admission block. |
 | `blocked`, `scope: account` | Legacy unscoped rejection metadata. | Diagnostic only; not an eligibility veto. |
 
-登入、模型證據及本地路由資格分開顯示。`verified` 只表示曾經成功，有時間及模式證據，唔保證將來永遠可用。舊錯誤冇模型欄位時會明確標示，而唔捏造 Hydrogen／Neon／Carbon 分別測過。
+登入、模型證據及本地路由資格分開顯示。`verified` 僅表示曾經成功，具有時間及模式證據，不保證將來永遠可用。舊錯誤缺少模型欄位時會明確標示，而不會捏造 Hydrogen／Neon／Carbon 分別測試過。
 
 Neither an API caller nor an admin `PATCH` can mark a model verified: the request normalizer rejects caller state fields, and account `PATCH` rejects provider-state fields. Only the backend records a validated model outcome. Re-signing into Google does not silently clear an observed upstream rejection.
 
-API caller 或 admin `PATCH` 都唔可以自行填「已驗證」。只有後端處理有效模型回應才會記錄。重新 OAuth 登入亦唔會偷偷清掉供應商拒絕紀錄。
+API caller 或 admin `PATCH` 均不可自行填入「已驗證」。只有後端處理有效模型回應才會記錄。重新 OAuth 登入亦不會暗中清除供應商拒絕紀錄。
 
-## Plan-based routing for Neon and Carbon / Neon 同 Carbon 嘅按方案路由
+## Plan-based routing for Neon and Carbon / Neon 與 Carbon 的按方案路由
 
 Routing uses a **confirmed** subscription snapshot only. A snapshot counts as confirmed when its `source` is `official`, its `rpc` is `GetUserStatus`, and its `status` is `ok`; anything else (missing, failed, un-provenanced, or never fetched) is treated as unknown and never excludes an account.
 
@@ -63,9 +63,9 @@ Routing uses a **confirmed** subscription snapshot only. A snapshot counts as co
 - A `gemini-neon` or `gemini-carbon` request with no eligible account is refused with `503 NO_AVAILABLE_ACCOUNTS` before any upstream call (`src/gateway/pool.mjs`).
 - The per-account **Test** in the admin screen (`runTest` in `src/gateway/pool.mjs`) does not apply the plan rule: it only checks the deployment account allowlist, sign-in state, and capacity. It can therefore be used to verify Neon or Carbon on a specific account.
 
-兩條規則都只睇已確認嘅官方 `GetUserStatus` 快照。已確認嘅 free、plus 帳戶唔會入 `gemini-neon` 或 `gemini-carbon` 路由（除非該模型喺最新訂閱快照之後已驗證）；pro、ultra、ultra_neon、未知或未查詢嘅帳戶唔會被排除，`gemini-hydrogen` 同 `gemini-flash-lite` 亦唔受方案限制。模型驗證按模型分開記錄。
+兩條規則皆僅依據已確認的官方 `GetUserStatus` 快照。已確認的 free、plus 帳戶不會進入 `gemini-neon` 或 `gemini-carbon` 路由（除非該模型在最新訂閱快照之後已驗證）；pro、ultra、ultra_neon、未知或未查詢的帳戶不會被排除，`gemini-hydrogen` 與 `gemini-flash-lite` 亦不受方案限制。模型驗證按模型分開記錄。
 
-## Readiness is not an upstream probe / Readiness 唔係模型探測
+## Readiness is not an upstream probe / Readiness 並非模型探測
 
 `/health` reports process liveness. `/ready` reports whether the default `gemini-neon` route has local routing eligibility, including:
 
@@ -78,7 +78,7 @@ A newly signed-in account can produce `ready: true` with `upstreamVerified: fals
 
 Legacy "Allow next request" controls and `POST /admin/api/accounts/:id/provider-retry` are absent. A subsequent caller request can recheck access directly without resetting history or consuming a manual grant. Rejections remain visible until a complete validated response updates verification. While upstream Google requirements still apply, the gateway never imposes its own persistent model block.
 
-原有「允許下一個請求」流程已移除。拒絕只屬歷史診斷證據，唔係本機封鎖；你可以直接由 caller 再送請求，唔需要解鎖、改 prompt 或等冷卻。Google 仍可拒絕，不能冒充成功。
+原有「允許下一個請求」流程已移除。拒絕僅屬歷史診斷證據，並非本機封鎖；您可以直接由 caller 再次發送請求，不需要解鎖、修改 prompt 或等待冷卻。Google 仍可拒絕，不能冒充成功。
 
 ## The known prerequisite failure / 已知前置條件錯誤
 
@@ -90,13 +90,13 @@ com.google.assistant.boq.bard.application.utils.BardStatusException: Before proc
 
 The upstream string uses an internal service namespace (not an instruction to install Google Assistant) and does not embed a version or URL. You can opt into explicit main-service terms acceptance in the admin console or accept directly in the official Gemini App. Not every precondition failure is a terms issue, and local state resets never fabricate upstream consent.
 
-原文冇列明邊份條款、版本或接受網址，亦唔代表要裝 Assistant。現時可明確同意接受主服務條款，或自行到官方 Gemini App 接受；唔會將所有前置條件錯誤都猜成條款問題，亦唔用本地重設冒充 Google 已接受。
+原文未列明哪份條款、版本或接受網址，亦不代表需要安裝 Assistant。現時可明確同意接受主服務條款，或自行至官方 Gemini App 接受；不會將所有前置條件錯誤都猜測為條款問題，亦不以本地重設冒充 Google 已接受。
 
 ## Reproducible isolated evidence / 可重現隔離證據
 
 `test/gateway-onboarding.test.mjs` covers OAuth completion → unverified → verified transitions, precondition rejections without forced logout, per-model state isolation, restart persistence, legacy unscoped errors, explicit recovery without generation, auth/CSRF/Origin boundaries, malformed/downgraded evidence rejection, and two-account rebinding. The Playwright browser suite verifies the corresponding UI states, dialogs, bilingual copy, and zero hidden generation against synthetic fixtures. See [CURRENT_CONTRACT_TESTS.md](CURRENT_CONTRACT_TESTS.md) for the offline verification runners.
 
-上述測試全部使用隔離合成 state 與合成上游，唔讀真實帳戶、唔連 Google，確保離線可重現。
+上述測試全部使用隔離合成 state 與合成上游，不讀取真實帳戶、不連線 Google，確保離線可重現。
 
 ## Official quota observations
 

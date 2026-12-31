@@ -925,3 +925,165 @@ test('standalone MCP gemini_generate_music and gemini-app music CLI save create-
     2,
   );
 });
+
+test('Music media turn completion: post_complete grace recovers track when Robin stream never sends END', async () => {
+  const mp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xfb, 0x90, 0x64]);
+  const req = normalizeMusicGenerationRequest({ prompt: 'Chill synthwave', format: 'mp3' });
+  let cancelled = false;
+  let downloads = 0;
+
+  const out = await runNativeMusicGeneration('tok-music-grace', req, {
+    postCompleteGraceMs: 30,
+    postAssetIdleMs: 500,
+    timeoutMs: 5000,
+    openTurn: () => {
+      let sent = false;
+      let waiting = null;
+      return {
+        events: {
+          [Symbol.asyncIterator]() { return this; },
+          next() {
+            if (!sent) {
+              sent = true;
+              return Promise.resolve({ value: { type: 'frame', bytes: makeMusicResponseFrame() }, done: false });
+            }
+            return new Promise((resolve) => { waiting = resolve; });
+          },
+        },
+        cancel() {
+          cancelled = true;
+          waiting?.({ done: true });
+        },
+      };
+    },
+    downloadMusic: async () => {
+      downloads++;
+      return { data: mp3, format: 'mp3', mimeType: 'audio/mpeg' };
+    },
+  });
+
+  assert.equal(out.tracks.length, 1);
+  assert.equal(downloads, 1);
+  assert.equal(cancelled, true);
+
+  // P2-01: MP4-only frame does NOT trigger early asset_idle when caller requested mp3; waits for delayed mp3 frame
+  let mp3Downloads = 0;
+  const outMp3 = await runNativeMusicGeneration('tok-music-mp3', req, {
+    postCompleteGraceMs: 25,
+    postAssetIdleMs: 30,
+    timeoutMs: 5000,
+    openTurn: () => {
+      let step = 0;
+      let waiting = null;
+      return {
+        events: {
+          [Symbol.asyncIterator]() { return this; },
+          next() {
+            if (step === 0) {
+              step = 1;
+              return Promise.resolve({
+                value: { type: 'frame', bytes: makeMusicResponseFrame({ mp3Url: null, text: '' }) },
+                done: false,
+              });
+            }
+            if (step === 1) {
+              step = 2;
+              return new Promise((resolve) => {
+                setTimeout(() => {
+                  resolve({ value: { type: 'frame', bytes: makeMusicResponseFrame({ mp3Url: VALID_MP3_URL }) }, done: false });
+                }, 60);
+              });
+            }
+            return new Promise((resolve) => { waiting = resolve; });
+          },
+        },
+        cancel() {
+          waiting?.({ done: true });
+        },
+      };
+    },
+    downloadMusic: async () => {
+      mp3Downloads++;
+      return { data: mp3, format: 'mp3', mimeType: 'audio/mpeg' };
+    },
+  });
+  assert.equal(outMp3.tracks.length, 1);
+  assert.equal(mp3Downloads, 1);
+});
+
+test('Gateway POST /v1/music/generations routes lowest-sufficient-tier first (Free -> Plus -> Pro)', async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gw-music-tier-')));
+  fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new StateStore({ directory: dir, adminPassword: 'synthetic-music-tier-password' });
+  const createdKey = store.createKey('music-tier-key');
+  const apiKey = createdKey.key ?? createdKey;
+  const accountList = [
+    {
+      id: 'acc-pro',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 2, tier: 'pro' },
+    },
+    {
+      id: 'acc-plus',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 4, tier: 'plus' },
+    },
+    {
+      id: 'acc-free',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 1, tier: 'free' },
+    },
+  ];
+  const accounts = {
+    list: () => accountList,
+    get: (id) => accountList.find((a) => a.id === id) || accountList[0],
+    getValidAccessToken: async (id) => `tok-${id}`,
+    recordProviderSuccess: () => {},
+    close: () => {},
+  };
+  const mp3 = makeValidMp3Bytes();
+  const openedTokens = [];
+  const gw = createGateway({
+    store,
+    accounts,
+    allowFailover: true,
+    openTurn: (tok) => {
+      openedTokens.push(tok);
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: makeMusicResponseFrame() };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+    downloadGeneratedMusic: async () => ({ data: mp3, mimeType: 'audio/mpeg', filename: 'track.mp3' }),
+  });
+  const base = await gw.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => gw.close());
+
+  const postMusic = async (prompt) => {
+    const res = await fetch(`${base}/v1/music/generations`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt, model: 'lyria', format: 'mp3' }),
+    });
+    assert.equal(res.status, 200);
+    return await res.json();
+  };
+
+  await postMusic('Track 1 on Free');
+  assert.equal(openedTokens.at(-1), 'tok-acc-free', 'Lyria must prefer Free before Plus/Pro');
+
+  accountList[2].enabled = false; // disable Free
+  await postMusic('Track 2 spills to Plus');
+  assert.equal(openedTokens.at(-1), 'tok-acc-plus', 'Lyria must spill to Plus before Pro');
+
+  accountList[1].enabled = false; // disable Plus
+  await postMusic('Track 3 spills to Pro');
+  assert.equal(openedTokens.at(-1), 'tok-acc-pro', 'Lyria must spill to Pro when Free & Plus are unavailable');
+});

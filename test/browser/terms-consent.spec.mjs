@@ -88,7 +88,7 @@ for (const lang of ['en', 'zh-HK']) test(`terms controls at 390px in ${lang}: to
     await expect(page.locator('[role="tooltip"]')).toContainText(lang === 'en' ? 'requires accepted terms' : '未接受 Gemini 條款就無法使用');
     const tip = await page.locator('[role="tooltip"]').boundingBox(); expect(tip.x).toBeGreaterThanOrEqual(0); expect(tip.x + tip.width).toBeLessThanOrEqual(390);
     await expect(row(page)).toContainText(lang === 'en' ? 'Not confirmed' : '未確認');
-    await accept(page).click(); await expect(page.locator('#dialog-description')).toContainText(lang === 'en' ? 'not a model request' : '唔會發送模型請求');
+    await accept(page).click(); await expect(page.locator('#dialog-description')).toContainText(lang === 'en' ? 'not a model request' : '不會發送模型請求');
     await page.locator('#dialog-cancel').click(); await page.locator('#theme-toggle').click();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     const termsBox = await row(page).boundingBox(), detailsBox = await page.locator('[data-account-card="acc-0"] [data-action="open-drawer"]').boundingBox();

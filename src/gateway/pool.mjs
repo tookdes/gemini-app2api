@@ -5,9 +5,28 @@ import { OrderedRouting } from './ordered-routing.mjs';
 import { isExplicitQuotaFailure, isTransientQuotaDowngrade } from './quota-failover.mjs';
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
 import { TOOL_ERRORS, automaticRecoveryKind } from './automatic-recovery.mjs';
-import { ACCOUNT_MODELS, isProviderRejection, modelRoutingAllowed, isConfirmedFreeSubscription, verifiedState } from "./provider-state.mjs";
+import {
+  ACCOUNT_MODELS,
+  confirmedSubscriptionTier,
+  isConfirmedFreeSubscription,
+  isConfirmedHighResImageSubscription,
+  isProviderRejection,
+  modelRoutingAllowed,
+  verifiedState,
+} from "./provider-state.mjs";
 import { canonicalModel } from "../openai-contract.mjs";
 import { ModelTelemetry } from "./model-telemetry.mjs";
+
+// Default tier-conservation preference for models supported on lower tiers:
+// consume Free before Plus before Pro/Ultra so scarce paid quotas stay available
+// for tier-gated capabilities (Veo on Plus+, Neon/Carbon & 2K images on Pro+).
+export function defaultPreferTierOrderForModel(model) {
+  const canonical = canonicalModel(model);
+  if (canonical === "gemini-hydrogen" || canonical === "gemini-flash-lite" || canonical === "gemini-auto") {
+    return "lowest_first";
+  }
+  return null;
+}
 const keyOf = (owner, id) => crypto.createHash("sha256").update(owner + "\0" + id).digest("hex");
 const SAME_ACCOUNT_RECOVERY_KINDS = new Set([
   "transport",
@@ -156,6 +175,7 @@ export class AccountPool {
   #routing;
   #telemetry;
   #pacing = new Map();
+  #tierCursors = new Map();
   constructor(accounts, {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
@@ -277,8 +297,27 @@ export class AccountPool {
     for (const entry of this.#pacing.values()) clearTimeout(entry.timer);
     this.#pacing.clear();
   }
-  #isStructurallyEligible(account, model, autoRoute, { excludeConfirmedFree = false } = {}) {
-    return this.deploymentAllows(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model, autoRoute) && (!excludeConfirmedFree || !isConfirmedFreeSubscription(account));
+  #isStructurallyEligible(account, model, autoRoute, { excludeConfirmedFree = false, requireConfirmedHighResImageTier = false } = {}) {
+    return this.deploymentAllows(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model, autoRoute) && (!excludeConfirmedFree || !isConfirmedFreeSubscription(account)) && (!requireConfirmedHighResImageTier || isConfirmedHighResImageSubscription(account));
+  }
+  #tierRank(account, preferTierOrder) {
+    const tier = confirmedSubscriptionTier(account);
+    if (preferTierOrder === "high_first") {
+      if (tier === "pro" || tier === "ultra" || tier === "ultra_neon") return 0;
+      if (tier === "unknown") return 1;
+      if (tier === "free") return 2;
+      if (tier === "plus") return 3;
+      return 1;
+    }
+    if (preferTierOrder === "lowest_first" || preferTierOrder === "standard_first") {
+      if (tier === "free") return 0;
+      if (tier === "plus") return 1;
+      if (tier === "unknown") return 2;
+      if (tier === "pro") return 3;
+      if (tier === "ultra" || tier === "ultra_neon") return 4;
+      return 2;
+    }
+    return 0;
   }
   unavailableError(model, hint = {}) {
     model = canonicalModel(model);
@@ -302,15 +341,35 @@ export class AccountPool {
     }
     return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, autoRoute, hint) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
   }
-  #selectAccount(choices, { preferredAccountId = null, avoidAccountId = null } = {}) {
+  #selectAccount(choices, { preferredAccountId = null, avoidAccountId = null, preferTierOrder = null } = {}) {
     if (!choices.length) return null;
+    // Preserve active session / prefix-cache affinity before applying tier preference,
+    // unless that pinned account is explicitly being avoided after a failure.
+    if (preferredAccountId && preferredAccountId !== avoidAccountId) {
+      const pinned = choices.find(a => a.id === preferredAccountId);
+      if (pinned) return pinned;
+    }
     let candidates = choices;
     if (avoidAccountId) {
       const alternatives = candidates.filter(a => a.id !== avoidAccountId);
       if (alternatives.length) candidates = alternatives;
     }
-    const pinned = preferredAccountId ? candidates.find(a => a.id === preferredAccountId) : null;
-    return pinned ?? candidates[this.cursor++ % candidates.length];
+    let tierCursorKey = null;
+    if (preferTierOrder === "high_first" || preferTierOrder === "standard_first" || preferTierOrder === "lowest_first") {
+      let minRank = Infinity;
+      for (const acc of candidates) {
+        const rank = this.#tierRank(acc, preferTierOrder);
+        if (rank < minRank) minRank = rank;
+      }
+      candidates = candidates.filter(acc => this.#tierRank(acc, preferTierOrder) === minRank);
+      tierCursorKey = `${preferTierOrder}:${minRank}`;
+    }
+    if (tierCursorKey !== null) {
+      const idx = this.#tierCursors.get(tierCursorKey) ?? 0;
+      this.#tierCursors.set(tierCursorKey, (idx + 1) % 0x7fffffff);
+      return candidates[idx % candidates.length];
+    }
+    return candidates[this.cursor++ % candidates.length];
   }
   selectionHintFor(owner, sessionId, model = "gemini-neon") {
     if (typeof owner !== "string" || !owner || typeof sessionId !== "string" || !sessionId) return null;
@@ -329,7 +388,14 @@ export class AccountPool {
       : (selectionHint ?? {});
     const choices = this.available(model, hint.autoRoute, { ...hint, ...eligibility });
     const routing = hint.routing ?? this.#routing;
-    const account = routing.strict ? choices[0] : this.#selectAccount(choices, hint);
+    const effectivePreferTierOrder =
+      eligibility?.preferTierOrder !== undefined
+        ? eligibility.preferTierOrder
+        : defaultPreferTierOrderForModel(model);
+    const account = routing.strict ? choices[0] : this.#selectAccount(choices, {
+      ...hint,
+      preferTierOrder: effectivePreferTierOrder,
+    });
     if (!account) return null;
     const stat = this.stats(account.id);
     stat.inFlight++;
@@ -436,8 +502,18 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, autoRoute, acquireOrderedSlot = null, excludeConfirmedFree = false }, execute) {
+  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, autoRoute, acquireOrderedSlot = null, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, preferTierOrder = undefined }, execute) {
+    const eligibility = (excludeConfirmedFree || requireConfirmedHighResImageTier)
+      ? {
+          ...(excludeConfirmedFree ? { excludeConfirmedFree: true } : {}),
+          ...(requireConfirmedHighResImageTier ? { requireConfirmedHighResImageTier: true } : {}),
+        }
+      : undefined;
     model = canonicalModel(model);
+    const effectivePreferTierOrder =
+      preferTierOrder !== undefined
+        ? preferTierOrder
+        : defaultPreferTierOrderForModel(model);
     if (!ACCOUNT_MODELS.includes(model)) {
       reservation?.release();
       throw fault("UNSUPPORTED_MODEL");
@@ -519,7 +595,7 @@ export class AccountPool {
         const carried = attempt === 0 ? boundaryRecovery : null;
 
         if (routing.strict) {
-          const hint = { routing, autoRoute, excludeConfirmedFree, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
+          const hint = { routing, autoRoute, excludeConfirmedFree, requireConfirmedHighResImageTier, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
           // Revalidate pre-admission grants: the selected account could have
           // exhausted (or recovered) while the handler waited for its turn.
           let target = routing.target(this.accounts.list(), model, autoRoute, hint);
@@ -548,7 +624,7 @@ export class AccountPool {
 
         if (attempt === 0 && reservation) {
           const candidate = this.accounts.list().find(a => a.id === reservation.accountId);
-          if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree }) && reservation.adopt()) {
+          if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree, requireConfirmedHighResImageTier }) && reservation.adopt()) {
             account = candidate;
             stat = this.stats(account.id);
             preReserved = true;
@@ -559,12 +635,12 @@ export class AccountPool {
         }
 
         if (!account && heldSlot) {
-          const alternatives = this.available(model, autoRoute, { routing, excludeConfirmedFree }).filter(a => !tried.has(a.id));
+          const alternatives = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier }).filter(a => !tried.has(a.id));
           if (alternatives.length > 0) {
             // Atomically claim the alternative account's slot BEFORE releasing heldSlot
             // (releasing triggers admission.pump() synchronously, which could otherwise
             // take the alternative's last slot and push its inFlight past 2).
-            const alt = this.#selectAccount(alternatives);
+            const alt = this.#selectAccount(alternatives, { preferTierOrder: effectivePreferTierOrder });
             const altStat = this.stats(alt.id);
             altStat.inFlight++;
             account = alt;
@@ -575,7 +651,7 @@ export class AccountPool {
             this.#releaseAccount(slot.accountId, slot.stat);
           } else {
             const candidate = this.accounts.list().find(a => a.id === heldSlot.accountId);
-            if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree })) {
+            if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree, requireConfirmedHighResImageTier })) {
               account = candidate;
               stat = heldSlot.stat;
               preReserved = true;
@@ -590,14 +666,15 @@ export class AccountPool {
         }
 
         if (!account) {
-          let choices = this.available(model, autoRoute, { routing, excludeConfirmedFree }).filter(a => !tried.has(a.id));
+          let choices = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier }).filter(a => !tried.has(a.id));
           if (!choices.length && sameAccountRetryId) {
-            choices = this.available(model, autoRoute, { routing, excludeConfirmedFree }).filter(a => a.id === sameAccountRetryId);
+            choices = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier }).filter(a => a.id === sameAccountRetryId);
             sameAccountRetryId = null;
           }
           account = this.#selectAccount(choices, {
             preferredAccountId: preferredId,
             avoidAccountId: carried?.accountId ?? null,
+            preferTierOrder: effectivePreferTierOrder,
           });
         }
         if (!account) {
@@ -657,7 +734,7 @@ export class AccountPool {
             quotaFailures++;
             continue;
           }
-          const hasAlternative = this.available(model, autoRoute, { routing, excludeConfirmedFree }).some(a => !tried.has(a.id));
+          const hasAlternative = this.available(model, autoRoute, { routing, excludeConfirmedFree, requireConfirmedHighResImageTier }).some(a => !tried.has(a.id));
           const decision = planRetry(
             {
               error,

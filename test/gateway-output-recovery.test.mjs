@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { NativeDirectProvider } from '../src/native-provider.mjs';
-import { isVerifiedEmptyResponse } from '../src/gateway/output-recovery.mjs';
+import { isVerifiedEmptyResponse, decodeThoughtPayload, inspectNativeOutput } from '../src/gateway/output-recovery.mjs';
 import { safeNativeEvidence } from '../src/gateway/native-evidence.mjs';
 import { lengthDelimited as m, varintField as v } from '../native-wire/protobuf.mjs';
 import { fixture, tools, responseTools, toolBlock } from './gateway-fixture.mjs';
@@ -318,4 +318,50 @@ test('F1: mid-stream refusal or downgrade after committed >2KB prose or tool cal
     assert.equal(respEvents.at(-1).response.status, 'incomplete');
     assert.equal(respEvents.at(-1).response.error?.code, expectedCode);
   }
+});
+
+test('decodeThoughtPayload preserves plaintext starting with newline-length trap, unwraps 12.1.1 fallback, and rejects control bytes', () => {
+  // 78-byte plain UTF-8 string starting with "\nL" (0x0a 0x4c, where 0x4c === 76 === 78 - 2):
+  // looks superficially like protobuf field 1 (wire 2, len 76) but is valid UTF-8 plaintext!
+  const trap = '\nL' + 'a'.repeat(76);
+  assert.equal(Buffer.byteLength(trap, 'utf8'), 78);
+  assert.equal(decodeThoughtPayload(Buffer.from(trap, 'utf8')), trap);
+
+  // Direct UTF-8 with disallowed C0 control byte fails closed when not valid 12.1.1 protobuf.
+  assert.equal(decodeThoughtPayload(Buffer.from('bad\x00thought', 'utf8')), null);
+  assert.equal(decodeThoughtPayload(Buffer.from([0xff, 0xfe, 0xfd])), null);
+
+  // Protobuf-wrapped 12.1.1 payload (length 15 -> 0x0f C0 control byte in raw wrapper) unwraps cleanly.
+  const wrapped = m(1, Buffer.from('Wrapped thought', 'utf8'));
+  assert.equal(decodeThoughtPayload(wrapped), 'Wrapped thought');
+
+  // inspectNativeOutput only decodes thoughts when includeThoughts=true and never leaks thought text into returned evidence.
+  const clientFields = [
+    { number: 1, wire: 2, payload: m(12, m(1, Buffer.from('Secret reasoning'))) },
+  ];
+  let calledDefault = false;
+  const evOff = inspectNativeOutput(clientFields, null, {
+    includeThoughts: false,
+    onThoughtText: () => { calledDefault = true; },
+  });
+  assert.equal(calledDefault, false);
+  assert.equal(evOff.nativeThoughtsPresent, true);
+  assert.equal(Object.hasOwn(evOff, 'thoughtText'), false);
+  assert.equal(JSON.stringify(evOff).includes('Secret reasoning'), false);
+
+  let decoded = null;
+  const evOn = inspectNativeOutput(clientFields, null, {
+    includeThoughts: true,
+    onThoughtText: (t) => { decoded = t; },
+  });
+  assert.equal(decoded, 'Secret reasoning');
+  assert.equal(evOn.nativeThoughtsPresent, true);
+  assert.equal(Object.hasOwn(evOn, 'thoughtText'), false);
+  assert.equal(JSON.stringify(evOn).includes('Secret reasoning'), false);
+
+  // Sticky 12.1.1 preference (P2-2): once a prior frame proved 12.1.1 wrapping,
+  // 40-byte wrapped payload (len 0x28 = '(') unwraps cleanly instead of returning "\n(...".
+  const wrapped40 = m(1, Buffer.from('x'.repeat(40), 'utf8'));
+  assert.equal(decodeThoughtPayload(wrapped40, { preferWrapped: true }), 'x'.repeat(40));
+  assert.equal(decodeThoughtPayload(wrapped40, { preferWrapped: false }), '\n(' + 'x'.repeat(40));
 });

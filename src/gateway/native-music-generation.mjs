@@ -25,6 +25,11 @@ import {
   extractClientGeneratePayload,
   extractModelDisplayName,
 } from './native-image-generation.mjs';
+import {
+  consumeNativeMediaTurn,
+  DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+  DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
+} from './native-media-turn.mjs';
 
 export const MAX_MUSIC_GEN_PROMPT_BYTES = 32 * 1024;
 export const MAX_GENERATED_MUSIC_AUDIO_BYTES = 30 * 1024 * 1024;
@@ -251,8 +256,11 @@ export async function generateNativeMusicAsset(
     signal,
     deadlineAt,
     timeoutMs = DEFAULT_MUSIC_GEN_TIMEOUT_MS,
+    postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+    postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     openTurn = defaultOpenDirectTurn,
     onGenerationCommitted,
+    diagnostics,
     now = Date.now,
   } = {},
 ) {
@@ -268,6 +276,7 @@ export async function generateNativeMusicAsset(
     reject('NATIVE_TURN_TIMEOUT', 'Music generation deadline expired before starting.', 504);
   }
 
+  diagnostics?.setPhase?.('open');
   const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
   const turn = openTurn(accessToken, {
     messages: [{ role: 'user', content: normalizedRequest.prompt }],
@@ -279,13 +288,13 @@ export async function generateNativeMusicAsset(
     nativeToolMode: 'music_generation',
     timeoutMs: Math.max(1, Math.min(remainingMs(), 600_000)),
     signal,
+    onHeaders: () => diagnostics?.recordHeaders?.(),
   });
 
   let latestTracks = [];
   let latestText = '';
   let attribution = null;
   let modelDisplayName = null;
-  let endEvent = null;
   let hadMalformedFrame = false;
   let committed = false;
   const markCommitted = () => {
@@ -296,27 +305,42 @@ export async function generateNativeMusicAsset(
     }
   };
 
+  let turnResult;
   try {
-    for await (const ev of turn.events) {
-      if (ev.type === 'frame') {
-        const extracted = extractClientGeneratePayload(ev.bytes);
+    turnResult = await consumeNativeMediaTurn(turn, {
+      signal,
+      deadlineAt: effectiveDeadlineAt,
+      now,
+      mediaLabel: 'music',
+      postCompleteGraceMs,
+      postAssetIdleMs,
+      diagnostics,
+      onCommit: markCommitted,
+      onFrame: (frameBytes) => {
+        const extracted = extractClientGeneratePayload(frameBytes);
         if (extracted.status === 'malformed') {
           hadMalformedFrame = true;
-          continue;
+          return { malformed: true };
         }
-        if (extracted.status !== 'present') continue;
+        if (extracted.status !== 'present') return {};
         let fields;
         try {
           fields = parse(extracted.payload);
         } catch {
           hadMalformedFrame = true;
-          continue;
+          return { malformed: true };
         }
+        let modelCompleted = false;
+        let sawTextField = false;
         try {
           const decoded = decodeClientGenerateResponseFields(fields);
           if (decoded.attribution) attribution = decoded.attribution;
           const text = decoded.models?.[0]?.text;
-          if (typeof text === 'string' && text.length) latestText = text;
+          if (typeof text === 'string') {
+            latestText = text;
+            sawTextField = true;
+          }
+          if (decoded.completed === true) modelCompleted = true;
         } catch {
           hadMalformedFrame = true;
         }
@@ -324,31 +348,46 @@ export async function generateNativeMusicAsset(
         if (displayName) modelDisplayName = displayName;
         const detailed = decodeGeneratedMusicDetailed(fields);
         if (detailed.malformed) hadMalformedFrame = true;
-        if (detailed.hasGeneratedTrackEvidence || detailed.tracks.length > 0) {
-          markCommitted();
-        }
         if (detailed.tracks.length > 0) {
           latestTracks = detailed.tracks;
         }
-      } else if (ev.type === 'end') {
-        endEvent = ev;
-      }
-    }
+        const requestedFormat = normalizedRequest.format;
+        const hasRequestedTrack = latestTracks.some((t) =>
+          requestedFormat === 'mp4' ? Boolean(t.videoUrl) : Boolean(t.audioUrl),
+        );
+        const cleanedText = latestText.replace(MUSIC_PLACEHOLDER_RE, '').trim();
+        const assetSignature = hasRequestedTrack
+          ? latestTracks.map((t) => `${t.audioUrl || ''}|${t.videoUrl || ''}|${t.coverUrl || ''}`).join('\n')
+          : null;
+        return {
+          hasAsset: hasRequestedTrack,
+          assetSignature,
+          ...(sawTextField ? { hasTerminalText: cleanedText.length > 0 } : {}),
+          hasEvidence: detailed.hasGeneratedTrackEvidence === true || detailed.tracks.length > 0,
+          modelCompleted,
+          malformed: hadMalformedFrame,
+        };
+      },
+    });
   } catch (err) {
     if (committed) {
       throw ensureCommittedError(err);
     }
     throw err;
-  } finally {
-    try { turn.cancel?.(); } catch {}
   }
 
-  const terminalError = classifyNativeTurnEnd(endEvent, { signal, mediaLabel: 'music' });
-  if (terminalError) {
-    if (committed) {
-      terminalError.generationCommitted = true;
+  if (turnResult.exitReason === 'wire_end') {
+    const terminalError = classifyNativeTurnEnd(turnResult.endEvent, { signal, mediaLabel: 'music' });
+    if (terminalError) {
+      if (committed) {
+        terminalError.generationCommitted = true;
+      }
+      throw terminalError;
     }
-    throw terminalError;
+  } else if (signal?.aborted) {
+    const cancelErr = fault('REQUEST_CANCELLED', 499);
+    cancelErr.publicMessage = 'Music generation request was cancelled.';
+    throw committed ? ensureCommittedError(cancelErr) : cancelErr;
   }
 
   if (!latestTracks.length) {
@@ -380,6 +419,8 @@ export async function generateNativeMusicAsset(
     attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
     modelDisplayName: modelDisplayName || null,
     tracks: latestTracks,
+    exitReason: turnResult.exitReason,
+    wireEnded: turnResult.wireEnded,
   };
 }
 
@@ -395,12 +436,15 @@ export async function runNativeMusicGeneration(
     timeoutMs = DEFAULT_MUSIC_GEN_TIMEOUT_MS,
     downloadTimeoutMs = DEFAULT_GENERATED_MUSIC_DOWNLOAD_TIMEOUT_MS,
     coverTimeoutMs = MAX_SUPPLEMENTAL_COVER_TIMEOUT_MS,
+    postCompleteGraceMs = DEFAULT_MEDIA_POST_COMPLETE_GRACE_MS,
+    postAssetIdleMs = DEFAULT_MEDIA_POST_ASSET_IDLE_MS,
     maxBytes,
     refreshAccessToken,
     openTurn = defaultOpenDirectTurn,
     downloadMusic = downloadGeneratedMusic,
     downloadCover = downloadGeneratedImage,
     onGenerationCommitted,
+    diagnostics,
     now = Date.now,
   } = {},
 ) {
@@ -409,8 +453,11 @@ export async function runNativeMusicGeneration(
     signal,
     deadlineAt: effectiveDeadlineAt,
     timeoutMs,
+    postCompleteGraceMs,
+    postAssetIdleMs,
     openTurn,
     onGenerationCommitted,
+    diagnostics,
     now,
   });
 
@@ -447,6 +494,7 @@ export async function runNativeMusicGeneration(
         return null;
       }
       refreshedOnce = true;
+      diagnostics?.setPhase?.('download_auth_refresh');
       try {
         const fresh = await refreshAccessToken();
         if (typeof fresh === 'string' && fresh && !/\s/.test(fresh)) {
@@ -454,11 +502,15 @@ export async function runNativeMusicGeneration(
           return fresh;
         }
         return null;
-      } catch {
+      } catch (refreshErr) {
+        if (signal?.aborted || refreshErr?.code === 'NATIVE_TURN_TIMEOUT' || refreshErr?.code === 'REQUEST_CANCELLED') {
+          throw ensureCommittedError(refreshErr);
+        }
         return null;
       }
     };
 
+    diagnostics?.setPhase?.('download');
     let downloaded;
     try {
       downloaded = await downloadMusic(mediaUrl, activeToken, {
@@ -481,6 +533,7 @@ export async function runNativeMusicGeneration(
             { generationCommitted: true },
           );
         }
+        diagnostics?.setPhase?.('download');
         try {
           downloaded = await downloadMusic(mediaUrl, freshToken, {
             format,

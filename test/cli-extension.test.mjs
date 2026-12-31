@@ -119,7 +119,7 @@ test('models command lists direct oauth models in text and JSON (ignoring GEMINI
   const auto = oauthData.models.find((m) => m.id === 'gemini-auto');
   assert.deepEqual(neon, {
     id: 'gemini-neon',
-    contextWindow: 512000,
+    contextWindow: 256000,
     maxOutputTokens: 16384,
     thinking: true,
     default: true,
@@ -158,7 +158,7 @@ test('models command lists gemini-carbon with Neon-equivalent metadata in the di
   assert.deepEqual(oauthData.models.map((m) => m.id), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto']);
   assert.deepEqual(oauthData.models.find((m) => m.id === 'gemini-carbon'), {
     id: 'gemini-carbon',
-    contextWindow: 512000,
+    contextWindow: 256000,
     maxOutputTokens: 16384,
     thinking: true,
     default: false,

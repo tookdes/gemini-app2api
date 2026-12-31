@@ -29,6 +29,7 @@ import {
 import {
   DEFAULT_VIDEO_GEN_TIMEOUT_MS,
   MAX_VIDEO_GEN_REFERENCE_IMAGES,
+  VIDEO_GEN_FORMATS,
   normalizeVideoAspectRatio,
   resolveVideoGenModelSpec,
 } from '../../src/gateway/native-video-generation.mjs';
@@ -77,7 +78,7 @@ function readCliVersion() {
       // Try fallback manifest path.
     }
   }
-  return '0.1.12';
+  return '0.1.13';
 }
 
 export const CLI_VERSION = readCliVersion();
@@ -90,7 +91,7 @@ Usage:
   gemini-app search [options] [query...]   Google Search-grounded query with citations
   gemini-app image [options] [prompt...]   Generate or edit images via Nano Banana (2K Pro / 1K Plus)
   gemini-app music [options] [prompt...]   Generate full music tracks (MP3/MP4 + cover art) via Lyria 3.5
-  gemini-app video [options] [prompt...]   Generate MP4 videos (16:9 or 9:16) via Veo (AI Plus / Pro / Ultra)
+  gemini-app video [options] [prompt...]   Generate MP4 videos or animated GIFs (16:9/9:16) via Veo (AI Plus / Pro / Ultra)
   gemini-app youtube [options] <url> [prompt...]  Watch & analyze a public YouTube video
   gemini-app quota [--json]                Check subscription tier and remaining quota
   gemini-app models [--json]               List available Gemini models and context windows
@@ -144,12 +145,13 @@ Options for \`music\`:
       --timeout <seconds>     Overall timeout in seconds (1..600, default: 180)
 
 Options for \`video\`:
+      --format <mp4|gif>      Output format: mp4 (default, video with audio) or gif (animated GIF)
   -r, --reference <path|url>  Attach a reference image for image-to-video (repeatable, max 3; alias: -i/--image)
   -a, --aspect-ratio <ratio>  Aspect ratio: 16:9 (default, or landscape) or 9:16 (or portrait)
       --thumbnail <path>      Optional create-only file path to save the video thumbnail image
   -m, --model <id>            veo (default), veo-3
-  -o, --output <path>         Save MP4 video to file (create-only; use \`-o -\` to pipe raw bytes to stdout)
-      --json                  Emit structured JSON metadata (path, mimeType, width, height, durationMs, bytes)
+  -o, --output <path>         Save MP4/GIF to file (create-only; use \`-o -\` to pipe raw bytes to stdout)
+      --json                  Emit structured JSON metadata (path, format, mimeType, width, height, durationMs, bytes)
       --timeout <seconds>     Overall timeout in seconds (1..600, default: 300)
 
 Options for \`youtube\`:
@@ -527,7 +529,7 @@ function parseCommandArgs(command, rawArgs) {
     search: new Set(['help', 'json', 'noSources', 'system', 'systemFile', 'output', 'timeout']),
     image: new Set(['help', 'json', 'model', 'reference', 'image', 'aspectRatio', 'output', 'timeout']),
     music: new Set(['help', 'json', 'model', 'format', 'cover', 'output', 'timeout']),
-    video: new Set(['help', 'json', 'model', 'reference', 'image', 'aspectRatio', 'thumbnail', 'output', 'timeout']),
+    video: new Set(['help', 'json', 'model', 'format', 'reference', 'image', 'aspectRatio', 'thumbnail', 'output', 'timeout']),
     youtube: new Set(['help', 'json', 'model', 'thinking', 'system', 'systemFile', 'output', 'timeout']),
     quota: new Set(['help', 'json', 'timeout']),
     models: new Set(['help', 'json']),
@@ -619,8 +621,9 @@ function parseCommandArgs(command, rawArgs) {
     }
     if (key === 'format') {
       const normalized = value.trim().toLowerCase();
-      if (!MUSIC_GEN_FORMATS.includes(normalized)) {
-        throw usageError(`Unsupported --format "${value}". Supported: ${MUSIC_GEN_FORMATS.join(', ')}`);
+      const supportedFormats = command === 'video' ? VIDEO_GEN_FORMATS : MUSIC_GEN_FORMATS;
+      if (!supportedFormats.includes(normalized)) {
+        throw usageError(`Unsupported --format "${value}". Supported: ${supportedFormats.join(', ')}`);
       }
       opts.format = normalized;
       return;
@@ -1422,6 +1425,7 @@ export async function runGeminiCli(
       const generated = await handlers.runGeminiGenerateVideo(
         {
           prompt,
+          ...(parsed.format !== undefined ? { format: parsed.format } : {}),
           ...(parsed.aspectRatio !== undefined ? { aspect_ratio: parsed.aspectRatio } : {}),
           ...(parsed.model !== undefined ? { model: parsed.model } : {}),
           ...(parsed.images.length ? { images: buildImageArgs(parsed.images) } : {}),
@@ -1459,13 +1463,14 @@ export async function runGeminiCli(
         return 0;
       }
       let savedPath;
+      const isGif = generated.format === 'gif';
       try {
         savedPath = await saveGeneratedMediaFile(
           generated.data,
           generated.mimeType,
           parsed.output || null,
           cwd,
-          { filenamePrefix: 'gemini-video', createDefaultDirMode: 0o755, baseDir: cwd, mediaLabel: 'video', saveErrorCode: 'VIDEO_SAVE_FAILED' },
+          { filenamePrefix: isGif ? 'gemini-gif' : 'gemini-video', createDefaultDirMode: 0o755, baseDir: cwd, mediaLabel: isGif ? 'GIF' : 'video', saveErrorCode: 'VIDEO_SAVE_FAILED' },
         );
       } catch (saveErr) {
         if (saveErr && typeof saveErr === 'object') saveErr.generationCommitted = true;
@@ -1496,6 +1501,7 @@ export async function runGeminiCli(
               ...(savedThumbnailPath ? { thumbnailPath: savedThumbnailPath } : {}),
               ...(thumbnailWarning ? { thumbnailWarning } : {}),
               aspectRatio: generated.aspectRatio,
+              format: generated.format,
               mimeType: generated.mimeType,
               filename: generated.filename,
               bytes: generated.data.length,

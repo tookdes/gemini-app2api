@@ -10,10 +10,17 @@ import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../..
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
+import { ContinuationCache } from '../../src/gateway/continuation-cache.mjs';
 import { resolveOAuthConfig } from '../pi/auth.js';
 import { PROVIDER_ID, PROVIDER_NAME, buildOpenCodeV2Models, isModelExcludedForTier } from './models.js';
 import { createOpenCodeFetch } from './fetch.js';
-import { resolveOpenCodeAcceptTerms } from './auth.js';
+import {
+  parseOpenCodeTimeoutMs,
+  resolveOpenCodeAcceptTerms,
+  resolveOpenCodePrefixCache,
+  resolveOpenCodeStreamThoughts,
+  resolveOpenCodeTimeoutMs,
+} from './auth.js';
 
 export const OPENCODE_V2_PLUGIN_ID = 'opencode-gemini-app';
 export const OPENCODE_V2_OAUTH_METHOD_ID = 'google-gemini-oauth';
@@ -21,7 +28,6 @@ export const BRIDGE_TOKEN_HEADER = 'x-gemini-app-bridge-token';
 
 const MAX_BRIDGE_BODY_BYTES = 64 * 1024 * 1024;
 const MAX_BRIDGE_TOTAL_BODY_BYTES = 128 * 1024 * 1024;
-const BRIDGE_TIMEOUT_MS = 300_000;
 const BRIDGE_CANONICAL_CHAT_URL = 'http://127.0.0.1/v1/chat/completions';
 
 function computeExpiresAtMs(expiresInSeconds, now = Date.now) {
@@ -263,9 +269,16 @@ export async function startOpenCodeV2Bridge({
         req.on('close', onDisconnect);
       }
 
+      const forwardHeaders = { 'content-type': req.headers['content-type'] || 'application/json' };
+      const rawMagpieEffort = req.headers['x-magpie-effort'];
+      const magpieEffort = Array.isArray(rawMagpieEffort) ? rawMagpieEffort[0] : rawMagpieEffort;
+      if (typeof magpieEffort === 'string' && magpieEffort.trim()) {
+        forwardHeaders['x-magpie-effort'] = magpieEffort.trim();
+      }
+
       const fetchPromise = openCodeFetch(BRIDGE_CANONICAL_CHAT_URL, {
         method: 'POST',
-        headers: { 'content-type': req.headers['content-type'] || 'application/json' },
+        headers: forwardHeaders,
         body: bodyBuffer,
         signal: abortController.signal,
       });
@@ -412,6 +425,8 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
   const {
     env = process.env,
     acceptTerms = resolveOpenCodeAcceptTerms(env),
+    streamThoughts = resolveOpenCodeStreamThoughts(env),
+    prefixCache = resolveOpenCodePrefixCache(env),
     startLoopbackLogin = defaultStartLoopbackLogin,
     refreshNativeCredential = defaultRefreshNativeCredential,
     acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
@@ -423,10 +438,11 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
     openTurn,
     uploadImages,
     now = Date.now,
-    timeoutMs = BRIDGE_TIMEOUT_MS,
+    timeoutMs = undefined,
     maxBodyBytes = MAX_BRIDGE_BODY_BYTES,
     maxTotalBodyBytes = Math.max(maxBodyBytes, MAX_BRIDGE_TOTAL_BODY_BYTES),
   } = deps;
+  const effectiveTimeoutMs = parseOpenCodeTimeoutMs(timeoutMs) ?? resolveOpenCodeTimeoutMs(env);
   const subscriptionFetch = fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscription;
 
   return {
@@ -435,6 +451,13 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
       let activeTier = 'unknown';
       let appliedModelTier = 'unknown';
       let accountEpoch = 0;
+      const prefixCacheEnabled = Boolean(prefixCache);
+      const continuationCache = prefixCacheEnabled ? new ContinuationCache() : null;
+      const bumpAccountEpoch = () => {
+        const prev = accountEpoch;
+        accountEpoch++;
+        continuationCache?.evictByOwner(`oc:${prev}`);
+      };
       let switchGeneration = 0;
       let currentConnKey = null;
       let currentIdentity = null;
@@ -583,7 +606,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
               currentIdentity = snap.cred.refresh;
               forcedCred = null;
               tierState = { identity: null, tier: 'unknown' };
-              accountEpoch++;
+              bumpAccountEpoch();
             }
             const metaTier = verifiedMetaTier(snap.cred.metadata);
             if (metaTier) {
@@ -600,7 +623,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
               currentIdentity = null;
               forcedCred = null;
               tierState = { identity: null, tier: 'unknown' };
-              accountEpoch++;
+              bumpAccountEpoch();
             }
             activeTier = 'unknown';
           }
@@ -680,7 +703,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
             currentIdentity = null;
             forcedCred = null;
             tierState = { identity: null, tier: 'unknown' };
-            accountEpoch++;
+            bumpAccountEpoch();
           }
           activeTier = 'unknown';
           throw Object.assign(new Error('Google Gemini OAuth session is signed out. Connect Google Gemini in OpenCode to sign in.'), {
@@ -694,7 +717,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
           currentIdentity = cred.refresh;
           forcedCred = null;
           tierState = { identity: null, tier: 'unknown' };
-          accountEpoch++;
+          bumpAccountEpoch();
         }
         const activeEpoch = accountEpoch;
         const startGen = switchGeneration;
@@ -796,9 +819,13 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
       const openCodeFetch = createOpenCodeFetch({
         resolveAccessToken,
         getSubscriptionTier: () => activeTier,
+        getAccountEpoch: () => accountEpoch,
         ...(openTurn ? { openTurn } : {}),
         ...(uploadImages ? { uploadImages } : {}),
-        timeoutMs,
+        streamThoughts: Boolean(streamThoughts),
+        prefixCache: prefixCacheEnabled,
+        ...(continuationCache ? { continuationCache } : {}),
+        timeoutMs: effectiveTimeoutMs,
       });
 
       const bridge = await startOpenCodeV2Bridge({ openCodeFetch, maxBodyBytes, maxTotalBodyBytes });
@@ -807,6 +834,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
       const disposeAll = async () => {
         if (disposed) return;
         disposed = true;
+        continuationCache?.clear();
         eventAbort.abort(new Error('OpenCode V2 plugin unloaded'));
         for (const session of [...activeLoginSessions]) {
           try { session.close('PLUGIN_UNLOADED'); } catch {}
@@ -965,7 +993,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
               },
               settings: {
                 baseURL: bridge.baseUrl,
-                timeout: timeoutMs,
+                timeout: effectiveTimeoutMs,
                 headerTimeout: false,
                 chunkTimeout: false,
               },

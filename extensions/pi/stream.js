@@ -1,13 +1,32 @@
+import crypto from 'node:crypto';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.mjs';
 import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
 import { NativeDirectProvider as DefaultNativeDirectProvider } from '../../src/native-provider.mjs';
 import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
+import { ContinuationCache } from '../../src/gateway/continuation-cache.mjs';
+import {
+  PLUGIN_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+  createContinuationTurn,
+  parseOptInBooleanEnv,
+} from '../../src/gateway/continuation-turn.mjs';
+import { CANONICAL_PROMPT_CHARS, normalizeChatRequest } from '../../src/openai-contract.mjs';
 import { buildChatPayload as defaultBuildChatPayload } from './transcript.js';
 import { estimateUsage as defaultEstimateUsage, measurePromptImagePayload } from '../../src/openai-usage.mjs';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
 
 const PREFIX_BYTES = 2048;
+const AUTH_RESOLVE_TIMEOUT_MS = 30_000;
+const PRESERVED_AUTH_ERROR_CODES = new Set([
+  'OAUTH_ACCOUNT_CHANGED',
+  'OAUTH_LOGGED_OUT',
+  'OAUTH_REFRESH_FAILED',
+  'ACCOUNT_LOGIN_REQUIRED',
+  'NATIVE_PERMISSION_OR_AUTH',
+  'NATIVE_TURN_ABORTED',
+  'NATIVE_TURN_TIMEOUT',
+  'REQUEST_CANCELLED',
+]);
 
 const ALLOWED_RECOVERY_KINDS = new Set([
   'transport',
@@ -185,6 +204,14 @@ class DefaultAssistantMessageEventStream {
   }
 }
 
+export function resolvePiStreamThoughts(env = process.env) {
+  return parseOptInBooleanEnv(env?.GEMINI_PI_STREAM_THOUGHTS);
+}
+
+export function resolvePiPrefixCache(env = process.env) {
+  return parseOptInBooleanEnv(env?.GEMINI_PI_PREFIX_CACHE);
+}
+
 export function defaultCreateAssistantMessageEventStream() {
   return new DefaultAssistantMessageEventStream();
 }
@@ -200,11 +227,29 @@ export function createGeminiStreamHandler({
   buildChatPayload = defaultBuildChatPayload,
   estimateUsage = defaultEstimateUsage,
   resolveAccessToken,
+  resolveCredentialIdentity = null,
+  streamThoughts,
+  getStreamThoughts,
+  prefixCache,
+  getPrefixCache,
+  continuationCache: providedContinuationCache = null,
+  env = process.env,
 } = {}) {
   if (typeof createAssistantMessageEventStream !== 'function') {
     throw new TypeError('createAssistantMessageEventStream is required');
   }
   const sharedBlobCache = createImageBlobCache();
+  let ownedContinuationCache = null;
+  const tokenHmacSecret = crypto.randomBytes(32);
+
+  const getContinuationCache = () => {
+    if (providedContinuationCache) return providedContinuationCache;
+    if (!ownedContinuationCache) ownedContinuationCache = new ContinuationCache();
+    return ownedContinuationCache;
+  };
+
+  const hmacTokenIdentity = (token) =>
+    `pi-tok:${crypto.createHmac('sha256', tokenHmacSecret).update(token).digest('hex')}`;
 
   function executeStream(model, context, options = {}, { simple = false } = {}) {
     const stream = createAssistantMessageEventStream();
@@ -229,16 +274,94 @@ export function createGeminiStreamHandler({
       };
 
       let started = false;
+      let localCallbackFailed = false;
       let textBuffer = '';
       let pendingSurrogate = '';
+      let pendingThinkingSurrogate = '';
       let publishedBytes = 0;
+      let publishedThoughtBytes = 0;
       let toolCallCount = 0;
       let textBlock = null;
+      let thinkingBlock = null;
       let observedThinking = null;
       let hasToolCalls = false;
 
+      const includeThoughts =
+        options?.streamThoughts !== undefined
+          ? Boolean(options.streamThoughts)
+          : typeof getStreamThoughts === 'function'
+            ? Boolean(getStreamThoughts())
+            : streamThoughts !== undefined
+              ? Boolean(streamThoughts)
+              : resolvePiStreamThoughts(env);
+
+      const isPrefixCacheEnabledNow = () => {
+        if (options?.cacheRetention === 'none') return false;
+        if (typeof getPrefixCache === 'function') return Boolean(getPrefixCache());
+        if (prefixCache !== undefined) return Boolean(prefixCache);
+        return resolvePiPrefixCache(env);
+      };
+      const requestPrefixCacheEnabled = isPrefixCacheEnabledNow();
+
       let promptChars = 0;
       let imageCount = 0;
+      let continuationTurn = null;
+
+      function ensureThinkingBlock() {
+        if (!thinkingBlock) {
+          thinkingBlock = { type: 'thinking', thinking: '' };
+          partial.content.push(thinkingBlock);
+          const contentIndex = partial.content.length - 1;
+          stream.push({ type: 'thinking_start', contentIndex, partial });
+        }
+        return thinkingBlock;
+      }
+
+      function emitRawThinking(delta) {
+        if (!delta) return;
+        const block = ensureThinkingBlock();
+        block.thinking += delta;
+        publishedThoughtBytes += Buffer.byteLength(delta, 'utf8');
+        const contentIndex = partial.content.indexOf(block);
+        stream.push({
+          type: 'thinking_delta',
+          contentIndex,
+          delta,
+          partial,
+        });
+      }
+
+      function endThinkingBlock({ flushPending = true } = {}) {
+        if (pendingThinkingSurrogate) {
+          pendingThinkingSurrogate = '';
+          if (flushPending) {
+            emitRawThinking('\uFFFD');
+          }
+        }
+        if (thinkingBlock) {
+          const contentIndex = partial.content.indexOf(thinkingBlock);
+          if (contentIndex !== -1) {
+            stream.push({
+              type: 'thinking_end',
+              contentIndex,
+              content: thinkingBlock.thinking,
+              partial,
+            });
+          }
+          thinkingBlock = null;
+        }
+      }
+
+      function emitThinking(delta) {
+        if (!delta) return;
+        endTextBlock({ flushPending: true });
+        const combined = pendingThinkingSurrogate + delta;
+        const { ready, trailing } = splitCompleteCodePoints(combined);
+        pendingThinkingSurrogate = trailing;
+        if (ready) {
+          emitRawThinking(ready);
+        }
+      }
 
       function ensureTextBlock() {
         if (!textBlock) {
@@ -287,6 +410,7 @@ export function createGeminiStreamHandler({
 
       function emitText(delta) {
         if (!delta) return;
+        endThinkingBlock({ flushPending: true });
         const combined = pendingSurrogate + delta;
         const { ready, trailing } = splitCompleteCodePoints(combined);
         pendingSurrogate = trailing;
@@ -297,7 +421,12 @@ export function createGeminiStreamHandler({
 
       async function startOutput({ flushAll = false } = {}) {
         if (!started) {
-          await options?.onResponse?.({ status: 200, headers: {} }, model);
+          try {
+            await options?.onResponse?.({ status: 200, headers: {} }, model);
+          } catch (cbErr) {
+            localCallbackFailed = true;
+            throw cbErr;
+          }
           started = true;
           stream.push({ type: 'start', partial });
         }
@@ -315,6 +444,7 @@ export function createGeminiStreamHandler({
       const getOutputCommitState = () => ({
         publishedBytes: started ? publishedBytes : 0,
         toolCallCount: started ? toolCallCount : 0,
+        streamCommitted: started,
       });
 
       try {
@@ -338,14 +468,109 @@ export function createGeminiStreamHandler({
           : 0;
         ({ imageCount } = measurePromptImagePayload(body));
 
+        let canonical = null;
+        if (requestPrefixCacheEnabled) {
+          canonical = normalizeChatRequest(body, {
+            allowAutoModel: true,
+            ...(imageCache?.size ? { _imageCache: imageCache } : {}),
+          });
+        }
+
+        const resolveBoundedCredentialSnapshot = async () => {
+          const reqSignal = options?.signal;
+          if (reqSignal?.aborted) {
+            throw Object.assign(new Error('Request aborted'), { code: 'NATIVE_TURN_ABORTED', status: 499 });
+          }
+          let timer = null;
+          let onAbort = null;
+          const rawPromise = (async () => {
+            if (typeof resolveAccessToken === 'function') {
+              const resolved = await resolveAccessToken({
+                signal: reqSignal,
+                apiKey: options?.apiKey,
+                model,
+              });
+              const token = typeof resolved === 'string'
+                ? resolved
+                : typeof resolved?.accessToken === 'string'
+                  ? resolved.accessToken
+                  : '';
+              if (!token) {
+                throw Object.assign(
+                  new Error(`No access token for provider ${model.provider}. Sign in with OAuth first.`),
+                  { code: 'ACCOUNT_LOGIN_REQUIRED', status: 401 },
+                );
+              }
+              const explicitId =
+                resolved && typeof resolved === 'object' && typeof resolved.accountId === 'string' && resolved.accountId
+                  ? resolved.accountId
+                  : null;
+              const isCurrent =
+                resolved && typeof resolved === 'object' && typeof resolved.isCurrent === 'function'
+                  ? resolved.isCurrent
+                  : null;
+              const accountId =
+                explicitId ||
+                (typeof resolveCredentialIdentity === 'function' ? resolveCredentialIdentity(token) : null) ||
+                (requestPrefixCacheEnabled ? hmacTokenIdentity(token) : 'pi-session');
+              return { token, accountId, isCurrent };
+            }
+            const token = options.apiKey;
+            const accountId =
+              (typeof resolveCredentialIdentity === 'function' ? resolveCredentialIdentity(token) : null) ||
+              (requestPrefixCacheEnabled ? hmacTokenIdentity(token) : 'pi-session');
+            return { token, accountId, isCurrent: null };
+          })();
+          rawPromise.catch(() => {});
+
+          const guardPromise = new Promise((_, reject) => {
+            onAbort = () => {
+              reject(Object.assign(new Error('Request aborted'), { code: 'NATIVE_TURN_ABORTED', status: 499 }));
+            };
+            if (reqSignal) reqSignal.addEventListener('abort', onAbort, { once: true });
+            timer = setTimeout(() => {
+              reject(Object.assign(new Error('Credential resolution timed out.'), { code: 'NATIVE_TURN_TIMEOUT', status: 504 }));
+            }, AUTH_RESOLVE_TIMEOUT_MS);
+            timer.unref?.();
+          });
+
+          try {
+            return await Promise.race([rawPromise, guardPromise]);
+          } catch (err) {
+            if (reqSignal?.aborted || err?.code === 'ABORT_ERR' || err?.name === 'AbortError') {
+              throw Object.assign(new Error('Request aborted'), { code: 'NATIVE_TURN_ABORTED', status: 499 });
+            }
+            if (PRESERVED_AUTH_ERROR_CODES.has(err?.code)) throw err;
+            throw Object.assign(
+              new Error(`Authentication failed for provider ${model.provider}. Run /login ${model.provider} to sign in again.`),
+              { code: 'OAUTH_REFRESH_FAILED', status: 401 },
+            );
+          } finally {
+            if (timer) clearTimeout(timer);
+            if (reqSignal && onAbort) reqSignal.removeEventListener('abort', onAbort);
+          }
+        };
+
+        let currentDispatchToken = null;
+        let activeSnapshotIsCurrent = null;
         const authManager = {
           getValidAccessToken: async () => {
+            if (currentDispatchToken !== null) {
+              const token = currentDispatchToken;
+              currentDispatchToken = null;
+              return token;
+            }
             if (typeof resolveAccessToken === 'function') {
-              const token = await resolveAccessToken({
+              const resolved = await resolveAccessToken({
                 signal: options?.signal,
                 apiKey: options?.apiKey,
                 model,
               });
+              const token = typeof resolved === 'string'
+                ? resolved
+                : typeof resolved?.accessToken === 'string'
+                  ? resolved.accessToken
+                  : '';
               if (!token) {
                 throw new Error(
                   `No access token for provider ${model.provider}. Sign in with OAuth first.`,
@@ -363,19 +588,41 @@ export function createGeminiStreamHandler({
           allowAutoModel: true,
         });
 
+        const resetPreOutputBuffer = () => {
+          textBuffer = '';
+          pendingSurrogate = '';
+          pendingThinkingSurrogate = '';
+          observedThinking = null;
+          delete partial.responseId;
+        };
+
+        const cachePartition =
+          typeof options?.sessionId === 'string' && options.sessionId.trim()
+            ? options.sessionId.trim()
+            : '';
+
         let attempts = 0;
         let recoveryCode;
         let recoveryReason;
+        let cleanTurnResult = null;
+        let salvaged = false;
 
         while (true) {
           try {
             const onDelta = async (event) => {
-              await options?.onProviderStreamEvent?.(event, model);
+              try {
+                await options?.onProviderStreamEvent?.(event, model);
+              } catch (cbErr) {
+                localCallbackFailed = true;
+                throw cbErr;
+              }
               if (!event || typeof event !== 'object') return;
 
               if (event.reset) {
                 if (!started) {
                   textBuffer = '';
+                  pendingSurrogate = '';
+                  pendingThinkingSurrogate = '';
                   return;
                 }
                 throw Object.assign(
@@ -389,6 +636,11 @@ export function createGeminiStreamHandler({
               }
               if (event.response?.id && !partial.responseId) {
                 partial.responseId = event.response.id;
+              }
+
+              if (includeThoughts && typeof event.reasoning_content === 'string' && event.reasoning_content.length > 0) {
+                await startOutput({ flushAll: false });
+                emitThinking(event.reasoning_content);
               }
 
               if (typeof event.content === 'string' && event.content.length > 0) {
@@ -405,6 +657,7 @@ export function createGeminiStreamHandler({
 
               if (event.call) {
                 await startOutput({ flushAll: true });
+                endThinkingBlock();
                 endTextBlock();
                 hasToolCalls = true;
                 toolCallCount++;
@@ -436,21 +689,97 @@ export function createGeminiStreamHandler({
               }
             };
 
-            const turnResult = await provider.runTurn('pi-session', body, onDelta, {
-              incrementalOutput: true,
-              deferToolCalls: true,
-              signal: options?.signal,
-              recoveryCode,
-              recoveryReason,
-              getOutputCommitState,
-              ...(imageCache?.size ? { imageCache } : {}),
-            });
+            let turnResult;
+            if (requestPrefixCacheEnabled && canonical) {
+              // Resolve ONE bounded credential snapshot per physical dispatch (with OpenClaw assertCurrent)
+              // and bind both lease selection and wire dispatch to that exact snapshot (no TOCTOU).
+              const snapshot = await resolveBoundedCredentialSnapshot();
+              activeSnapshotIsCurrent = snapshot.isCurrent;
+              if (!continuationTurn) {
+                continuationTurn = createContinuationTurn({
+                  cache: getContinuationCache(),
+                  enabled: true,
+                  isEnabled: () =>
+                    isPrefixCacheEnabledNow() &&
+                    (!activeSnapshotIsCurrent || activeSnapshotIsCurrent()),
+                  canonical,
+                  owner: snapshot.accountId,
+                  partition: cachePartition,
+                  availableAccountIds: new Set([snapshot.accountId]),
+                  signal: options?.signal,
+                  fallbackCodes: PLUGIN_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+                  delivery: {
+                    isReplayBlocked: () => started || localCallbackFailed,
+                    discard: resetPreOutputBuffer,
+                  },
+                });
+              }
+              currentDispatchToken = snapshot.token;
+              try {
+                turnResult = await continuationTurn.runAttempt({
+                  accountId: snapshot.accountId,
+                  recoveryCode,
+                  recoveryReason,
+                  onFallback: async ({ accountId: prevAccountId }) => {
+                    // Re-resolve fresh credentials before fallback replay and fail closed
+                    // if the credential identity changed so prompts never replay across accounts.
+                    const fallbackSnap = await resolveBoundedCredentialSnapshot();
+                    if (fallbackSnap.accountId !== prevAccountId) {
+                      throw Object.assign(
+                        new Error('Credential identity changed before continuation fallback.'),
+                        { code: 'OAUTH_ACCOUNT_CHANGED', status: 401 },
+                      );
+                    }
+                    activeSnapshotIsCurrent = fallbackSnap.isCurrent;
+                    currentDispatchToken = fallbackSnap.token;
+                    return {
+                      accountId: fallbackSnap.accountId,
+                      canSeed: true,
+                    };
+                  },
+                  dispatch: (wireOptions) =>
+                    provider.runTurn(
+                      snapshot.accountId,
+                      canonical,
+                      onDelta,
+                      {
+                        preNormalized: true,
+                        incrementalOutput: true,
+                        includeThoughts,
+                        deferToolCalls: true,
+                        signal: options?.signal,
+                        recoveryCode,
+                        recoveryReason,
+                        getOutputCommitState,
+                        ...(imageCache?.size ? { imageCache } : {}),
+                        ...(wireOptions.wireMessages ? { wireMessages: wireOptions.wireMessages } : {}),
+                        ...(wireOptions.continuation ? { continuation: wireOptions.continuation } : {}),
+                        captureContinuation: wireOptions.captureContinuation,
+                      },
+                    ),
+                });
+              } finally {
+                currentDispatchToken = null;
+              }
+            } else {
+              turnResult = await provider.runTurn('pi-session', body, onDelta, {
+                incrementalOutput: true,
+                includeThoughts,
+                deferToolCalls: true,
+                signal: options?.signal,
+                recoveryCode,
+                recoveryReason,
+                getOutputCommitState,
+                ...(imageCache?.size ? { imageCache } : {}),
+              });
+            }
             if (turnResult?.thinkingLevel !== undefined && turnResult.thinkingLevel !== null) {
               observedThinking = turnResult.thinkingLevel;
             }
             if (turnResult?.id && !partial.responseId) {
               partial.responseId = turnResult.id;
             }
+            cleanTurnResult = turnResult;
             break;
           } catch (turnError) {
             if (
@@ -465,10 +794,12 @@ export function createGeminiStreamHandler({
                 toolErrors: TOOL_ERRORS,
               })
             ) {
+              salvaged = true;
               break;
             }
             if (
               !started &&
+              !localCallbackFailed &&
               !options?.signal?.aborted &&
               turnError?.code !== 'NATIVE_TURN_ABORTED' &&
               turnError?.code !== 'REQUEST_CANCELLED'
@@ -479,10 +810,7 @@ export function createGeminiStreamHandler({
                 attempts++;
                 recoveryCode = turnError.code;
                 recoveryReason = turnError.toolProtocolReason ?? turnError.nativeEvidence?.toolProtocolReason ?? null;
-                textBuffer = '';
-                pendingSurrogate = '';
-                observedThinking = null;
-                delete partial.responseId;
+                resetPreOutputBuffer();
                 continue;
               }
             }
@@ -491,13 +819,29 @@ export function createGeminiStreamHandler({
         }
 
         await startOutput({ flushAll: true });
+        endThinkingBlock();
         endTextBlock();
 
-        const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+        const useCanonicalPromptChars =
+          continuationTurn?.active &&
+          Number.isFinite(canonical?.[CANONICAL_PROMPT_CHARS]) &&
+          canonical[CANONICAL_PROMPT_CHARS] > 0;
+        const effectivePromptChars = useCanonicalPromptChars
+          ? canonical[CANONICAL_PROMPT_CHARS]
+          : promptChars;
+        const cachedPromptChars = continuationTurn?.cachedPromptChars ?? 0;
+        const est = estimateUsage({
+          promptChars: effectivePromptChars,
+          imageCount,
+          outputBytes: publishedBytes + publishedThoughtBytes,
+          cachedPromptChars,
+        });
+        const cacheRead = est.prompt_tokens_details?.cached_tokens ?? 0;
+        const uncachedInput = Math.max(0, est.prompt_tokens - cacheRead);
         partial.usage = {
-          input: est.prompt_tokens,
+          input: uncachedInput,
           output: est.completion_tokens,
-          cacheRead: 0,
+          cacheRead,
           cacheWrite: 0,
           totalTokens: est.total_tokens,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -508,15 +852,19 @@ export function createGeminiStreamHandler({
         partial.stopReason = hasToolCalls ? 'toolUse' : 'stop';
         stream.push({ type: 'done', reason: partial.stopReason, message: partial });
         stream.end();
+        if (continuationTurn && cleanTurnResult && !salvaged && !options?.signal?.aborted) {
+          continuationTurn.commit(cleanTurnResult, { incomplete: Boolean(cleanTurnResult.incomplete) });
+        }
       } catch (error) {
+        endThinkingBlock({ flushPending: started });
         endTextBlock({ flushPending: started });
         const isAborted =
           options?.signal?.aborted ||
           error?.code === 'NATIVE_TURN_ABORTED' ||
           error?.code === 'REQUEST_CANCELLED';
         const stopReason = isAborted ? 'aborted' : 'error';
-        if (publishedBytes > 0 || promptChars > 0 || imageCount > 0) {
-          const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes });
+        if (publishedBytes > 0 || publishedThoughtBytes > 0 || promptChars > 0 || imageCount > 0) {
+          const est = estimateUsage({ promptChars, imageCount, outputBytes: publishedBytes + publishedThoughtBytes });
           partial.usage = {
             input: est.prompt_tokens,
             output: est.completion_tokens,
@@ -530,6 +878,8 @@ export function createGeminiStreamHandler({
         partial.errorMessage = formatFriendlyError(error, isAborted, model?.id);
         stream.push({ type: 'error', reason: stopReason, error: partial });
         stream.end();
+      } finally {
+        continuationTurn?.dispose();
       }
     })();
 

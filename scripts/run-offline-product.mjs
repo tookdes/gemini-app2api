@@ -120,16 +120,24 @@ async function main() {
   try {
     report.staged = stageProduct(stage);
     const parsedConcurrency = Number.parseInt(process.env.OFFLINE_TEST_CONCURRENCY || '', 10);
-    const defaultConcurrency = Math.max(1, Math.min(6, (typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length) || 4));
+    const cpuCount = (typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length) || 4;
+    const defaultCap = process.env.CI ? 6 : 10;
+    const defaultConcurrency = Math.max(1, Math.min(defaultCap, cpuCount));
     const concurrency = Math.max(1, Math.min(tests.length, Number.isSafeInteger(parsedConcurrency) && parsedConcurrency > 0 ? parsedConcurrency : defaultConcurrency));
     // Schedule the slowest standalone test files first so the pool does not wait on a late 15s tail.
     const heavyFirst = new Set([
+      'test/gateway-automatic-recovery.test.mjs',
       'test/gateway-startup.test.mjs',
       'test/gateway-internal-controller.test.mjs',
-      'test/gateway-automatic-recovery.test.mjs',
       'test/gateway-request-resumption.test.mjs',
+      'test/gateway-long-context-adversarial.test.mjs',
+      'test/gateway-native-search-api.test.mjs',
       'test/gateway-native-diagnostic.test.mjs',
+      'test/gateway-limits.test.mjs',
+      'test/gateway-context-compaction.test.mjs',
       'test/admin-v2-static.test.mjs',
+      'test/gateway-traffic-shaping.test.mjs',
+      'test/gateway-quota-failover.test.mjs',
     ]);
     const queue = tests
       .map((file, index) => ({ file, index }))

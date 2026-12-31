@@ -12,7 +12,7 @@ import { temporaryChatForAccountModel, MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, 
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
 import { safeNativeEvidence } from './gateway/native-evidence.mjs';
 import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
-import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.mjs';
+import { uploadNativeImages, createImageBlobCache, resolveNativeImageAttachments } from './gateway/image-upload.mjs';
 import { downloadRemoteImages } from './gateway/image-download.mjs';
 import { quotaDowngradeCode } from './gateway/quota-failover.mjs';
 import { inspectNativeOutput } from './gateway/output-recovery.mjs';
@@ -23,6 +23,7 @@ import { observeNative } from './gateway/native-diagnostic.mjs';
 export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, writeChatResponse, writeResponsesResponse };
 
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS, MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from './gateway/native-response-limits.mjs';
+const MAX_THOUGHT_STREAM_BYTES = 1024 * 1024;
 const fail = (code, status = 502) => { throw protocolError(code, status); };
 // Diagnosis only: identifies which guard produced a non-monotonic failure. Byte counts
 // and booleans travel with the error; no text and no identifiers.
@@ -114,7 +115,7 @@ function extractContinuationHandle(bytes) {
   }
   return { conversationId: decoded.conversationId, bytes: decoded.bytes };
 }
-function frameInfo(bytes) {
+function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(parse(bytes), 1003);
   if (!wrapper) return null; // Opaque continuation handles deliberately ignored.
@@ -157,7 +158,26 @@ function frameInfo(bytes) {
     }
     info.models = [{ responseId: info.responseId, text: info.text }];
   }
-  info.outputShape = inspectNativeOutput(fields, modelFields);
+  let thoughtText = null;
+  let thoughtWrapped = false;
+  info.outputShape = inspectNativeOutput(
+    fields,
+    modelFields,
+    includeThoughts
+      ? {
+          includeThoughts: true,
+          preferWrappedThought,
+          onThoughtText: (value, meta) => {
+            thoughtText = value;
+            if (meta?.wrapped) thoughtWrapped = true;
+          },
+        }
+      : undefined,
+  );
+  if (thoughtText !== null) {
+    info.thoughtText = thoughtText;
+    if (thoughtWrapped) info.thoughtWrapped = true;
+  }
   info.quotaObservation = decodePassiveQuota(client.payload, undefined, fields);
   return info;
 }
@@ -229,85 +249,30 @@ export class NativeDirectProvider {
   }
 
   async #resolveImageAttachments(accountId, token, images, { signal, timeoutMs, bypassCache = false } = {}) {
-    if (!images.length) return { attachments: [], usedCachedKeys: [] };
-    const uploadTimeoutMs = Math.min(timeoutMs, 180000);
-    const cache = !bypassCache ? this.blobCache : null;
-    const scope = `${accountId}:${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`;
-    const keys = images.map(img => (this.blobCache && Buffer.isBuffer(img.data) ? this.blobCache.keyOf(scope, img.mimeType, img.data) : null));
-    const attachments = new Array(images.length);
-    const usedCachedKeys = [];
-    const missImages = [];
-    const missKeyToSlot = new Map();
-    const missSlotIndices = [];
-    for (let i = 0; i < images.length; i++) {
-      const key = keys[i];
-      const cached = cache && key ? cache.get(key) : null;
-      if (cached && cached.mimeType === images[i].mimeType) {
-        attachments[i] = cached;
-        usedCachedKeys.push(key);
-        continue;
-      }
-      if (key && missKeyToSlot.has(key)) {
-        missSlotIndices[missKeyToSlot.get(key)].push(i);
-      } else {
-        const slot = missImages.length;
-        if (key) missKeyToSlot.set(key, slot);
-        missImages.push(images[i]);
-        missSlotIndices.push([i]);
-      }
-    }
-    if (missImages.length) {
-      const deadline = Date.now() + uploadTimeoutMs;
-      const completed = new Array(missImages.length);
-      const recordSlot = (slot, item) => {
-        if (!item || item.mimeType !== missImages[slot].mimeType || typeof item.blobId !== 'string' || !item.blobId.length) return false;
-        completed[slot] = item;
-        for (const targetIndex of missSlotIndices[slot]) {
-          attachments[targetIndex] = item;
-          const key = keys[targetIndex];
-          if (this.blobCache && key) this.blobCache.set(key, item);
-        }
-        return true;
-      };
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const pendingSlots = [];
-        for (let slot = 0; slot < missImages.length; slot++) {
-          if (!completed[slot]) pendingSlots.push(slot);
-        }
-        if (!pendingSlots.length) break;
-        const remainingMs = Math.max(1, deadline - Date.now());
-        const batch = pendingSlots.map(slot => missImages[slot]);
-        try {
-          const uploaded = await this.uploadImages(token, batch, {
-            signal,
-            timeoutMs: remainingMs,
-            ...(attempt > 0 ? { concurrency: 1 } : {}),
-            onUploaded: (batchIndex, item) => {
-              const slot = pendingSlots[batchIndex];
-              if (slot !== undefined) recordSlot(slot, item);
-            },
-          });
-          if (!Array.isArray(uploaded) || uploaded.length !== batch.length) fail('INVALID_NATIVE_IMAGE_UPLOAD');
-          for (let batchIndex = 0; batchIndex < uploaded.length; batchIndex++) {
-            if (!recordSlot(pendingSlots[batchIndex], uploaded[batchIndex])) fail('INVALID_NATIVE_IMAGE_UPLOAD');
-          }
-          break;
-        } catch (err) {
-          const retryableReset = err?.code === 'NATIVE_IMAGE_UPLOAD_RESET' && !signal?.aborted && attempt < 2 && Date.now() + 250 < deadline;
-          if (!retryableReset) throw err;
-          await new Promise((resolve, reject) => {
-            const onAbort = () => { clearTimeout(t); reject(protocolError('NATIVE_IMAGE_UPLOAD_CANCELLED', 499)); };
-            const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, 200);
-            t.unref?.();
-            signal?.addEventListener('abort', onAbort, { once: true });
-          });
-        }
-      }
-    }
-    return { attachments, usedCachedKeys };
+    return await resolveNativeImageAttachments(token, images, {
+      accountId,
+      blobCache: this.blobCache,
+      bypassCache,
+      uploadImages: this.uploadImages,
+      signal,
+      timeoutMs,
+      maxUploadTimeoutMs: 180_000,
+    });
   }
 
-  buildTurn(body) { return buildCanonicalPrompt(normalizeChatRequest(body, { allowAutoModel: this.allowAutoModel })); }
+  buildTurn(body, { nativeSearchMaxPromptBytes } = {}) {
+    return buildCanonicalPrompt(
+      normalizeChatRequest(body, {
+        allowAutoModel: this.allowAutoModel,
+        ...(nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes } : {}),
+      }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      nativeSearchMaxPromptBytes,
+    );
+  }
 
   async runNativeSearch(accountId, body, onDelta, context) {
     return this.runNativeTool(accountId, body, onDelta, context);
@@ -324,10 +289,14 @@ export class NativeDirectProvider {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
     const body =
       context.preNormalized === true &&
-      canonicalChatBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel
+      canonicalChatBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel &&
+      (!canonicalChatBody.native_search ||
+        context.nativeSearchMaxPromptBytes === undefined ||
+        canonicalChatBody?.[CANONICAL_BUILT]?.nativeSearchMaxPromptBytes === context.nativeSearchMaxPromptBytes)
         ? canonicalChatBody
         : normalizeChatRequest(canonicalChatBody, {
             allowAutoModel: this.allowAutoModel,
+            ...(context.nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes } : {}),
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
@@ -386,8 +355,9 @@ export class NativeDirectProvider {
     };
     if (allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
     const built = body[CANONICAL_BUILT];
+    const effectiveSearchMaxBytes = context.nativeSearchMaxPromptBytes ?? built?.nativeSearchMaxPromptBytes;
     const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice);
-    let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy);
+    let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy, undefined, effectiveSearchMaxBytes);
     const continuationRequest = context.continuation && Buffer.isBuffer(context.continuation.bytes) && typeof context.continuation.expectedConvId === 'string' && context.continuation.expectedConvId.length > 0
       ? context.continuation
       : null;
@@ -432,6 +402,8 @@ export class NativeDirectProvider {
     let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
+    const includeThoughts = context.includeThoughts === true && !body.native_search && !body.native_youtube;
+    let reasoningContent = '', thoughtSnapshot = '', reasoningBytes = 0, sentReasoningLength = 0, thoughtEmissionDisabled = false, thoughtWrapped12_1_1 = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
     const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
     const attributionVerified = () => attributionMatches(observedAttribution);
@@ -473,8 +445,13 @@ export class NativeDirectProvider {
         if (Number.isSafeInteger(state?.publishedBytes) && state.publishedBytes >= 0 &&
             Number.isSafeInteger(state?.toolCallCount) && state.toolCallCount >= 0) return state;
       } catch { /* Fall back to the stricter provider-published boundary. */ }
-      return context.outputMode === 'buffered' ? { publishedBytes: 0, toolCallCount: 0 }
-        : { publishedBytes: Buffer.byteLength(publishedContent), toolCallCount: publishedCalls };
+      return context.outputMode === 'buffered'
+        ? { publishedBytes: 0, toolCallCount: 0, streamCommitted: false }
+        : {
+            publishedBytes: Buffer.byteLength(publishedContent),
+            toolCallCount: publishedCalls,
+            streamCommitted: sentReasoningLength > 0,
+          };
     };
     // Gemini App may revise a same-id snapshot mid-stream, including inside tool_call
     // bodies. With deferToolCalls, calls (and any text after the first call) are held
@@ -567,7 +544,7 @@ export class NativeDirectProvider {
       const text = visibleText(liveCalls.length > 0, livePreCallContent, liveContent, liveSplitter, final);
       if (!text.startsWith(publishedContent)) {
         const committed = committedOutput();
-        if (snapshotId === null || committed.publishedBytes || committed.toolCallCount) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
+        if (snapshotId === null || committed.publishedBytes || committed.toolCallCount || committed.streamCommitted === true) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
           phase: 'output', nonMonotonicSite: 'provider_publish', sameResponseIdentity: snapshotId !== null,
           snapshotPriorBytes: Buffer.byteLength(publishedContent), snapshotNextBytes: Buffer.byteLength(text),
           snapshotCommonPrefixBytes: commonPrefixBytes(publishedContent, text), ...committed });
@@ -595,7 +572,7 @@ export class NativeDirectProvider {
         } finally {
           observeNative(context.timing, 'imageDownload', performance.now() - downloadStart);
         }
-        ({ messages, images } = buildCanonicalPrompt(body, images, undefined, policy));
+        ({ messages, images } = buildCanonicalPrompt(body, images, undefined, policy, undefined, effectiveSearchMaxBytes));
         messages = appendRecovery(messages);
       }
       phase = 'auth';
@@ -798,7 +775,8 @@ export class NativeDirectProvider {
               capturedContinuation = ext1014;
             }
           }
-          const info = frameInfo(event.bytes);
+          const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1 });
+          if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
           if (captureContinuation && info?.conversationId) {
             if (continuationRequest) {
               if (info.conversationId !== continuationRequest.expectedConvId) {
@@ -868,7 +846,7 @@ export class NativeDirectProvider {
                 phase: 'decode', nonMonotonicSite: 'snapshot_identity', sameResponseIdentity: false,
                 snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
                 snapshotCommonPrefixBytes: commonPrefixBytes(rawText, info.text), ...committed });
-              if (incremental && (committed.publishedBytes || committed.toolCallCount)) {
+              if (incremental && (committed.publishedBytes || committed.toolCallCount || committed.streamCommitted === true)) {
                 if (!tryRebaseLive(info.text)) failWithEvidence('NON_MONOTONIC_NATIVE_RESPONSE', {
                   phase: 'decode', nonMonotonicSite: 'snapshot_stream', sameResponseIdentity: true,
                   snapshotPriorBytes: Buffer.byteLength(rawText), snapshotNextBytes: Buffer.byteLength(info.text),
@@ -885,6 +863,12 @@ export class NativeDirectProvider {
               revisionCount++;
               thoughtHighWaterBytes = 0;
               allowThoughtRebase = false;
+              if (sentReasoningLength === 0) {
+                reasoningContent = '';
+                thoughtSnapshot = '';
+                reasoningBytes = 0;
+                thoughtEmissionDisabled = false;
+              }
             }
             if (info.text !== rawText) {
               const progressAt = Date.now();
@@ -905,6 +889,7 @@ export class NativeDirectProvider {
             modelComplete ||= info.completed;
             if (!wasComplete && modelComplete) modelCompleteAt = Date.now();
           }
+          const hadAllowThoughtRebase = allowThoughtRebase;
           const frameThoughtBytes = info.outputShape?.nativeThoughtBytes ?? 0;
           if (textProgressed) {
             // Keep allowThoughtRebase armed if this text-progress frame also carried the tail
@@ -925,6 +910,62 @@ export class NativeDirectProvider {
               thoughtHighWaterBytes = frameThoughtBytes;
               allowThoughtRebase = false;
             }
+          }
+          if (includeThoughts && !thoughtEmissionDisabled && typeof info.thoughtText === 'string' && info.thoughtText.length > 0 && info.thoughtText !== thoughtSnapshot) {
+            const nextThought = info.thoughtText;
+            if (sentReasoningLength === 0 && lastTextProgressAt === null) {
+              // Nothing has been emitted yet and no visible text has progressed:
+              // replace the uncommitted thought buffer cleanly so pre-verification rewrites
+              // or retractions never leak discarded draft thoughts or silence verified ones.
+              const nextBytes = Buffer.byteLength(nextThought, 'utf8');
+              if (nextBytes <= MAX_THOUGHT_STREAM_BYTES) {
+                reasoningContent = nextThought;
+                reasoningBytes = nextBytes;
+                thoughtSnapshot = nextThought;
+              } else {
+                reasoningContent = '';
+                thoughtSnapshot = '';
+                reasoningBytes = 0;
+                thoughtEmissionDisabled = true;
+              }
+            } else {
+              let thoughtDelta = '';
+              if (nextThought.startsWith(thoughtSnapshot)) {
+                thoughtDelta = nextThought.slice(thoughtSnapshot.length);
+              } else if (thoughtSnapshot.startsWith(nextThought)) {
+                // Shorter echo of already-seen thought snapshot: ignore without retracting.
+                thoughtDelta = '';
+              } else if (hadAllowThoughtRebase && lastTextProgressAt !== null) {
+                thoughtDelta = (reasoningContent ? '\n\n' : '') + nextThought;
+              } else {
+                thoughtEmissionDisabled = true;
+              }
+              if (thoughtDelta) {
+                const deltaBytes = Buffer.byteLength(thoughtDelta, 'utf8');
+                if (reasoningBytes + deltaBytes <= MAX_THOUGHT_STREAM_BYTES) {
+                  reasoningContent += thoughtDelta;
+                  reasoningBytes += deltaBytes;
+                  thoughtSnapshot = nextThought;
+                } else {
+                  thoughtEmissionDisabled = true;
+                }
+              }
+            }
+          }
+          const thoughtVerified =
+            includeThoughts &&
+            incremental &&
+            !downgrade &&
+            !outputShape.nativeRefusalPresent &&
+            !liveToolError &&
+            continuationVerified &&
+            (isAutoModel
+              ? (observedMode !== null && observedMode > 0)
+              : (modeMatches(observedMode) && attributionVerified()));
+          if (thoughtVerified && reasoningContent.length > sentReasoningLength) {
+            const delta = reasoningContent.slice(sentReasoningLength);
+            sentReasoningLength = reasoningContent.length;
+            await deliver({ reasoning_content: delta, response: { ...identity, thinkingLevel: observedThinking } });
           }
           if (!firstVerifiedTextMarked && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified() && rawText.trim().length > 0) {
             firstVerifiedTextMarked = true;
@@ -1104,6 +1145,7 @@ export class NativeDirectProvider {
         ...identity,
         resolvedModeCategory: observedMode,
         ...(observedAttribution !== null ? { attribution: observedAttribution } : {}),
+        ...(includeThoughts && reasoningContent ? { reasoning_content: reasoningContent } : {}),
         content,
         calls,
         frames,
@@ -1122,6 +1164,9 @@ export class NativeDirectProvider {
         nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
       phase = 'output';
+      if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
+        await deliver({ reasoning_content: reasoningContent, response: { ...identity, thinkingLevel: observedThinking } });
+      }
       if (!incremental) await deliverNonIncremental(items, content, calls, { includeMeta: context.incrementalOutput === true || calls.length > 0 });
       note('provider_success');
       return result;
@@ -1223,7 +1268,12 @@ export class NativeDirectProvider {
    * gateway calls normalizer -> runTurn -> writer itself. */
   async executeChatCompletion(accountId, payload, res, context = {}) {
     try {
-      const body = normalizeChatRequest(payload);
+      const body = normalizeChatRequest(
+        payload,
+        context.nativeSearchMaxPromptBytes !== undefined
+          ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes }
+          : undefined,
+      );
       const result = await this.runTurn(accountId, body, () => {}, context);
       writeChatResponse(res, result, { stream: body.stream, includeUsage: body.stream_options?.include_usage ?? false });
     } catch (error) {

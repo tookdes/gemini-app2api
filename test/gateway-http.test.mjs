@@ -72,7 +72,7 @@ test("HTTP health and readiness separate, models require API key and admin cooki
   // Carbon is advertised with the same advisory window as Neon (not measured for Carbon).
   assert.equal(
     models.data.find((m) => m.id === "gemini-carbon").context_window,
-    512000,
+    256000,
   );
   // Prototype-ish ids never resolve to a model, on either API, and the error names Carbon.
   for (const id of ["__proto__", "constructor", "prototype", "models/__proto__"]) {

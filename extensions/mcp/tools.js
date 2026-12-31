@@ -23,7 +23,7 @@ import {
 } from '../../src/gateway/native-video-generation.mjs';
 import { NATIVE_ATTACHMENT_EXTENSIONS } from '../../native-wire/robin-current.mjs';
 import { automaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
-import { MODEL_SPECS } from '../../src/openai-contract.mjs';
+import { MODEL_SPECS, canonicalModel } from '../../src/openai-contract.mjs';
 import {
   createValidatedImageCache,
   decodeDocumentDataUrl,
@@ -36,11 +36,13 @@ import {
 import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
-import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.mjs';
+import { decodeUsageInfo as defaultDecodeUsageInfo, sortQuotaUsageRows } from '../../src/gateway/quota.mjs';
 import {
   decodeSubscription as defaultDecodeSubscription,
   isNeonExcludedTier,
   isModelExcludedForTier,
+  isStandardImageTier,
+  isHighResImageTier,
 } from '../../src/gateway/subscription.mjs';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
 import {
@@ -62,12 +64,17 @@ import {
   renderAccountAppHtml,
 } from './account-app.js';
 import {
+  ALLOWED_CONNECTION_MODES,
   ALLOWED_WORKER_DEFAULT_MODELS,
+  CONNECTION_MODE_DIRECT,
+  CONNECTION_MODE_GATEWAY,
   DEFAULT_WORKER_MODEL_AUTO,
   FEATURE_BY_TOOL,
   FEATURE_DEFINITIONS,
+  SAFE_GATEWAY_MODEL_RE,
   createMcpFeatureSettingsStore,
 } from './settings.js';
+import { createGatewayClient } from './gateway-client.js';
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const STREAM_PREFIX_BYTES = 2048;
@@ -86,17 +93,31 @@ const ACCOUNT_ENTRYPOINT_META = Object.freeze({
   },
 });
 
-function buildStandaloneToolDefinitions({ includeYoutube = false } = {}) {
+function buildStandaloneToolDefinitions({ includeYoutube = false, gatewayMode = false } = {}) {
   const base = buildMcpToolDefinitions({
     allowLocalImagePaths: true,
     allowOutputPath: true,
     includeYoutube,
     models: ALLOWED_DIRECT_MODELS,
-  }).map((tool) =>
-    tool.name === 'gemini_quota'
-      ? Object.freeze({ ...tool, _meta: ACCOUNT_UI_META })
-      : tool,
-  );
+  }).map((tool) => {
+    if (tool.name === 'gemini_quota') {
+      return Object.freeze({ ...tool, _meta: ACCOUNT_UI_META });
+    }
+    if (gatewayMode && tool.name === 'ask_gemini') {
+      const nextProps = {
+        ...tool.inputSchema.properties,
+        model: {
+          type: 'string',
+          description: 'Model ID supported by the configured Gateway (omit to use the Gateway default model).',
+        },
+      };
+      return Object.freeze({
+        ...tool,
+        inputSchema: { ...tool.inputSchema, properties: nextProps },
+      });
+    }
+    return tool;
+  });
   return Object.freeze([
     ...base,
     Object.freeze({
@@ -133,7 +154,22 @@ function buildStandaloneToolDefinitions({ includeYoutube = false } = {}) {
         properties: {
           action: {
             type: 'string',
-            enum: ['poll', 'refresh_quota', 'login', 'complete_callback', 'cancel_login', 'logout', 'accept_terms', 'set_feature', 'set_default_model', 'reset_features'],
+            enum: [
+              'poll',
+              'refresh_quota',
+              'login',
+              'complete_callback',
+              'cancel_login',
+              'logout',
+              'accept_terms',
+              'set_feature',
+              'set_default_model',
+              'reset_features',
+              'set_connection_mode',
+              'save_gateway_config',
+              'test_gateway_connection',
+              'clear_gateway_config',
+            ],
           },
           accept_terms: { type: 'boolean' },
           confirmed: { type: 'boolean' },
@@ -146,10 +182,20 @@ function buildStandaloneToolDefinitions({ includeYoutube = false } = {}) {
             enum: FEATURE_DEFINITIONS.map((f) => f.id),
           },
           enabled: { type: 'boolean' },
-          model: {
+          model: gatewayMode
+            ? { type: 'string' }
+            : {
+                type: 'string',
+                enum: ALLOWED_WORKER_DEFAULT_MODELS,
+              },
+          connection_mode: {
             type: 'string',
-            enum: ALLOWED_WORKER_DEFAULT_MODELS,
+            enum: ALLOWED_CONNECTION_MODES,
           },
+          gateway_url: { type: 'string' },
+          gateway_api_key: { type: 'string' },
+          clear_api_key: { type: 'boolean' },
+          test_connection: { type: 'boolean' },
         },
       },
       _meta: {
@@ -175,7 +221,7 @@ function autoResolvedModelForTier(tier, subscriptionRpc) {
 
 function toStructuredQuotaRows(usageInfo) {
   if (!Array.isArray(usageInfo?.usageRows)) return [];
-  return usageInfo.usageRows.slice(0, 32).map((row) => {
+  return sortQuotaUsageRows(usageInfo.usageRows).slice(0, 32).map((row) => {
     const hasPct = typeof row?.providerPercent === 'number' && Number.isFinite(row.providerPercent);
     const usedPercent = hasPct ? Math.max(0, Math.min(100, Math.round(row.providerPercent))) : null;
     const remainingPercent = usedPercent === null ? null : Math.max(0, Math.min(100, 100 - usedPercent));
@@ -568,6 +614,10 @@ function formatFriendlyMcpError(err, loginCommand = 'npx mcp-gemini-app login') 
   if (code === 'MCP_AUTH_REQUIRED') {
     return `[MCP_AUTH_REQUIRED] ${err.message}`;
   }
+  if (err?.fromGateway === true) {
+    const msg = err?.publicMessage || err?.message || 'Gateway request failed.';
+    return code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
+  }
   if (
     code === 'NATIVE_PERMISSION_OR_AUTH' ||
     code === 'NATIVE_AUTH_REJECTED' ||
@@ -708,12 +758,15 @@ export function createMcpToolHandlers({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   enableYoutube = false,
   featureSettings,
+  gatewayFetch,
 } = {}) {
   const youtubeEnabled = enableYoutube === true;
   const usageFetch = fetchGoogleUsageInfo || defaultFetchGoogleUsageInfo;
   const subFetch = fetchGoogleSubscription || (fetchGoogleUsageInfo ? null : defaultFetchGoogleSubscription);
+  const gatewayClient = createGatewayClient({ fetchImpl: gatewayFetch || fetch });
   const serverInstanceId = crypto.randomBytes(8).toString('hex');
   let accountStateSeq = 0;
+  let lastGatewayProbe = null;
   const imageBlobCache = createImageBlobCache();
   const toolsChangedListeners = new Set();
   const emitToolsChanged = () => {
@@ -727,15 +780,24 @@ export function createMcpToolHandlers({
     persist: false,
     youtubeDefault: youtubeEnabled,
   });
-  const allTools = buildStandaloneToolDefinitions({
+  const directTools = buildStandaloneToolDefinitions({
     includeYoutube: true,
+    gatewayMode: false,
+  });
+  const gatewayTools = buildStandaloneToolDefinitions({
+    includeYoutube: true,
+    gatewayMode: true,
   });
   function getTools() {
     const state = settingsStore.readState();
-    return allTools.filter((tool) => settingsStore.isToolEnabled(tool.name, state));
+    const isGw = !state.corrupt && state.connectionMode === CONNECTION_MODE_GATEWAY;
+    const list = isGw ? gatewayTools : directTools;
+    return list.filter((tool) => settingsStore.isToolEnabled(tool.name, state));
   }
   function enabledToolsSignature() {
-    return getTools().map((tool) => tool.name).join(',');
+    const state = settingsStore.readState();
+    const mode = !state.corrupt && state.connectionMode === CONNECTION_MODE_GATEWAY ? CONNECTION_MODE_GATEWAY : CONNECTION_MODE_DIRECT;
+    return `${mode}:${getTools().map((tool) => tool.name).join(',')}`;
   }
   function onToolsChanged(listener) {
     if (typeof listener !== 'function') return () => {};
@@ -758,6 +820,185 @@ export function createMcpToolHandlers({
         },
       ],
     };
+  }
+
+  function gatewayConfigFingerprint(gw) {
+    if (!gw?.url) return null;
+    return crypto
+      .createHash('sha256')
+      .update(`${gw.url}\0${gw.apiKey || ''}`)
+      .digest('hex');
+  }
+
+  function isGatewayModeActive() {
+    const state = settingsStore.readState();
+    return !state.corrupt && state.connectionMode === CONNECTION_MODE_GATEWAY;
+  }
+
+  function resolveRequestRoute(state = settingsStore.readState()) {
+    if (state.corrupt) {
+      const code = state.corruptKind === 'unsupported_version' ? 'SETTINGS_UNSUPPORTED_VERSION' : 'SETTINGS_CORRUPT';
+      throw Object.assign(
+        new Error(state.errorMessage || 'Settings file is unreadable or corrupt; reset settings in the Gemini App panel before running tools.'),
+        { code },
+      );
+    }
+    if (state.connectionMode === CONNECTION_MODE_GATEWAY) {
+      if (!state.gateway?.url) {
+        throw Object.assign(
+          new Error('Gateway connection mode is active, but no Gateway URL is configured. Open the Gemini App panel to configure your Gateway URL and API key, or switch back to Direct OAuth mode.'),
+          { code: 'GATEWAY_NOT_CONFIGURED', fromGateway: true },
+        );
+      }
+      return Object.freeze({
+        mode: CONNECTION_MODE_GATEWAY,
+        gateway: Object.freeze({
+          url: state.gateway.url,
+          apiKey: state.gateway.apiKey || null,
+          defaultModel: state.gateway.defaultModel || DEFAULT_WORKER_MODEL_AUTO,
+          fingerprint: gatewayConfigFingerprint(state.gateway),
+        }),
+      });
+    }
+    return Object.freeze({
+      mode: CONNECTION_MODE_DIRECT,
+      defaultModel: state.defaultModel || DEFAULT_WORKER_MODEL_AUTO,
+    });
+  }
+
+  function assertRouteUnchanged(expectedRoute) {
+    const current = resolveRequestRoute();
+    if (current.mode !== expectedRoute.mode) {
+      throw Object.assign(
+        new Error('Connection mode changed while preparing request attachments; please retry.'),
+        { code: 'GATEWAY_ROUTE_CHANGED', fromGateway: expectedRoute.mode === CONNECTION_MODE_GATEWAY },
+      );
+    }
+    if (
+      expectedRoute.mode === CONNECTION_MODE_GATEWAY &&
+      current.gateway.fingerprint !== expectedRoute.gateway.fingerprint
+    ) {
+      throw Object.assign(
+        new Error('Gateway destination changed while preparing request attachments; refusing to send to a different Gateway. Please retry.'),
+        { code: 'GATEWAY_ROUTE_CHANGED', fromGateway: true },
+      );
+    }
+  }
+
+  function assertDirectAccountActionAllowed(actionName) {
+    const state = settingsStore.readState();
+    if (state.corrupt) {
+      const code = state.corruptKind === 'unsupported_version' ? 'SETTINGS_UNSUPPORTED_VERSION' : 'SETTINGS_CORRUPT';
+      throw Object.assign(
+        new Error(state.errorMessage || 'Settings file is unreadable or corrupt; reset settings before managing Google OAuth sign-in.'),
+        { code },
+      );
+    }
+    if (state.connectionMode === CONNECTION_MODE_GATEWAY) {
+      throw Object.assign(
+        new Error(`Direct Google OAuth action "${actionName}" is disabled while Gateway connection mode is active. Switch back to Direct OAuth mode first.`),
+        { code: 'GATEWAY_MODE_ACTIVE', fromGateway: true },
+      );
+    }
+    return state;
+  }
+
+  function getActiveGatewayConfig() {
+    const route = resolveRequestRoute();
+    return route.mode === CONNECTION_MODE_GATEWAY ? route.gateway : null;
+  }
+
+  async function probeActiveGateway({ gw: explicitGw, signal, timeoutMs: reqTimeoutMs = 10_000 } = {}) {
+    const gw = explicitGw || getActiveGatewayConfig();
+    if (!gw) {
+      throw Object.assign(
+        new Error('Gateway connection mode is not active.'),
+        { code: 'GATEWAY_NOT_CONFIGURED', fromGateway: true },
+      );
+    }
+    try {
+      const res = await gatewayClient.testConnection({
+        url: gw.url,
+        apiKey: gw.apiKey,
+        signal,
+        timeoutMs: reqTimeoutMs,
+      });
+      const probe = {
+        ...res,
+        fingerprint: gw.fingerprint,
+        checkedAt: new Date().toISOString(),
+      };
+      // Only commit probe cache if the configured Gateway did not change while in flight.
+      const currentFp = gatewayConfigFingerprint(settingsStore.readState().gateway);
+      if (currentFp === gw.fingerprint) {
+        lastGatewayProbe = probe;
+      }
+      return probe;
+    } catch (err) {
+      if (!signal?.aborted) {
+        const currentFp = gatewayConfigFingerprint(settingsStore.readState().gateway);
+        if (currentFp === gw.fingerprint) {
+          lastGatewayProbe = {
+            ok: false,
+            fingerprint: gw.fingerprint,
+            error: formatFriendlyMcpError(err, loginCommand),
+            checkedAt: new Date().toISOString(),
+          };
+        }
+      }
+      throw err;
+    }
+  }
+
+  function resolveGatewayAutoModel(probe, fallback = 'gemini-neon') {
+    if (probe?.ok && Array.isArray(probe.models) && probe.models.length > 0) {
+      if (fallback && probe.models.includes(fallback)) return fallback;
+      return probe.models[0];
+    }
+    return fallback;
+  }
+
+  async function executeGatewayChat(payload, { gw: explicitGw, signal, onTextDelta, timeoutMs: reqTimeoutMs, modelExplicit = true } = {}) {
+    const gw = explicitGw || getActiveGatewayConfig();
+    if (!gw) {
+      throw Object.assign(
+        new Error('Gateway connection mode is not active.'),
+        { code: 'GATEWAY_NOT_CONFIGURED', fromGateway: true },
+      );
+    }
+    const isNativeTool = Boolean(payload?.native_search || payload?.native_youtube);
+    const matchedProbe = lastGatewayProbe && lastGatewayProbe.fingerprint === gw.fingerprint && lastGatewayProbe.ok
+      ? lastGatewayProbe
+      : null;
+    const effectiveModel =
+      !modelExplicit && !isNativeTool
+        ? gw.defaultModel && gw.defaultModel !== DEFAULT_WORKER_MODEL_AUTO
+          ? gw.defaultModel
+          : resolveGatewayAutoModel(matchedProbe, payload.model)
+        : payload.model;
+    const gwPayload = { ...payload, model: effectiveModel };
+    if (effectiveModel === 'gemini-auto') delete gwPayload.thinking_level;
+    return gatewayClient.runChatCompletion({
+      url: gw.url,
+      apiKey: gw.apiKey,
+      payload: gwPayload,
+      signal,
+      timeoutMs: reqTimeoutMs ?? timeoutMs,
+      onTextDelta,
+    });
+  }
+
+  function resolveGatewayAllowedModels(rawModel) {
+    if (typeof rawModel !== 'string' || !rawModel.trim()) return ALLOWED_DIRECT_MODELS;
+    const trimmed = canonicalModel(rawModel.trim());
+    if (ALLOWED_DIRECT_MODELS.includes(trimmed)) return ALLOWED_DIRECT_MODELS;
+    if (SAFE_GATEWAY_MODEL_RE.test(trimmed)) return [...ALLOWED_DIRECT_MODELS, trimmed];
+    return ALLOWED_DIRECT_MODELS;
+  }
+
+  function toDataUrlList(refImages) {
+    if (!Array.isArray(refImages) || !refImages.length) return [];
+    return refImages.map((img) => `data:${img.mimeType};base64,${img.data.toString('base64')}`);
   }
 
   async function callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true } = {}) {
@@ -954,13 +1195,17 @@ export function createMcpToolHandlers({
   }
 
   async function runAskGemini(args, { signal, onTextDelta, timeoutMs: reqTimeoutMs, responseFormat } = {}) {
+    const route = resolveRequestRoute();
+    const gatewayMode = route.mode === CONNECTION_MODE_GATEWAY;
+    const allowedModels = gatewayMode ? resolveGatewayAllowedModels(args?.model) : ALLOWED_DIRECT_MODELS;
     // Validate non-attachment args synchronously first so argument/model errors precede filesystem reads.
     let payload = normalizeAskGeminiArgs(args, {
-      allowedModels: ALLOWED_DIRECT_MODELS,
+      allowedModels,
       loadImages: () => [],
       loadDocuments: () => [],
     });
     let imageCache;
+    let loadedAttachmentsAsync = false;
     if (args?.images !== undefined || args?.documents !== undefined) {
       const imgList = validateImageEntryList(args?.images);
       const docList = validateDocumentEntryList(args?.documents);
@@ -978,30 +1223,75 @@ export function createMcpToolHandlers({
       const preloadedDocuments = docList
         ? await loadLocalOrInlineDocumentPartsAsync(docList, { imageCache, byteBudget })
         : [];
+      loadedAttachmentsAsync = true;
       if (preloadedImages.length > 0 || preloadedDocuments.length > 0) {
         payload = normalizeAskGeminiArgs(args, {
-          allowedModels: ALLOWED_DIRECT_MODELS,
+          allowedModels,
           loadImages: () => preloadedImages,
           loadDocuments: () => preloadedDocuments,
         });
       }
     }
+    if (loadedAttachmentsAsync) {
+      assertRouteUnchanged(route);
+    }
     if (responseFormat) payload.response_format = responseFormat;
     const modelExplicit = args?.model !== undefined;
+    if (gatewayMode) {
+      return executeGatewayChat(payload, {
+        gw: route.gateway,
+        signal,
+        onTextDelta,
+        timeoutMs: reqTimeoutMs,
+        modelExplicit,
+      });
+    }
     return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit });
   }
 
   async function runChatTurn(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit = true } = {}) {
+    const route = resolveRequestRoute();
+    if (route.mode === CONNECTION_MODE_GATEWAY) {
+      return executeGatewayChat(payload, {
+        gw: route.gateway,
+        signal,
+        onTextDelta,
+        timeoutMs: reqTimeoutMs,
+        modelExplicit,
+      });
+    }
     return callDirectNative(payload, { signal, onTextDelta, timeoutMs: reqTimeoutMs, imageCache, modelExplicit });
   }
 
   async function runGeminiSearch(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
+    const route = resolveRequestRoute();
     const payload = normalizeGeminiSearchArgs(args);
+    if (route.mode === CONNECTION_MODE_GATEWAY) {
+      const res = await executeGatewayChat(payload, { gw: route.gateway, signal, timeoutMs: reqTimeoutMs });
+      if (res.nativeSearch ? res.nativeSearch.googleToolReported !== true : (!Array.isArray(res.annotations) || res.annotations.length === 0)) {
+        throw Object.assign(
+          new Error('Configured Gateway did not confirm native Google Search grounding (missing native_search metadata and citations); refusing ungrounded reply.'),
+          { code: 'GATEWAY_UNSUPPORTED_ENDPOINT', status: 502, fromGateway: true },
+        );
+      }
+      return res;
+    }
     return callDirectNative(payload, { signal, timeoutMs: reqTimeoutMs });
   }
 
   async function runGeminiYoutube(args, { signal, timeoutMs: reqTimeoutMs } = {}) {
+    const route = resolveRequestRoute();
     const payload = normalizeGeminiYoutubeArgs(args);
+    if (route.mode === CONNECTION_MODE_GATEWAY) {
+      const res = await executeGatewayChat(payload, { gw: route.gateway, signal, timeoutMs: reqTimeoutMs });
+      if (!res.nativeYoutube) {
+        throw Object.assign(
+          new Error('Configured Gateway did not confirm native YouTube analysis (missing native_youtube response metadata); refusing ungrounded reply.'),
+          { code: 'GATEWAY_UNSUPPORTED_ENDPOINT', status: 502, fromGateway: true },
+        );
+      }
+      return res;
+    }
     return callDirectNative(payload, { signal, timeoutMs: reqTimeoutMs });
   }
 
@@ -1132,12 +1422,76 @@ export function createMcpToolHandlers({
     quota = null,
     quotaError = null,
     quotaErrorEpoch = undefined,
+    gatewayProbe = undefined,
+    gatewayError = null,
     notice = null,
     noticeKind = 'info',
     errorMessage = null,
     includeLoginUrl = false,
+    settingsState: explicitSettingsState = null,
   } = {}) {
     const st = typeof authManager.status === 'function' ? authManager.status({ includeLoginUrl }) : { signedIn: false };
+    const settingsState = explicitSettingsState || settingsStore.readState();
+    const featuresSnap = settingsStore.snapshotForUi();
+    const connectionMode = settingsState.corrupt ? CONNECTION_MODE_DIRECT : settingsState.connectionMode;
+    const activeGwFingerprint = gatewayConfigFingerprint(settingsState.gateway);
+    const candidateProbe = gatewayProbe !== undefined ? gatewayProbe : lastGatewayProbe;
+    const matchedGatewayProbe = Boolean(
+      candidateProbe &&
+      activeGwFingerprint &&
+      candidateProbe.fingerprint === activeGwFingerprint,
+    )
+      ? candidateProbe
+      : null;
+    const gatewayStatus = {
+      configured: Boolean(settingsState.gateway?.url),
+      url: settingsState.gateway?.url || null,
+      hasApiKey: Boolean(settingsState.gateway?.apiKey),
+      apiKeyMask: featuresSnap.gateway?.apiKeyMask || null,
+      defaultModel: settingsState.gateway?.defaultModel || DEFAULT_WORKER_MODEL_AUTO,
+      autoResolvedModel: matchedGatewayProbe?.ok
+        ? resolveGatewayAutoModel(matchedGatewayProbe, 'gemini-neon')
+        : null,
+      connected: Boolean(matchedGatewayProbe?.ok),
+      models: matchedGatewayProbe?.ok && Array.isArray(matchedGatewayProbe.models) ? matchedGatewayProbe.models : [],
+      mcpAvailable: matchedGatewayProbe?.ok ? Boolean(matchedGatewayProbe.mcpAvailable) : null,
+      mcpNote: matchedGatewayProbe?.ok ? (matchedGatewayProbe.mcpNote || null) : null,
+      quotaParsed: matchedGatewayProbe?.ok ? (matchedGatewayProbe.quotaParsed || null) : null,
+      quotaUpdatedAt: matchedGatewayProbe?.ok ? (matchedGatewayProbe.checkedAt || null) : null,
+      error: gatewayError || (matchedGatewayProbe && !matchedGatewayProbe.ok ? (matchedGatewayProbe.error || null) : null),
+    };
+    const suppressDirectIdentity = connectionMode === CONNECTION_MODE_GATEWAY || settingsState.corrupt;
+    if (suppressDirectIdentity) {
+      return {
+        stateSeq: ++accountStateSeq,
+        serverInstanceId,
+        connectionMode,
+        directAccountPreserved: Boolean(st.signedIn),
+        gateway: gatewayStatus,
+        signedIn: false,
+        readOnlyExternal: false,
+        accountEpoch: 0,
+        accountEmail: null,
+        termsAccepted: false,
+        termsVersion: null,
+        termsAcceptedAt: null,
+        subscriptionTier: 'unknown',
+        tierLabel: 'Unknown',
+        tierConfirmed: false,
+        availableModels: [...ALLOWED_DIRECT_MODELS],
+        eligibleModels: [],
+        autoResolvedModel: null,
+        quotaIncluded: false,
+        quotaRows: [],
+        quotaError: null,
+        quotaUpdatedAt: null,
+        pendingLogin: null,
+        lastLoginOutcome: null,
+        features: featuresSnap,
+        ...(notice ? { notice, noticeKind } : {}),
+        ...(errorMessage ? { errorMessage } : {}),
+      };
+    }
     const quotaMatchesEpoch = Boolean(
       quota &&
       st.signedIn &&
@@ -1166,6 +1520,9 @@ export function createMcpToolHandlers({
     return {
       stateSeq: ++accountStateSeq,
       serverInstanceId,
+      connectionMode,
+      directAccountPreserved: Boolean(st.signedIn),
+      gateway: gatewayStatus,
       signedIn: Boolean(st.signedIn),
       readOnlyExternal: Boolean(st.readOnlyExternal),
       accountEpoch: typeof st.accountEpoch === 'number' ? st.accountEpoch : 0,
@@ -1185,7 +1542,7 @@ export function createMcpToolHandlers({
       quotaUpdatedAt: matchedQuota ? new Date().toISOString() : null,
       pendingLogin: st.pendingLogin || null,
       lastLoginOutcome: st.lastLoginOutcome || null,
-      features: settingsStore.snapshotForUi(),
+      features: featuresSnap,
       ...(notice ? { notice, noticeKind } : {}),
       ...(derivedError ? { errorMessage: derivedError } : {}),
     };
@@ -1195,9 +1552,45 @@ export function createMcpToolHandlers({
     if (signal?.aborted) {
       throw Object.assign(new Error('Image generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
+    const route = resolveRequestRoute();
     const effectiveTimeout = reqTimeoutMs ?? timeoutMs;
     const deadlineAt = Date.now() + effectiveTimeout;
+    if (route.mode === CONNECTION_MODE_GATEWAY) {
+      const gw = route.gateway;
+      const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_IMAGE_GEN_REFERENCE_IMAGES);
+      if (args?.images !== undefined) assertRouteUnchanged(route);
+      const explicitModel = typeof args?.model === 'string' && args.model.trim() ? args.model.trim() : null;
+      const normalized = normalizeGeminiGenerateImageArgs(
+        { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
+        {
+          allowOutputPath: true,
+          allowAutoModel: true,
+          defaultModel: explicitModel || 'nano-banana',
+          loadReferenceImages: (items) => items,
+        },
+      );
+      const refDataUrls = toDataUrlList(normalized.images);
+      const generated = await gatewayClient.runImageGeneration({
+        url: gw.url,
+        apiKey: gw.apiKey,
+        body: {
+          prompt: normalized.prompt,
+          ...(explicitModel ? { model: normalized.model } : {}),
+          ...(normalized.aspectRatio ? { aspect_ratio: normalized.aspectRatio } : {}),
+          ...(args?.quality !== undefined ? { quality: normalized.quality } : {}),
+          response_format: 'b64_json',
+          ...(refDataUrls.length ? { images: refDataUrls } : {}),
+        },
+        signal,
+        timeoutMs: Math.max(1, deadlineAt - Date.now()),
+      });
+      return {
+        ...generated,
+        outputPath: normalized.outputPath,
+      };
+    }
     const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_IMAGE_GEN_REFERENCE_IMAGES);
+    if (args?.images !== undefined) assertRouteUnchanged(route);
     const cred = await authManager.getValidCredential({ signal });
     const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
     const defaultModel = confirmedTier === 'free' ? 'gemini-auto' : 'nano-banana';
@@ -1211,35 +1604,58 @@ export function createMcpToolHandlers({
         loadReferenceImages: (items) => items,
       },
     );
+    const assertDirectImageQualityEligible = (quality, credential) => {
+      if (quality !== 'high') return;
+      const tier = credential?.subscriptionRpc === 'GetUserStatus' ? credential.subscriptionTier : 'unknown';
+      if (isHighResImageTier(tier)) return;
+      if (isStandardImageTier(tier)) {
+        throw Object.assign(
+          new Error(
+            `Image quality "high" (2K) requires a confirmed Google AI Pro or Ultra account; current account is confirmed "${tier}" (1K max). Use quality="standard" or "auto" instead.`,
+          ),
+          { code: 'IMAGE_QUALITY_REQUIRES_PRO', status: 403 },
+        );
+      }
+      throw Object.assign(
+        new Error(
+          'Image quality "high" (2K) requires a confirmed Google AI Pro or Ultra subscription; current account tier is unconfirmed. Refresh sign-in or use quality="auto".',
+        ),
+        { code: 'IMAGE_QUALITY_TIER_UNCONFIRMED', status: 403 },
+      );
+    };
 
-    const refreshSameAccount = async () => {
-      const refreshed = await authManager.getValidCredential({
+    const refreshSameAccountCred = async () =>
+      await authManager.getValidCredential({
         signal,
         forceRefresh: true,
         expectedAccountEpoch: cred.accountEpoch,
       });
-      return refreshed.access;
-    };
 
-    const runOnce = (accessToken, allowDownloadRefresh) =>
-      runNativeImageGeneration(accessToken, normalized, {
+    const refreshDownloadAccessToken = async () => (await refreshSameAccountCred()).access;
+
+    const runOnce = (credential, allowDownloadRefresh) => {
+      assertDirectImageQualityEligible(normalized.quality, credential);
+      return runNativeImageGeneration(credential.access, normalized, {
         signal,
         deadlineAt,
         timeoutMs: Math.max(1, deadlineAt - Date.now()),
-        ...(allowDownloadRefresh ? { refreshAccessToken: refreshSameAccount } : {}),
+        accountId: credential.accountKey || 'mcp',
+        blobCache: imageBlobCache,
+        ...(allowDownloadRefresh ? { refreshAccessToken: refreshDownloadAccessToken } : {}),
         ...(uploadImages ? { uploadImages } : {}),
         openTurn,
         downloadImage: downloadGeneratedImage,
       });
+    };
 
     let result;
     try {
-      result = await runOnce(cred.access, true);
+      result = await runOnce(cred, true);
     } catch (err) {
       // Only retry full generation on pre-generation auth failures; never replay a committed generation.
       if (!err?.generationCommitted && err?.code === 'NATIVE_PERMISSION_OR_AUTH' && !signal?.aborted && Date.now() < deadlineAt) {
-        const freshAccess = await refreshSameAccount();
-        result = await runOnce(freshAccess, false);
+        const refreshedCred = await refreshSameAccountCred();
+        result = await runOnce(refreshedCred, false);
       } else {
         throw err;
       }
@@ -1268,18 +1684,26 @@ export function createMcpToolHandlers({
       throw Object.assign(new Error('Image generation was cancelled before saving file.'), {
         code: 'REQUEST_CANCELLED',
         status: 499,
+        generationCommitted: true,
       });
     }
 
-    const savedPath = await saveGeneratedImageFile(
-      generated.data,
-      generated.mimeType,
-      generated.outputPath,
-      defaultOutputDir,
-    );
+    let savedPath;
+    try {
+      savedPath = await saveGeneratedImageFile(
+        generated.data,
+        generated.mimeType,
+        generated.outputPath,
+        defaultOutputDir,
+      );
+    } catch (saveErr) {
+      if (saveErr && typeof saveErr === 'object') saveErr.generationCommitted = true;
+      throw saveErr;
+    }
+    const dimPrefix = generated.width && generated.height ? `${generated.width}x${generated.height} ` : '';
     const lines = [
       `Generated image saved to: ${savedPath}`,
-      `Dimensions: ${generated.width}x${generated.height} (${generated.mimeType}, ${generated.data.length} bytes)`,
+      `Dimensions: ${dimPrefix}(${generated.mimeType}, ${generated.data.length} bytes)`.replace('Dimensions: (', 'Image: ('),
       ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
     ];
     const content = [{ type: 'text', text: lines.join('\n') }];
@@ -1308,8 +1732,38 @@ export function createMcpToolHandlers({
   }
 
   async function runGeminiGenerateMusic(args, { signal, timeoutMs: reqTimeoutMs, allowModel = false } = {}) {
+    const route = resolveRequestRoute();
     const effectiveTimeoutMs = reqTimeoutMs ?? timeoutMs;
     const deadlineAt = Date.now() + effectiveTimeoutMs;
+    if (route.mode === CONNECTION_MODE_GATEWAY) {
+      const gw = route.gateway;
+      const normalized = normalizeGeminiGenerateMusicArgs(
+        args,
+        {
+          allowOutputPath: true,
+          allowModel,
+          allowAutoModel: true,
+          defaultModel: 'lyria',
+        },
+      );
+      const generated = await gatewayClient.runMusicGeneration({
+        url: gw.url,
+        apiKey: gw.apiKey,
+        body: {
+          prompt: normalized.prompt,
+          format: normalized.format,
+          include_cover: normalized.includeCover,
+          ...(allowModel && args?.model ? { model: normalized.model } : {}),
+        },
+        signal,
+        timeoutMs: Math.max(1, deadlineAt - Date.now()),
+      });
+      return {
+        ...generated,
+        outputPath: normalized.outputPath,
+        coverOutputPath: normalized.coverOutputPath,
+      };
+    }
     const cred = await authManager.getValidCredential({ signal });
     const confirmedTier = cred.subscriptionRpc === 'GetUserStatus' ? cred.subscriptionTier : 'unknown';
     const defaultModel = confirmedTier === 'free' ? 'gemini-auto' : 'lyria';
@@ -1388,16 +1842,23 @@ export function createMcpToolHandlers({
       throw Object.assign(new Error('Music generation was cancelled before saving file.'), {
         code: 'REQUEST_CANCELLED',
         status: 499,
+        generationCommitted: true,
       });
     }
 
-    const savedPath = await saveGeneratedMediaFile(
-      generated.data,
-      generated.mimeType,
-      generated.outputPath,
-      defaultMusicOutputDir,
-      { filenamePrefix: 'gemini-music', mediaLabel: 'music', saveErrorCode: 'MUSIC_SAVE_FAILED' },
-    );
+    let savedPath;
+    try {
+      savedPath = await saveGeneratedMediaFile(
+        generated.data,
+        generated.mimeType,
+        generated.outputPath,
+        defaultMusicOutputDir,
+        { filenamePrefix: 'gemini-music', mediaLabel: 'music', saveErrorCode: 'MUSIC_SAVE_FAILED' },
+      );
+    } catch (saveErr) {
+      if (saveErr && typeof saveErr === 'object') saveErr.generationCommitted = true;
+      throw saveErr;
+    }
     let savedCoverPath = null;
     let coverWarning = null;
     if (generated.cover && (generated.coverOutputPath || args?.include_cover === true)) {
@@ -1418,7 +1879,15 @@ export function createMcpToolHandlers({
     const lines = [
       `Generated music track saved to: ${savedPath}`,
       `Track: ${generated.filename} (${generated.mimeType}, ${generated.data.length} bytes${durSec ? `, ${durSec}` : ''})`,
-      ...(savedCoverPath ? [`Cover art saved to: ${savedCoverPath} (${generated.cover.width}x${generated.cover.height})`] : []),
+      ...(savedCoverPath
+        ? [
+            `Cover art saved to: ${savedCoverPath}${
+              generated.cover.width && generated.cover.height
+                ? ` (${generated.cover.width}x${generated.cover.height})`
+                : ''
+            }`,
+          ]
+        : []),
       ...(coverWarning ? [`Warning: ${coverWarning}`] : []),
       ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
     ];
@@ -1454,9 +1923,45 @@ export function createMcpToolHandlers({
     if (signal?.aborted) {
       throw Object.assign(new Error('Video generation was cancelled.'), { code: 'REQUEST_CANCELLED', status: 499 });
     }
+    const route = resolveRequestRoute();
     const effectiveTimeoutMs = reqTimeoutMs ?? Math.max(timeoutMs, DEFAULT_VIDEO_GEN_TIMEOUT_MS);
     const deadlineAt = Date.now() + effectiveTimeoutMs;
+    if (route.mode === CONNECTION_MODE_GATEWAY) {
+      const gw = route.gateway;
+      const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_VIDEO_GEN_REFERENCE_IMAGES);
+      if (args?.images !== undefined) assertRouteUnchanged(route);
+      const normalized = normalizeGeminiGenerateVideoArgs(
+        { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
+        {
+          allowOutputPath: true,
+          allowModel,
+          defaultModel: 'veo',
+          loadReferenceImages: (items) => items,
+        },
+      );
+      const refDataUrls = toDataUrlList(normalized.images);
+      const generated = await gatewayClient.runVideoGeneration({
+        url: gw.url,
+        apiKey: gw.apiKey,
+        body: {
+          prompt: normalized.prompt,
+          ...(allowModel && args?.model ? { model: normalized.model } : {}),
+          aspect_ratio: normalized.aspectRatio,
+          format: normalized.format,
+          include_thumbnail: normalized.includeThumbnail,
+          ...(refDataUrls.length ? { images: refDataUrls } : {}),
+        },
+        signal,
+        timeoutMs: Math.max(1, deadlineAt - Date.now()),
+      });
+      return {
+        ...generated,
+        outputPath: normalized.outputPath,
+        thumbnailOutputPath: normalized.thumbnailOutputPath,
+      };
+    }
     const loadedImages = await loadReferenceImagesAsync(args?.images, MAX_VIDEO_GEN_REFERENCE_IMAGES);
+    if (args?.images !== undefined) assertRouteUnchanged(route);
     const cred = await authManager.getValidCredential({ signal });
     const normalized = normalizeGeminiGenerateVideoArgs(
       { ...args, ...(loadedImages !== undefined ? { images: loadedImages } : {}) },
@@ -1546,13 +2051,14 @@ export function createMcpToolHandlers({
     }
 
     let savedPath;
+    const isGif = generated.format === 'gif';
     try {
       savedPath = await saveGeneratedMediaFile(
         generated.data,
         generated.mimeType,
         generated.outputPath,
         defaultVideoOutputDir,
-        { filenamePrefix: 'gemini-video', mediaLabel: 'video', saveErrorCode: 'VIDEO_SAVE_FAILED' },
+        { filenamePrefix: isGif ? 'gemini-gif' : 'gemini-video', mediaLabel: isGif ? 'GIF' : 'video', saveErrorCode: 'VIDEO_SAVE_FAILED' },
       );
     } catch (saveErr) {
       if (saveErr && typeof saveErr === 'object') saveErr.generationCommitted = true;
@@ -1578,12 +2084,26 @@ export function createMcpToolHandlers({
     const lines = [
       `Generated video saved to: ${savedPath}`,
       `Video: ${generated.filename} (${generated.mimeType}, ${generated.data.length} bytes${dims ? `, ${dims}` : ''}${durSec ? `, ${durSec}` : ''})`,
-      ...(savedThumbnailPath ? [`Thumbnail saved to: ${savedThumbnailPath} (${generated.thumbnail.width}x${generated.thumbnail.height})`] : []),
+      ...(savedThumbnailPath
+        ? [
+            `Thumbnail saved to: ${savedThumbnailPath}${
+              generated.thumbnail.width && generated.thumbnail.height
+                ? ` (${generated.thumbnail.width}x${generated.thumbnail.height})`
+                : ''
+            }`,
+          ]
+        : []),
       ...(thumbnailWarning ? [`Warning: ${thumbnailWarning}`] : []),
       ...(generated.attribution ? [`Model: ${generated.attribution}`] : []),
     ];
     const content = [{ type: 'text', text: lines.join('\n') }];
-    if (generated.thumbnail && generated.thumbnail.data.length <= MAX_INLINE_MCP_IMAGE_BYTES) {
+    if (isGif && generated.data.length <= MAX_INLINE_MCP_IMAGE_BYTES) {
+      content.push({
+        type: 'image',
+        data: generated.data.toString('base64'),
+        mimeType: generated.mimeType,
+      });
+    } else if (generated.thumbnail && generated.thumbnail.data.length <= MAX_INLINE_MCP_IMAGE_BYTES) {
       content.push({
         type: 'image',
         data: generated.thumbnail.data.toString('base64'),
@@ -1613,6 +2133,28 @@ export function createMcpToolHandlers({
   }
 
   async function handleGeminiQuota(_args, { signal, timeoutMs: reqTimeoutMs } = {}) {
+    const route = resolveRequestRoute();
+    if (route.mode === CONNECTION_MODE_GATEWAY) {
+      const probe = await probeActiveGateway({ gw: route.gateway, signal, timeoutMs: reqTimeoutMs ?? 10_000 });
+      assertRouteUnchanged(route);
+      const structuredContent = buildAccountStructuredState({
+        gatewayProbe: probe,
+        includeLoginUrl: false,
+      });
+      const text = probe.quotaText
+        ? `Gateway: ${probe.url}\n${probe.quotaText}`
+        : `Gateway: ${probe.url}\nConnected (${probe.models.length} model(s) via /v1/models).\n${probe.mcpNote || 'Pool quota summary (/mcp) is unavailable on this gateway.'}`;
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent,
+        _meta: {
+          connectionMode: CONNECTION_MODE_GATEWAY,
+          gatewayUrl: probe.url,
+          mcpAvailable: probe.mcpAvailable,
+          modelCount: probe.models.length,
+        },
+      };
+    }
     const stBefore = typeof authManager.status === 'function' ? authManager.status({ includeLoginUrl: false }) : { signedIn: false };
     const backfillEmail =
       stBefore.signedIn && !stBefore.accountEmail && typeof authManager.ensureAccountEmail === 'function'
@@ -1647,16 +2189,23 @@ export function createMcpToolHandlers({
   }
 
   async function runAccountLogin({ acceptTerms = false } = {}) {
+    assertDirectAccountActionAllowed('login');
     if (typeof authManager.beginLogin !== 'function') {
       throw Object.assign(new Error(`Interactive OAuth login is unavailable. Run \`${loginCommand}\` in your terminal.`), {
         code: 'OAUTH_LOGIN_FAILED',
       });
     }
     const flow = await authManager.beginLogin({ acceptTerms: acceptTerms === true });
+    const afterState = settingsStore.readState();
+    if (afterState.corrupt || afterState.connectionMode === CONNECTION_MODE_GATEWAY) {
+      authManager.cancelLogin?.(flow?.flowId);
+      assertDirectAccountActionAllowed('login');
+    }
     const structuredContent = buildAccountStructuredState({
       notice: 'Google OAuth sign-in ready. Click "Open Google Sign-In" or "Copy Link" to continue in your browser.',
       noticeKind: 'info',
       includeLoginUrl: true,
+      settingsState: afterState,
     });
     structuredContent.pendingLogin = flow;
     return {
@@ -1682,14 +2231,70 @@ export function createMcpToolHandlers({
     }
 
     if (action === 'cancel_login') {
+      const directState = assertDirectAccountActionAllowed('cancel_login');
       const flowId = typeof args?.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
       authManager.cancelLogin?.(flowId);
       const structuredContent = buildAccountStructuredState({
         notice: 'Pending Google sign-in cancelled.',
         noticeKind: 'info',
+        settingsState: directState,
       });
       return {
         content: [{ type: 'text', text: 'Pending Google Gemini sign-in cancelled.' }],
+        structuredContent,
+      };
+    }
+
+    const settingsState = settingsStore.readState();
+    if (settingsState.corrupt) {
+      const code = settingsState.corruptKind === 'unsupported_version' ? 'SETTINGS_UNSUPPORTED_VERSION' : 'SETTINGS_CORRUPT';
+      const msg = settingsState.errorMessage || 'Settings file is unreadable or corrupt; open the Gemini App panel to reset settings.';
+      const structuredContent = buildAccountStructuredState({
+        errorMessage: msg,
+        includeLoginUrl: false,
+        settingsState,
+      });
+      return {
+        content: [{ type: 'text', text: `[${code}] ${msg}` }],
+        structuredContent,
+      };
+    }
+
+    if (settingsState.connectionMode === CONNECTION_MODE_GATEWAY) {
+      const configured = Boolean(settingsState.gateway?.url);
+      const route = configured ? resolveRequestRoute(settingsState) : null;
+      const wantProbe = Boolean(route) && (action === 'refresh_quota' || args?.refresh_quota === true || Object.keys(args || {}).length === 0);
+      let gatewayProbe;
+      let gatewayError = null;
+      if (wantProbe) {
+        try {
+          gatewayProbe = await probeActiveGateway({ gw: route.gateway, signal, timeoutMs: 10_000 });
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          gatewayProbe = undefined;
+          gatewayError = formatFriendlyMcpError(err, loginCommand);
+        }
+        assertRouteUnchanged(route);
+      }
+      const afterGwState = settingsStore.readState();
+      const structuredContent = buildAccountStructuredState({
+        ...(gatewayProbe !== undefined ? { gatewayProbe } : {}),
+        gatewayError,
+        includeLoginUrl: false,
+        settingsState: afterGwState,
+      });
+      const gw = structuredContent.gateway;
+      const summaryText = !gw.configured
+        ? 'Gateway connection mode is active, but no Gateway URL is configured yet. Open the Gemini App panel to enter your Gateway URL and API key.'
+        : gw.connected
+          ? gatewayProbe?.quotaText
+            ? `Gateway: ${gw.url}\n${gatewayProbe.quotaText}`
+            : `Connected to Gateway (${gw.url}) with ${gw.models.length} model(s).${gw.mcpNote ? `\nNote: ${gw.mcpNote}` : ''}`
+          : gatewayError
+            ? `Gateway (${gw.url}) connection error: ${gatewayError}`
+            : `Gateway mode configured (${gw.url}). Refresh to verify connection and pool status.`;
+      return {
+        content: [{ type: 'text', text: summaryText }],
         structuredContent,
       };
     }
@@ -1743,8 +2348,147 @@ export function createMcpToolHandlers({
 
   async function handleGeminiAccountUiAction(args = {}, { signal } = {}) {
     const action = typeof args?.action === 'string' && args.action.trim() ? args.action.trim() : '';
-    if (!['poll', 'refresh_quota', 'login', 'complete_callback', 'cancel_login', 'logout', 'accept_terms', 'set_feature', 'set_default_model', 'reset_features'].includes(action)) {
+    if (![
+      'poll',
+      'refresh_quota',
+      'login',
+      'complete_callback',
+      'cancel_login',
+      'logout',
+      'accept_terms',
+      'set_feature',
+      'set_default_model',
+      'reset_features',
+      'set_connection_mode',
+      'save_gateway_config',
+      'test_gateway_connection',
+      'clear_gateway_config',
+    ].includes(action)) {
       throw Object.assign(new Error(`Invalid gemini_account_ui_action: ${action}`), { code: 'INVALID_ARGUMENTS' });
+    }
+    if (action === 'set_connection_mode') {
+      const beforeSig = enabledToolsSignature();
+      const mode = typeof args?.connection_mode === 'string' ? args.connection_mode.trim() : '';
+      const next = settingsStore.setConnectionMode(mode);
+      if (enabledToolsSignature() !== beforeSig) emitToolsChanged();
+      let gatewayProbe;
+      let gatewayError = null;
+      if (next.connectionMode === CONNECTION_MODE_GATEWAY && next.gateway?.url) {
+        try {
+          gatewayProbe = await probeActiveGateway({ signal, timeoutMs: 10_000 });
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          gatewayProbe = undefined;
+          gatewayError = formatFriendlyMcpError(err, loginCommand);
+        }
+      }
+      const modeLabel = next.connectionMode === CONNECTION_MODE_GATEWAY ? 'Gateway' : 'Direct OAuth';
+      const structuredContent = buildAccountStructuredState({
+        ...(gatewayProbe !== undefined ? { gatewayProbe } : {}),
+        gatewayError,
+        notice: gatewayError ? null : `Switched connection mode to ${modeLabel}.`,
+        noticeKind: 'ok',
+        includeLoginUrl: true,
+      });
+      return {
+        content: [{ type: 'text', text: `Connection mode set to ${modeLabel}.` }],
+        structuredContent,
+      };
+    }
+    if (action === 'save_gateway_config') {
+      const beforeSig = enabledToolsSignature();
+      const rawUrl = typeof args?.gateway_url === 'string' ? args.gateway_url : '';
+      const rawKey = typeof args?.gateway_api_key === 'string' ? args.gateway_api_key : '';
+      const clearKey = args?.clear_api_key === true;
+      const saved = settingsStore.setGatewayConfig({
+        url: rawUrl,
+        apiKey: rawKey.trim() ? rawKey : undefined,
+        clearApiKey: clearKey,
+        mode: CONNECTION_MODE_GATEWAY,
+      });
+      if (enabledToolsSignature() !== beforeSig) emitToolsChanged();
+      lastGatewayProbe = null;
+      const shouldTest = args?.test_connection !== false;
+      let gatewayProbe;
+      let gatewayError = null;
+      if (shouldTest) {
+        try {
+          gatewayProbe = await probeActiveGateway({ signal, timeoutMs: 10_000 });
+        } catch (err) {
+          if (signal?.aborted) throw err;
+          gatewayProbe = undefined;
+          gatewayError = formatFriendlyMcpError(err, loginCommand);
+        }
+      }
+      const structuredContent = buildAccountStructuredState({
+        ...(gatewayProbe !== undefined ? { gatewayProbe } : {}),
+        gatewayError,
+        notice: gatewayError
+          ? null
+          : shouldTest
+            ? `Connected to Gateway (${saved.gateway.url}) · ${gatewayProbe.models.length} model(s).`
+            : `Gateway settings saved (${saved.gateway.url}).`,
+        noticeKind: 'ok',
+        ...(gatewayError ? { errorMessage: `Gateway settings saved, but connection check failed: ${gatewayError}` } : {}),
+        includeLoginUrl: true,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: gatewayError
+              ? `Gateway settings saved (${saved.gateway.url}), but connection test failed: ${gatewayError}`
+              : `Connected to Gateway (${saved.gateway.url}).`,
+          },
+        ],
+        structuredContent,
+      };
+    }
+    if (action === 'test_gateway_connection') {
+      let gatewayProbe;
+      let gatewayError = null;
+      try {
+        gatewayProbe = await probeActiveGateway({ signal, timeoutMs: 10_000 });
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        gatewayProbe = undefined;
+        gatewayError = formatFriendlyMcpError(err, loginCommand);
+      }
+      const structuredContent = buildAccountStructuredState({
+        ...(gatewayProbe !== undefined ? { gatewayProbe } : {}),
+        gatewayError,
+        notice: gatewayError
+          ? null
+          : `Gateway connected (${gatewayProbe.url}) · ${gatewayProbe.models.length} model(s).`,
+        noticeKind: 'ok',
+        ...(gatewayError ? { errorMessage: gatewayError } : {}),
+        includeLoginUrl: true,
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: gatewayError || `Gateway connected (${gatewayProbe.url}).`,
+          },
+        ],
+        structuredContent,
+      };
+    }
+    if (action === 'clear_gateway_config') {
+      const beforeSig = enabledToolsSignature();
+      lastGatewayProbe = null;
+      settingsStore.clearGatewayConfig({ resetModeToDirect: false });
+      if (enabledToolsSignature() !== beforeSig) emitToolsChanged();
+      const structuredContent = buildAccountStructuredState({
+        gatewayProbe: null,
+        notice: 'Gateway configuration cleared.',
+        noticeKind: 'info',
+        includeLoginUrl: true,
+      });
+      return {
+        content: [{ type: 'text', text: 'Gateway configuration cleared.' }],
+        structuredContent,
+      };
     }
     if (action === 'set_default_model') {
       const modelId = typeof args?.model === 'string' ? args.model.trim() : '';
@@ -1753,6 +2497,20 @@ export function createMcpToolHandlers({
           new Error(`Invalid default model. Supported values: ${ALLOWED_WORKER_DEFAULT_MODELS.join(', ')}`),
           { code: 'INVALID_MODEL' },
         );
+      }
+      if (isGatewayModeActive()) {
+        const next = settingsStore.setGatewayDefaultModel(modelId);
+        const savedGwModel = next.gateway?.defaultModel || DEFAULT_WORKER_MODEL_AUTO;
+        const label = savedGwModel === DEFAULT_WORKER_MODEL_AUTO ? 'Auto (Gateway default)' : savedGwModel;
+        const structuredContent = buildAccountStructuredState({
+          notice: `Gateway default model set to ${label}.`,
+          noticeKind: 'ok',
+          includeLoginUrl: true,
+        });
+        return {
+          content: [{ type: 'text', text: `Gateway default model is now ${label}.` }],
+          structuredContent,
+        };
       }
       const next = settingsStore.setDefaultModel(modelId);
       const label = next.defaultModel === DEFAULT_WORKER_MODEL_AUTO ? 'Auto (by plan)' : next.defaultModel;
@@ -1767,6 +2525,7 @@ export function createMcpToolHandlers({
       };
     }
     if (action === 'accept_terms') {
+      assertDirectAccountActionAllowed('accept_terms');
       if (args?.confirmed !== true) {
         throw Object.assign(new Error('Explicit user confirmation (`confirmed: true`) is required to accept Gemini Terms of Service.'), {
           code: 'INVALID_TOS_CONSENT',
@@ -1855,15 +2614,18 @@ export function createMcpToolHandlers({
       return await runAccountLogin({ acceptTerms: args?.accept_terms === true });
     }
     if (action === 'cancel_login') {
+      const directState = assertDirectAccountActionAllowed('cancel_login');
       const flowId = typeof args?.flow_id === 'string' && args.flow_id.trim() ? args.flow_id.trim() : undefined;
       authManager.cancelLogin?.(flowId);
       const structuredContent = buildAccountStructuredState({
         notice: 'Pending Google sign-in cancelled.',
         noticeKind: 'info',
+        settingsState: directState,
       });
       return { content: [{ type: 'text', text: 'Pending Google Gemini sign-in cancelled.' }], structuredContent };
     }
     if (action === 'complete_callback') {
+      assertDirectAccountActionAllowed('complete_callback');
       if (typeof authManager.completeLoginCallback !== 'function') {
         throw Object.assign(new Error('Interactive OAuth callback completion is unavailable.'), {
           code: 'OAUTH_LOGIN_FAILED',
@@ -1892,6 +2654,18 @@ export function createMcpToolHandlers({
       } catch (err) {
         if (!signal?.aborted) quotaError = formatFriendlyMcpError(err, loginCommand);
       }
+      const afterState = settingsStore.readState();
+      if (afterState.corrupt || afterState.connectionMode === CONNECTION_MODE_GATEWAY) {
+        const structuredContent = buildAccountStructuredState({
+          notice: 'Google OAuth sign-in completed in the background.',
+          noticeKind: 'ok',
+          settingsState: afterState,
+        });
+        return {
+          content: [{ type: 'text', text: 'Google OAuth sign-in completed.' }],
+          structuredContent,
+        };
+      }
       const stAfterLogin = typeof authManager.status === 'function' ? authManager.status({ includeLoginUrl: false }) : {};
       const signedInNotice = stAfterLogin.accountEmail
         ? `Signed in to Google Gemini as ${stAfterLogin.accountEmail}.`
@@ -1902,6 +2676,7 @@ export function createMcpToolHandlers({
         quotaErrorEpoch: stAfterLogin.accountEpoch,
         notice: signedInNotice,
         noticeKind: 'ok',
+        settingsState: afterState,
       });
       return {
         content: [{ type: 'text', text: `${signedInNotice} (${structuredContent.tierLabel}).` }],
@@ -1909,6 +2684,7 @@ export function createMcpToolHandlers({
       };
     }
     if (action === 'logout') {
+      assertDirectAccountActionAllowed('logout');
       if (
         args?.expected_server_instance_id !== undefined &&
         args.expected_server_instance_id !== serverInstanceId
@@ -1971,7 +2747,14 @@ export function createMcpToolHandlers({
     // action === 'poll'
     const structuredContent = buildAccountStructuredState({ includeLoginUrl: true });
     return {
-      content: [{ type: 'text', text: structuredContent.signedIn ? 'Signed in.' : 'Not signed in.' }],
+      content: [
+        {
+          type: 'text',
+          text: structuredContent.connectionMode === CONNECTION_MODE_GATEWAY
+            ? (structuredContent.gateway?.connected ? 'Gateway connected.' : 'Gateway mode active.')
+            : (structuredContent.signedIn ? 'Signed in.' : 'Not signed in.'),
+        },
+      ],
       structuredContent,
     };
   }
@@ -2029,6 +2812,7 @@ export function createMcpToolHandlers({
       };
     } catch (err) {
       const committed = err?.generationCommitted === true;
+      const nonRetryable = committed || err?.retryable === false;
       const baseText = formatFriendlyMcpError(err, loginCommand);
       const text = committed
         ? `${baseText} (Generation already committed upstream; do not blindly retry.)`
@@ -2036,7 +2820,9 @@ export function createMcpToolHandlers({
       return {
         isError: true,
         content: [{ type: 'text', text }],
-        ...(committed ? { _meta: { retryable: false, generationCommitted: true } } : {}),
+        ...(nonRetryable
+          ? { _meta: { retryable: false, ...(committed ? { generationCommitted: true } : {}) } }
+          : {}),
       };
     }
   }

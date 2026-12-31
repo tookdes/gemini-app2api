@@ -10,6 +10,7 @@ import {
   buildRequestMetadata,
   buildClientGenerate,
   frameGrpcMessage,
+  VIDEO_GENERATION_CAPABILITIES,
 } from '../native-wire/robin-current.mjs';
 import {
   buildGetConversationTurnRequest,
@@ -20,8 +21,11 @@ import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.mjs
 import { normalizeGeminiGenerateVideoArgs } from '../src/gateway/mcp-core.mjs';
 import {
   normalizeVideoGenerationRequest,
+  normalizeVideoFormat,
   validateGeneratedVideoUrl,
+  validateGeneratedGifUrl,
   downloadGeneratedVideo,
+  downloadGeneratedGif,
   pollNativeVideoTurn,
   runNativeVideoGeneration,
   MAX_HTTP_MCP_INLINE_VIDEO_BYTES,
@@ -922,6 +926,12 @@ test('Review P1 regressions: foreign tool isolation, early commit replay safety,
   const apiKey = createdKey.key ?? createdKey;
   const accountList = [
     {
+      id: 'acc-pro-1',
+      enabled: true,
+      status: 'ready',
+      subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 2, tier: 'pro' },
+    },
+    {
       id: 'acc-free',
       enabled: true,
       status: 'ready',
@@ -989,7 +999,7 @@ test('Review P1 regressions: foreign tool isolation, early commit replay safety,
   const base = await gw.listen({ host: '127.0.0.1', port: 0 });
   t.after(() => gw.close());
 
-  // P1-05: Confirmed Free account must NEVER be chosen for Veo
+  // P1-05: Confirmed Free account must NEVER be chosen for Veo, and Plus must be preferred before Pro
   const rPaid = await fetch(`${base}/v1/videos/generations`, {
     method: 'POST',
     headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
@@ -999,6 +1009,7 @@ test('Review P1 regressions: foreign tool isolation, early commit replay safety,
   const jPaid = await rPaid.json();
   assert.equal(jPaid.conversation_cleaned_up, true);
   assert.equal(openedTokens.includes('tok-acc-free'), false, 'Veo must exclude confirmed Free account');
+  assert.equal(openedTokens[0], 'tok-acc-plus-1', 'Veo must prefer Plus before Pro to conserve Pro quota');
 
   // P1-02a: Valid turn IDs -> gRPC 14 UNAVAILABLE must NOT fail over to acc-plus-2
   openedTokens.length = 0;
@@ -1438,4 +1449,274 @@ test('Veo Image-to-Video (I2V / R2V): wire codec, normalization, upload pre-comm
   assert.equal(code, 0);
   assert.equal(cliUploadedCount, 1);
   assert.equal(fs.existsSync(outPath), true);
+});
+
+test('Veo animated GIF generation: wire codec, field-21/field-38 decoding, download validation, Gateway HTTP + /mcp, standalone MCP, and CLI --format gif', async (t) => {
+  // 1. Wire codec: capability 824 + packed [16, 66] / [17, 66] in field 35.1
+  assert.ok(VIDEO_GENERATION_CAPABILITIES.includes(824), 'VIDEO_GENERATION_CAPABILITIES must include 824 (GENERATED_GIF_RENDERING_SUPPORT)');
+  const gifReq16 = buildClientGenerate({
+    userText: 'Generate an animated GIF: dragon waving',
+    videoGeneration: true,
+    videoAspectRatio: '16:9',
+    videoFormat: 'gif',
+  });
+  const f35_16 = parse(gifReq16).find((f) => f.number === 35);
+  assert.ok(f35_16, 'field 35 companion selection must be present');
+  const packed16 = parse(f35_16.payload).find((f) => f.number === 1).payload;
+  assert.deepEqual([...packed16], [16, 66]);
+
+  const gifReq9 = buildClientGenerate({
+    userText: 'Generate an animated GIF: vertical sparkle',
+    videoGeneration: true,
+    videoAspectRatio: '9:16',
+    videoFormat: 'gif',
+  });
+  const packed9 = parse(parse(gifReq9).find((f) => f.number === 35).payload).find((f) => f.number === 1).payload;
+  assert.deepEqual([...packed9], [17, 66]);
+
+  assert.throws(
+    () => buildClientGenerate({ userText: 'bad', videoGeneration: true, videoFormat: 'avi' }),
+    /Unsupported video format/,
+  );
+
+  // Normalization & strict format validation
+  assert.equal(normalizeVideoFormat('GIF'), 'gif');
+  assert.equal(normalizeVideoFormat(''), 'mp4');
+  assert.throws(() => normalizeVideoFormat('webm'), (err) => err.code === 'UNSUPPORTED_VIDEO_FORMAT');
+  const normGif = normalizeVideoGenerationRequest({ prompt: 'Waving dragon', aspect_ratio: '9:16', format: 'gif' });
+  assert.equal(normGif.format, 'gif');
+  assert.equal(normGif.mimeType, 'image/gif');
+  assert.match(normGif.effectivePrompt, /^Generate an animated GIF:/);
+
+  // 2. Decoder: field-21 ImageGenerationBlock (real upstream path) prefers download_url (field 2) over preview (field 1),
+  // ignores non-GIF images, and also decodes VideoAvailable.animated_image (field 38 -> 1 -> 1 -> 9 -> 1)
+  const gifPreviewUrl = `${VALID_THUMB_GG_URL}=w512`;
+  const gifFullUrl = `${VALID_THUMB_GG_URL}=s0`;
+  const nonGifImageBlock = m(21, m(1, Buffer.concat([
+    m(1, Buffer.from(VALID_THUMB_GGDL_URL)),
+    m(8, m(12, Buffer.from('image/png'))),
+  ])));
+  const gifImageBlock = m(21, m(1, Buffer.concat([
+    m(1, Buffer.from(gifPreviewUrl)),
+    m(2, Buffer.from(gifFullUrl)),
+    m(8, Buffer.concat([m(3, Buffer.from('animated_image.gif')), m(12, Buffer.from('image/gif'))])),
+    m(11, m(1, Buffer.from('http://googleusercontent.com/generated_animated_image/5913990973101067724'))),
+    m(14, Buffer.concat([v(1, 640), v(2, 360)])),
+  ])));
+  const turnRespField21 = m(1, m(4, m(1, m(5, Buffer.concat([m(1, nonGifImageBlock), m(1, gifImageBlock)])))));
+  const decoded21 = decodeConversationTurnVideosDetailed(turnRespField21);
+  assert.equal(decoded21.videos.length, 0);
+  assert.equal(decoded21.gifs.length, 1);
+  assert.equal(decoded21.gifs[0].url, gifFullUrl);
+  assert.equal(decoded21.gifs[0].mimeType, 'image/gif');
+  assert.equal(decoded21.gifs[0].filename, 'animated_image.gif');
+  assert.equal(decoded21.gifs[0].width, 640);
+  assert.equal(decoded21.gifs[0].height, 360);
+
+  const animFallbackBlock = m(38, m(1, m(1, m(9, m(1, Buffer.concat([
+    m(3, Buffer.from('loop.gif')),
+    m(4, Buffer.from(VALID_THUMB_GGDL_URL)),
+    m(12, Buffer.from('image/gif')),
+  ]))))));
+  const decoded38Anim = decodeGeneratedVideosDetailed(parse(m(1, m(5, m(1, animFallbackBlock)))));
+  assert.equal(decoded38Anim.gifs.length, 1);
+  assert.equal(decoded38Anim.gifs[0].url, VALID_THUMB_GGDL_URL);
+  assert.equal(decoded38Anim.gifs[0].filename, 'loop.gif');
+
+  // 3. Minimal valid 1x1 GIF89a bytes & download validation (rejects bad origin and non-GIF MIME)
+  const validGifBytes = Buffer.from(
+    'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+    'base64',
+  );
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  assert.throws(
+    () => validateGeneratedGifUrl('https://evil.example/gg/abcdef1234567890'),
+    (err) => err.code === 'UNSAFE_GENERATED_VIDEO_URL' && err.generationCommitted === true,
+  );
+  const dlGif = await downloadGeneratedGif(gifFullUrl, 'tok', {
+    fetchImpl: async () => new Response(validGifBytes, { status: 200, headers: { 'content-type': 'image/gif' } }),
+    filename: 'animated_image.gif',
+  });
+  assert.equal(dlGif.mimeType, 'image/gif');
+  assert.equal(dlGif.filename, 'animated_image.gif');
+  assert.equal(dlGif.width, 1);
+  assert.equal(dlGif.height, 1);
+  assert.deepEqual(dlGif.data, validGifBytes);
+
+  // Reject non-GIF image (PNG) when GIF was requested
+  await assert.rejects(
+    () => downloadGeneratedGif(gifFullUrl, 'tok', {
+      fetchImpl: async () => new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } }),
+    }),
+    (err) => err.code === 'UNSUPPORTED_VIDEO_FORMAT' && err.generationCommitted === true,
+  );
+
+  // 4. End-to-end orchestrator: pending field-38 -> completed field-21 GIF -> 401 refresh retry -> cleanup
+  let dlCalls = 0;
+  let cleanedUp = false;
+  let capturedVideoFormat = null;
+  const gifRun = await runNativeVideoGeneration('tok-1', normGif, {
+    pollIntervalMs: 0,
+    openTurn: (_tok, opts) => {
+      capturedVideoFormat = opts.videoFormat;
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: makeVideoProcessQueryFrame({ mode: 'pending' }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+    pollTurn: async () => decoded21,
+    refreshAccessToken: async () => 'tok-2',
+    downloadThumbnail: async (url, token) => {
+      dlCalls++;
+      if (dlCalls === 1) {
+        throw Object.assign(new Error('401'), { code: 'GENERATED_IMAGE_DOWNLOAD_AUTH', status: 502, generationCommitted: true });
+      }
+      assert.equal(token, 'tok-2');
+      return { data: validGifBytes, mimeType: 'image/gif', width: 640, height: 360 };
+    },
+    deleteConversation: async () => {
+      cleanedUp = true;
+      return { ok: true };
+    },
+  });
+  assert.equal(capturedVideoFormat, 'gif');
+  assert.equal(dlCalls, 2);
+  assert.equal(cleanedUp, true);
+  assert.equal(gifRun.videos[0].format, 'gif');
+  assert.equal(gifRun.videos[0].mimeType, 'image/gif');
+  assert.equal(gifRun.videos[0].filename, 'animated_image.gif');
+  assert.equal(gifRun.videos[0].width, 640);
+  assert.equal(gifRun.videos[0].height, 360);
+
+  // 5. Gateway POST /v1/videos/generations + POST /mcp + standalone MCP + CLI --format gif
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'gw-video-gif-')));
+  fs.chmodSync(dir, 0o700);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = new StateStore({ directory: dir, adminPassword: 'synthetic-video-gif-password' });
+  const createdKey = store.createKey('gif-key');
+  const apiKey = createdKey.key ?? createdKey;
+  const accPlus = {
+    id: 'acc-plus-gif',
+    enabled: true,
+    status: 'ready',
+    subscription: { source: 'official', provider: 'google-robin', rpc: 'GetUserStatus', status: 'ok', nativeTier: 4, tier: 'plus' },
+  };
+  const gw = createGateway({
+    store,
+    accounts: {
+      list: () => [accPlus],
+      get: () => accPlus,
+      getValidAccessToken: async () => 'tok-gw-gif',
+      markSuccess() {},
+      markFailure() {},
+      close() {},
+    },
+    openTurn: (_tok, opts) => {
+      assert.equal(opts.videoFormat, 'gif');
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: makeVideoProcessQueryFrame({ mode: 'pending' }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+    pollVideoTurn: async () => decoded21,
+    videoPollIntervalMs: 0,
+    downloadGeneratedImage: async () => ({ data: validGifBytes, mimeType: 'image/gif', width: 640, height: 360 }),
+    deleteConversation: async () => ({ ok: true }),
+  });
+  const baseUrl = await gw.listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => gw.close());
+
+  const rHttp = await fetch(`${baseUrl}/v1/videos/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({ prompt: 'Sparkling dragon', aspect_ratio: '16:9', format: 'gif' }),
+  });
+  assert.equal(rHttp.status, 200);
+  const jHttp = await rHttp.json();
+  assert.equal(jHttp.data[0].format, 'gif');
+  assert.equal(jHttp.data[0].mime_type, 'image/gif');
+  assert.equal(jHttp.data[0].filename, 'animated_image.gif');
+  assert.deepEqual(Buffer.from(jHttp.data[0].b64_json, 'base64'), validGifBytes);
+
+  const rMcp = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'gemini_generate_video', arguments: { prompt: 'Sparkling dragon', format: 'gif' } },
+    }),
+  });
+  assert.equal(rMcp.status, 200);
+  const jMcp = await rMcp.json();
+  assert.equal(jMcp.result?.isError, undefined);
+  assert.equal(jMcp.result?._meta?.format, 'gif');
+  assert.equal(jMcp.result?._meta?.mimeType, 'image/gif');
+  assert.equal(jMcp.result?.content?.[1]?.resource?.mimeType, 'image/gif');
+
+  // Standalone MCP & CLI --format gif
+  const cliDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cli-video-gif-')));
+  t.after(() => fs.rmSync(cliDir, { recursive: true, force: true }));
+  const authManager = {
+    getValidCredential: async () => ({ access: 'tok-cli-gif', accountEpoch: 1, subscriptionTier: 'plus', subscriptionRpc: 'GetUserStatus' }),
+    status: () => ({ signedIn: true, subscriptionTier: 'plus', subscriptionRpc: 'GetUserStatus' }),
+  };
+  const handlers = createMcpToolHandlers({
+    authManager,
+    defaultVideoOutputDir: cliDir,
+    videoPollIntervalMs: 0,
+    openTurn: (_tok, opts) => {
+      assert.equal(opts.videoFormat, 'gif');
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: makeVideoProcessQueryFrame({ mode: 'pending' }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+    pollVideoTurn: async () => decoded21,
+    downloadGeneratedImage: async () => ({ data: validGifBytes, mimeType: 'image/gif', width: 640, height: 360 }),
+    deleteConversation: async () => ({ ok: true }),
+  });
+
+  const mcpRes = await handlers.callTool('gemini_generate_video', { prompt: 'Standalone GIF', format: 'gif' });
+  assert.equal(mcpRes.isError, undefined);
+  assert.equal(mcpRes._meta?.format, 'gif');
+  assert.equal(mcpRes._meta?.mimeType, 'image/gif');
+  assert.ok(mcpRes._meta?.path?.endsWith('.gif'));
+  assert.equal(mcpRes.content.some((c) => c.type === 'image' && c.mimeType === 'image/gif'), true);
+
+  const cliOutPath = path.join(cliDir, 'dragon.gif');
+  const stdin = new PassThrough();
+  stdin.isTTY = true;
+  stdin.end();
+  const stdoutChunks = [];
+  const stdout = new PassThrough();
+  stdout.on('data', (c) => stdoutChunks.push(c));
+  const stderr = new PassThrough();
+  const code = await runGeminiCli(['video', '--format', 'gif', '-a', '9:16', '-o', cliOutPath, '--json', 'Dragon loop'], {
+    stdin,
+    stdout,
+    stderr,
+    cwd: cliDir,
+    authManager,
+    toolHandlers: handlers,
+  });
+  assert.equal(code, 0);
+  const cliJson = JSON.parse(Buffer.concat(stdoutChunks).toString('utf8'));
+  assert.equal(cliJson.format, 'gif');
+  assert.equal(cliJson.mimeType, 'image/gif');
+  assert.equal(cliJson.path, cliOutPath);
+  assert.deepEqual(fs.readFileSync(cliOutPath), validGifBytes);
 });

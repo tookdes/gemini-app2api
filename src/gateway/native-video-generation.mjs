@@ -42,6 +42,7 @@ import {
   extractClientGeneratePayload,
   extractModelDisplayName,
   normalizeReferenceImages,
+  validateGeneratedImageUrl,
 } from './native-image-generation.mjs';
 
 export const MAX_VIDEO_GEN_PROMPT_BYTES = 32 * 1024;
@@ -62,6 +63,7 @@ export const DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS = 90_000;
 export const MAX_SUPPLEMENTAL_THUMBNAIL_TIMEOUT_MS = 15_000;
 
 export const VIDEO_GEN_ASPECT_RATIOS = Object.freeze(['16:9', '9:16']);
+export const VIDEO_GEN_FORMATS = Object.freeze(['mp4', 'gif']);
 
 // Both aliases map to the verified mobile Veo Auto routing policy (modeCategory 6, thinkingLevel 1).
 export const VIDEO_GEN_MODEL_SPECS = Object.freeze({
@@ -239,13 +241,14 @@ function extractTurnIdentifiersStrict(fields) {
  * and any video_error in a frame/poll takes precedence over video_available in that same frame/poll
  * (so a later terminal safety/quota error can never be masked by a stale available block).
  */
-function applyVideoBlockState(currentState, detailed) {
+function applyVideoBlockState(currentState, detailed, format = 'mp4') {
   if (!detailed) return currentState;
   if (detailed.errors?.length > 0) {
     return { kind: 'error', videos: [], pending: [], error: detailed.errors[0] };
   }
-  if (detailed.videos?.length > 0) {
-    return { kind: 'available', videos: detailed.videos, pending: [], error: null };
+  const available = format === 'gif' ? detailed.gifs : detailed.videos;
+  if (available?.length > 0) {
+    return { kind: 'available', videos: available, pending: [], error: null };
   }
   if (detailed.pending?.length > 0) {
     return { kind: 'pending', videos: [], pending: detailed.pending, error: null };
@@ -277,13 +280,29 @@ export function normalizeVideoAspectRatio(rawRatio = '16:9') {
   return alias;
 }
 
-export function sanitizeVideoFilename(rawName) {
-  if (typeof rawName !== 'string' || !rawName.trim()) return 'gemini-video.mp4';
+export function normalizeVideoFormat(rawFormat = 'mp4') {
+  if (rawFormat === undefined || rawFormat === null || rawFormat === '') return 'mp4';
+  if (typeof rawFormat !== 'string') {
+    reject('UNSUPPORTED_VIDEO_FORMAT', `\`format\` must be one of: ${VIDEO_GEN_FORMATS.join(', ')}.`);
+  }
+  const normalized = rawFormat.trim().toLowerCase();
+  if (!VIDEO_GEN_FORMATS.includes(normalized)) {
+    reject('UNSUPPORTED_VIDEO_FORMAT', `Unsupported \`format\` "${rawFormat.trim()}". Supported: ${VIDEO_GEN_FORMATS.join(', ')}.`);
+  }
+  return normalized;
+}
+
+export function sanitizeVideoFilename(rawName, format = 'mp4') {
+  const isGif = format === 'gif';
+  const ext = isGif ? '.gif' : '.mp4';
+  const fallback = isGif ? 'gemini-video.gif' : 'gemini-video.mp4';
+  if (typeof rawName !== 'string' || !rawName.trim()) return fallback;
   const base = rawName.trim().replace(/^.*[\\/]/, '');
   if (!SAFE_VIDEO_FILENAME_RE.test(base) || base.includes('..')) {
-    return 'gemini-video.mp4';
+    return fallback;
   }
-  return base.toLowerCase().endsWith('.mp4') ? base : `${base}.mp4`;
+  const stem = base.replace(/\.(?:mp4|webm|mov|gif)$/i, '') || (isGif ? 'gemini-video' : 'gemini-video');
+  return `${stem}${ext}`;
 }
 
 export function normalizeVideoGenerationRequest(
@@ -297,7 +316,7 @@ export function normalizeVideoGenerationRequest(
   if (!isPlainObject(body)) {
     reject('INVALID_REQUEST', 'Request body must be a JSON object.');
   }
-  const allowedKeys = new Set(['prompt', 'model', 'aspect_ratio', 'include_thumbnail', 'images']);
+  const allowedKeys = new Set(['prompt', 'model', 'aspect_ratio', 'format', 'include_thumbnail', 'images']);
   for (const key of Object.keys(body)) {
     if (!allowedKeys.has(key)) {
       reject('UNSUPPORTED_PARAMETER', `Unsupported parameter "${key}" for video generation.`);
@@ -323,6 +342,8 @@ export function normalizeVideoGenerationRequest(
   const rawModel = body.model === undefined || body.model === null ? defaultModel : body.model;
   const modelSpec = resolveVideoGenModelSpec(rawModel);
   const aspectRatio = normalizeVideoAspectRatio(body.aspect_ratio);
+  const format = normalizeVideoFormat(body.format);
+  const mimeType = format === 'gif' ? 'image/gif' : 'video/mp4';
 
   let includeThumbnail = false;
   if (body.include_thumbnail !== undefined && body.include_thumbnail !== null) {
@@ -342,11 +363,17 @@ export function normalizeVideoGenerationRequest(
 
   // Deterministic framing ensures Auto mode invokes the video_generation tool reliably
   // without relying on localized keyword heuristics.
-  const effectivePrompt = /^generate a video\b/i.test(prompt)
-    ? prompt
-    : referenceImages.length > 0
-      ? `Generate a video based on the attached reference image(s): ${prompt}`
-      : `Generate a video: ${prompt}`;
+  const effectivePrompt = format === 'gif'
+    ? (/^generate (?:an animated )?gif\b/i.test(prompt)
+      ? prompt
+      : referenceImages.length > 0
+        ? `Generate an animated GIF based on the attached reference image(s): ${prompt}`
+        : `Generate an animated GIF: ${prompt}`)
+    : (/^generate a video\b/i.test(prompt)
+      ? prompt
+      : referenceImages.length > 0
+        ? `Generate a video based on the attached reference image(s): ${prompt}`
+        : `Generate a video: ${prompt}`);
   if (Buffer.byteLength(effectivePrompt, 'utf8') > PROMPT_MAX_BYTES) {
     reject('PROMPT_TOO_LARGE', 'Encoded video generation prompt exceeds native wire input budget.', 413);
   }
@@ -357,8 +384,8 @@ export function normalizeVideoGenerationRequest(
     model: modelSpec.id,
     modelSpec,
     aspectRatio,
-    format: 'mp4',
-    mimeType: 'video/mp4',
+    format,
+    mimeType,
     includeThumbnail,
     images: referenceImages,
   };
@@ -369,6 +396,89 @@ export function validateGeneratedVideoUrl(rawUrl) {
     errorCode: 'UNSAFE_GENERATED_VIDEO_URL',
     mediaLabel: 'video',
   });
+}
+
+export function validateGeneratedGifUrl(rawUrl) {
+  try {
+    return validateGeneratedImageUrl(rawUrl, { allowGgPath: true });
+  } catch (err) {
+    reject(
+      'UNSAFE_GENERATED_VIDEO_URL',
+      err?.publicMessage || 'Generated GIF URL failed strict Google origin allowlist validation.',
+      502,
+      { generationCommitted: true },
+    );
+  }
+}
+
+export async function downloadGeneratedGif(
+  rawUrl,
+  accessToken,
+  {
+    signal,
+    timeoutMs = DEFAULT_GENERATED_VIDEO_DOWNLOAD_TIMEOUT_MS,
+    maxBytes = MAX_GENERATED_VIDEO_BYTES,
+    fetchImpl = fetch,
+    downloadImage = downloadGeneratedImage,
+    filename,
+  } = {},
+) {
+  const boundedMaxBytes = Math.max(1, Math.min(maxBytes, MAX_GENERATED_VIDEO_BYTES));
+  const validatedUrl = validateGeneratedGifUrl(rawUrl);
+  let downloaded;
+  try {
+    downloaded = await downloadImage(validatedUrl, accessToken, {
+      signal,
+      timeoutMs,
+      maxBytes: boundedMaxBytes,
+      allowGgPath: true,
+      fetchImpl,
+    });
+  } catch (err) {
+    if (err?.code === 'GENERATED_IMAGE_DOWNLOAD_AUTH') {
+      reject('GENERATED_VIDEO_DOWNLOAD_AUTH', 'Google rejected OAuth authorization while downloading the generated GIF.', 502, {
+        generationCommitted: true,
+      });
+    }
+    if (err?.code === 'GENERATED_IMAGE_DOWNLOAD_TIMEOUT') {
+      reject('GENERATED_VIDEO_DOWNLOAD_TIMEOUT', 'Timed out downloading generated GIF from Google.', 504, {
+        generationCommitted: true,
+      });
+    }
+    if (err?.code === 'GENERATED_IMAGE_TOO_LARGE') {
+      reject('GENERATED_VIDEO_TOO_LARGE', err?.publicMessage || `Generated GIF exceeds the ${boundedMaxBytes}-byte safety limit.`, 502, {
+        generationCommitted: true,
+      });
+    }
+    if (err?.code === 'UNSUPPORTED_IMAGE_FORMAT') {
+      reject('UNSUPPORTED_VIDEO_FORMAT', err?.publicMessage || 'Downloaded generated GIF failed GIF87a/GIF89a validation.', 502, {
+        generationCommitted: true,
+      });
+    }
+    if (err?.code === 'UNSAFE_GENERATED_IMAGE_URL') {
+      reject('UNSAFE_GENERATED_VIDEO_URL', err?.publicMessage || 'Generated GIF URL failed origin validation.', 502, {
+        generationCommitted: true,
+      });
+    }
+    if (err?.code === 'REQUEST_CANCELLED' || err?.code === 'NATIVE_CREDENTIAL_REQUIRED') {
+      throw ensureCommittedError(err);
+    }
+    reject('GENERATED_VIDEO_DOWNLOAD_FAILED', err?.publicMessage || 'Failed to download generated GIF from Google.', 502, {
+      generationCommitted: true,
+    });
+  }
+  if (downloaded.mimeType !== 'image/gif') {
+    reject('UNSUPPORTED_VIDEO_FORMAT', `Expected image/gif from upstream GIF generation, got ${downloaded.mimeType || 'unknown'}.`, 502, {
+      generationCommitted: true,
+    });
+  }
+  return {
+    data: downloaded.data,
+    mimeType: 'image/gif',
+    filename: sanitizeVideoFilename(filename || 'animated_image.gif', 'gif'),
+    ...(Number.isSafeInteger(downloaded.width) && downloaded.width > 0 ? { width: downloaded.width } : {}),
+    ...(Number.isSafeInteger(downloaded.height) && downloaded.height > 0 ? { height: downloaded.height } : {}),
+  };
 }
 
 export async function downloadGeneratedVideo(
@@ -699,6 +809,7 @@ export async function startNativeVideoGeneration(
   if (signal?.aborted) {
     reject('REQUEST_CANCELLED', 'Video generation was cancelled.', 499);
   }
+  const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
   const effectiveDeadlineAt = Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
   const remainingMs = () => Math.floor(effectiveDeadlineAt - now());
   if (remainingMs() <= 0) {
@@ -730,6 +841,7 @@ export async function startNativeVideoGeneration(
     allowNativeTools: true,
     nativeToolMode: 'video_generation',
     videoAspectRatio: normalizedRequest.aspectRatio,
+    videoFormat: targetFormat,
     timeoutMs: Math.max(1, Math.min(turnRemaining, 600_000)),
     signal,
   });
@@ -817,19 +929,20 @@ export async function startNativeVideoGeneration(
         const displayName = extractModelDisplayName(fields);
         if (displayName) modelDisplayName = displayName;
 
-        // 4. Decode VideoGenerationBlock (field 38) and update monotonic block state.
+        // 4. Decode VideoGenerationBlock (field 38) / GIF ImageGenerationBlock (field 21) and update monotonic state.
         const detailed = decodeGeneratedVideosDetailed(fields);
         if (detailed.malformed) hadMalformedFrame = true;
         if (
           detailed.sawVideoBlock ||
           detailed.hasGeneratedVideoEvidence ||
           detailed.videos.length > 0 ||
+          detailed.gifs.length > 0 ||
           detailed.pending.length > 0 ||
           detailed.errors.length > 0
         ) {
           markCommitted();
         }
-        blockState = applyVideoBlockState(blockState, detailed);
+        blockState = applyVideoBlockState(blockState, detailed, targetFormat);
       } else if (ev.type === 'end') {
         endEvent = ev;
       }
@@ -936,12 +1049,14 @@ export async function runNativeVideoGeneration(
     openTurn = defaultOpenDirectTurn,
     pollTurn = pollNativeVideoTurn,
     downloadVideo = downloadGeneratedVideo,
+    downloadGif,
     downloadThumbnail = downloadGeneratedImage,
     deleteConversation = defaultDeleteNativeConversation,
     onGenerationCommitted,
     now = Date.now,
   } = {},
 ) {
+  const targetFormat = normalizedRequest.format === 'gif' ? 'gif' : 'mp4';
   const effectiveDeadlineAt = Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
   const remainingMs = () => Math.floor(effectiveDeadlineAt - now());
   let activeToken = accessToken;
@@ -1099,7 +1214,7 @@ export async function runNativeVideoGeneration(
         if (polled.attribution) attribution = polled.attribution;
         if (polled.modelDisplayName) modelDisplayName = polled.modelDisplayName;
 
-        blockState = applyVideoBlockState(blockState, polled);
+        blockState = applyVideoBlockState(blockState, polled, targetFormat);
         if (blockState.kind === 'error') {
           throwVideoBlockError(blockState.error);
         }
@@ -1128,42 +1243,57 @@ export async function runNativeVideoGeneration(
     }
 
     const selected = blockState.videos[0];
-    validateGeneratedVideoUrl(selected.url);
+    if (targetFormat === 'gif') {
+      validateGeneratedGifUrl(selected.url);
+    } else {
+      validateGeneratedVideoUrl(selected.url);
+    }
 
     const computeDownloadBudget = () => {
       const rem = remainingMs();
       if (rem <= 0) {
-        reject('GENERATED_VIDEO_DOWNLOAD_TIMEOUT', 'Video generation deadline expired before downloading MP4.', 504, {
+        reject('GENERATED_VIDEO_DOWNLOAD_TIMEOUT', `Video generation deadline expired before downloading ${targetFormat.toUpperCase()}.`, 504, {
           generationCommitted: true,
         });
       }
       return Math.max(1, Math.min(downloadTimeoutMs, rem));
     };
 
-    let downloaded;
-    try {
-      downloaded = await downloadVideo(selected.url, activeToken, {
+    const runPrimaryDownload = (token) => {
+      const opts = {
         signal,
         timeoutMs: computeDownloadBudget(),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
-      });
+      };
+      if (targetFormat === 'gif') {
+        if (typeof downloadGif === 'function') {
+          return downloadGif(selected.url, token, { ...opts, filename: selected.filename });
+        }
+        return downloadGeneratedGif(selected.url, token, {
+          ...opts,
+          filename: selected.filename,
+          downloadImage: downloadThumbnail,
+        });
+      }
+      return downloadVideo(selected.url, token, opts);
+    };
+
+    let downloaded;
+    try {
+      downloaded = await runPrimaryDownload(activeToken);
     } catch (err) {
       if (err?.code === 'GENERATED_VIDEO_DOWNLOAD_AUTH' && !signal?.aborted) {
         const freshToken = await refreshSameAccountTokenOnce();
         if (!freshToken) {
           reject(
             'GENERATED_VIDEO_DOWNLOAD_FAILED',
-            'Video was generated, but OAuth authorization failed while downloading the MP4.',
+            `Video was generated, but OAuth authorization failed while downloading the ${targetFormat.toUpperCase()}.`,
             502,
             { generationCommitted: true },
           );
         }
         try {
-          downloaded = await downloadVideo(selected.url, freshToken, {
-            signal,
-            timeoutMs: computeDownloadBudget(),
-            ...(maxBytes !== undefined ? { maxBytes } : {}),
-          });
+          downloaded = await runPrimaryDownload(freshToken);
         } catch (retryErr) {
           if (retryErr?.code === 'GENERATED_VIDEO_DOWNLOAD_AUTH') {
             reject(
@@ -1238,12 +1368,16 @@ export async function runNativeVideoGeneration(
       videos: [
         {
           data: downloaded.data,
-          format: 'mp4',
+          format: targetFormat,
           aspectRatio: normalizedRequest.aspectRatio,
           mimeType: downloaded.mimeType,
           filename: downloaded.filename,
-          ...(Number.isSafeInteger(selected.width) && selected.width > 0 ? { width: selected.width } : {}),
-          ...(Number.isSafeInteger(selected.height) && selected.height > 0 ? { height: selected.height } : {}),
+          ...(Number.isSafeInteger(downloaded.width || selected.width) && (downloaded.width || selected.width) > 0
+            ? { width: downloaded.width || selected.width }
+            : {}),
+          ...(Number.isSafeInteger(downloaded.height || selected.height) && (downloaded.height || selected.height) > 0
+            ? { height: downloaded.height || selected.height }
+            : {}),
           ...(Number.isSafeInteger(selected.durationMs) && selected.durationMs > 0 ? { durationMs: selected.durationMs } : {}),
           ...(thumbnail
             ? {

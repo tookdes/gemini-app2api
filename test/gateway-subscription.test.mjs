@@ -554,3 +554,136 @@ test('Confirmed Pro account without upstream Carbon entitlement fails honestly o
   await neon.text();
   assert.equal(f.app.accounts.list()[0].modelStates['gemini-neon'].state, 'verified');
 });
+
+test('Tier-conservation routing (lowest_first): Hydrogen, Flash Lite, AdmissionQueue, session affinity, Lyria, and Veo preserve higher-tier quotas', async (t) => {
+  const nowIso = '2026-12-17T00:00:00.000Z';
+  const official = (nativeTier) => ({
+    source: 'official',
+    provider: 'google-robin',
+    rpc: 'GetUserStatus',
+    status: 'ok',
+    nativeTier,
+    updatedAt: nowIso,
+    lastAttemptAt: nowIso,
+  });
+
+  // Pool order deliberately places Pro first and Free last so tests prove tier-order
+  // overrides raw insertion order.
+  const f = await fixture({
+    accountCount: 5,
+    allowFailover: true,
+    allowQuotaFailover: true,
+    turns: Array.from({ length: 24 }, (_, i) => ({
+      text: `Reply ${i}`,
+      mode: 1,
+      attribution: 'Used 4 Hydrogen High model',
+    })),
+  });
+  t.after(f.close);
+  f.store.data.accounts[0].subscription = official(2); // acc-0: pro
+  f.store.data.accounts[1].subscription = official(4); // acc-1: plus
+  f.store.data.accounts[2].subscription = { source: 'unknown', status: 'unqueried' }; // acc-2: unknown
+  f.store.data.accounts[3].subscription = official(1); // acc-3: free
+  f.store.data.accounts[4].subscription = official(1); // acc-4: free
+  f.store.save();
+
+  // 1. Fresh gemini-hydrogen requests round-robin across confirmed Free accounts first.
+  const usedIds = [];
+  for (let i = 0; i < 4; i++) {
+    const res = await f.api('/v1/chat/completions', {
+      method: 'POST',
+      body: { model: 'gemini-hydrogen', messages: [{ role: 'user', content: `H-${i}` }] },
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    usedIds.push(f.app.overview().requests[0].accountId);
+  }
+  assert.deepEqual(usedIds, ['acc-3', 'acc-4', 'acc-3', 'acc-4'], 'gemini-hydrogen must consume Free accounts before Plus/Unknown/Pro');
+
+  // 2. When Free accounts are unavailable, gemini-hydrogen spills to Plus -> Unknown -> Pro in strict order.
+  f.store.data.accounts[3].enabled = false;
+  f.store.data.accounts[4].enabled = false;
+  const rPlus = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'X-Session-ID': 'sticky-plus-session' },
+    body: { model: 'gemini-hydrogen', messages: [{ role: 'user', content: 'H-plus' }] },
+  });
+  assert.equal(rPlus.status, 200);
+  await rPlus.text();
+  assert.equal(f.app.overview().requests[0].accountId, 'acc-1', 'must spill to Plus when Free accounts are unavailable');
+
+  // 3. Re-enabling Free MUST preserve sticky session affinity pinned on Plus (protects prefix-cache hit).
+  f.store.data.accounts[3].enabled = true;
+  const rSticky = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'X-Session-ID': 'sticky-plus-session' },
+    body: { model: 'gemini-hydrogen', messages: [{ role: 'user', content: 'H-plus-turn-2' }] },
+  });
+  assert.equal(rSticky.status, 200);
+  await rSticky.text();
+  assert.equal(f.app.overview().requests[0].accountId, 'acc-1', 'sticky session on Plus must stay pinned even when Free becomes available');
+
+  // 4. AdmissionQueue / reserveSlot also respects lowest_first for gemini-hydrogen and gemini-flash-lite.
+  const slotH = f.app.pool.reserveSlot('gemini-hydrogen');
+  assert.equal(slotH.accountId, 'acc-3', 'reserveSlot must pick Free first for gemini-hydrogen');
+  slotH.release();
+  const slotFL = f.app.pool.reserveSlot('gemini-flash-lite');
+  assert.equal(slotFL.accountId, 'acc-3', 'reserveSlot must pick Free first for gemini-flash-lite');
+  slotFL.release();
+
+  // 5. Avoiding the sole available Free account fails over to Plus (never stuck on avoided Free).
+  const avoidSlot = f.app.pool.reserveSlot('gemini-hydrogen', { preferredAccountId: 'acc-3', avoidAccountId: 'acc-3' });
+  assert.equal(avoidSlot.accountId, 'acc-1', 'avoidAccountId on sole Free account must spill to Plus');
+  avoidSlot.release();
+
+  // 6. Disabling Plus spills to Unknown, then disabling Unknown spills to Pro.
+  f.store.data.accounts[3].enabled = false;
+  f.store.data.accounts[1].enabled = false;
+  const slotUnk = f.app.pool.reserveSlot('gemini-hydrogen');
+  assert.equal(slotUnk.accountId, 'acc-2', 'must spill to Unknown when Free & Plus are unavailable');
+  slotUnk.release();
+  f.store.data.accounts[2].enabled = false;
+  const slotPro = f.app.pool.reserveSlot('gemini-hydrogen');
+  assert.equal(slotPro.accountId, 'acc-0', 'must spill to Pro when Free, Plus, and Unknown are unavailable');
+  slotPro.release();
+
+  // 7. Veo eligibility (excludeConfirmedFree + lowest_first) selects Plus BEFORE Pro (never Free).
+  for (const a of f.store.data.accounts) a.enabled = true;
+  const veoEligibility = { excludeConfirmedFree: true, preferTierOrder: 'lowest_first' };
+  const veoSlot1 = f.app.pool.reserveSlot('gemini-hydrogen', null, veoEligibility);
+  assert.equal(veoSlot1.accountId, 'acc-1', 'Veo must exclude Free and select Plus before Unknown/Pro');
+  veoSlot1.release();
+  f.store.data.accounts[1].enabled = false;
+  const veoSlot2 = f.app.pool.reserveSlot('gemini-hydrogen', null, veoEligibility);
+  assert.equal(veoSlot2.accountId, 'acc-2', 'Veo spills from Plus to Unknown');
+  veoSlot2.release();
+  f.store.data.accounts[2].enabled = false;
+  const veoSlot3 = f.app.pool.reserveSlot('gemini-hydrogen', null, veoEligibility);
+  assert.equal(veoSlot3.accountId, 'acc-0', 'Veo spills to Pro when Plus & Unknown are unavailable');
+  veoSlot3.release();
+
+  // 8. Lyria eligibility (lowest_first) selects Free -> Plus -> Unknown -> Pro -> Ultra, and high_first fallback prefers Free before Plus.
+  for (const a of f.store.data.accounts) a.enabled = true;
+  const lyriaEligibility = { preferTierOrder: 'lowest_first' };
+  const lyriaSlot = f.app.pool.reserveSlot('gemini-hydrogen', null, lyriaEligibility);
+  assert.ok(lyriaSlot.accountId === 'acc-3' || lyriaSlot.accountId === 'acc-4', 'Lyria must select Free first');
+  lyriaSlot.release();
+
+  // Pro (rank 3) beats Ultra (rank 4) under lowest_first when Free/Plus/Unknown are disabled.
+  f.store.data.accounts[2].subscription = official(3); // acc-2: ultra
+  f.store.data.accounts[3].enabled = false;
+  f.store.data.accounts[4].enabled = false;
+  f.store.data.accounts[1].enabled = false;
+  const slotProBeforeUltra = f.app.pool.reserveSlot('gemini-hydrogen');
+  assert.equal(slotProBeforeUltra.accountId, 'acc-0', 'lowest_first must prefer Pro before Ultra');
+  slotProBeforeUltra.release();
+
+  // high_first fallback prefers Free (rank 2) before Plus (rank 3) when Pro/Ultra/Unknown are unavailable.
+  f.store.data.accounts[0].enabled = false; // disable Pro
+  f.store.data.accounts[2].enabled = false; // disable Ultra
+  f.store.data.accounts[1].enabled = true;  // Plus
+  f.store.data.accounts[3].enabled = true;  // Free
+  const slotHighFallback = f.app.pool.reserveSlot('gemini-hydrogen', null, { preferTierOrder: 'high_first' });
+  assert.equal(slotHighFallback.accountId, 'acc-3', 'high_first fallback must prefer Free before Plus to preserve Plus Veo quota');
+  slotHighFallback.release();
+});

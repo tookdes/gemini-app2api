@@ -8,7 +8,7 @@
 
 **你的编码 Agent、你的 Gemini 订阅账户、零依赖原生 HTTP/2。**
 
-通过免服务器的独立进程内插件／CLI，或支持多账户池化、原生 Nano Banana 生图与 `POST /mcp` 的纯 Node.js 网关，将你符合资格的 Google Gemini 账户直接接入 **Antigravity**、**Pi**、**OpenClaw**、**OpenCode**、**Claude Code**、**Cursor**、**Cline**、**Roo Code**、**Codex CLI**、**MCP 客户端**、**独立命令行（CLI）**与官方 OpenAI SDK。
+通过免服务器的独立进程内插件／CLI，或支持多账户池化、原生多媒体生成（Nano Banana 生图、Lyria 3.5 音乐、Veo MP4/GIF 视频及图生片）、原生 PDF／图片／音频／视频阅读与 `POST /mcp` 的纯 Node.js 网关，将你符合资格的 Google Gemini 账户直接接入 **Antigravity**、**Pi**、**OpenClaw**、**OpenCode**、**Claude Code**、**Cursor**、**Cline**、**Roo Code**、**Codex CLI**、**MCP 客户端**、**独立命令行（CLI）**与官方 OpenAI SDK。
 
 [![CI](https://github.com/ShawTim/gemini-app2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ShawTim/gemini-app2api/actions/workflows/ci.yml)
 [![pi-gemini-app on npm](https://img.shields.io/npm/v/pi-gemini-app?logo=npm&label=pi-gemini-app)](https://www.npmjs.com/package/pi-gemini-app)
@@ -22,6 +22,7 @@
 ![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20dependencies-0-0A84FF)
 ![Docker Ready](https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748B)](LICENSE)
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ShawTim)
 
 [English](README.md) · [繁體中文](README.zh.md) · **简体中文** · [快速开始](#quick-start) · [连接客户端](#connect-your-client) · [模型与配额](#quota-consumption) · [API 参考](docs/API_SUPPORT.md) · [运维指南](docs/OPERATIONS.md)
 
@@ -47,10 +48,10 @@
 | **Pi / GooeyPi** | `pi install npm:pi-gemini-app` | `/login gemini-app` · `/gemini-quota` | [npm](https://www.npmjs.com/package/pi-gemini-app) · [Pi Packages](https://pi.dev/packages/pi-gemini-app?name=pi-gemini-app) · [说明](extensions/pi/README.md) |
 | **OpenClaw** | `openclaw plugins install openclaw-gemini-app` *（或 `npm:openclaw-gemini-app`）* | `openclaw models auth login --provider gemini-app` · `/usage` | [npm](https://www.npmjs.com/package/openclaw-gemini-app) · [ClawHub](https://clawhub.ai/shawtim/plugins/openclaw-gemini-app) · [说明](extensions/openclaw/README.md) |
 | **OpenCode** | V2：`opencode plugin add opencode-gemini-app`（V1：在 `opencode.json` 中加入 `"plugin": ["opencode-gemini-app"]`） | `/connect`（`gemini-app`） | [npm](https://www.npmjs.com/package/opencode-gemini-app) · [说明](extensions/opencode/README.md) |
-| **独立 MCP（stdio）** | `npx -y mcp-gemini-app` | `npx -y mcp-gemini-app login` · `quota` · 交互 MCP App 面板（`gemini_account`）· `gemini_generate_image` | [npm](https://www.npmjs.com/package/mcp-gemini-app) · [说明](extensions/mcp/README.md) |
+| **独立 MCP（stdio）** | `npx -y mcp-gemini-app` | `npx -y mcp-gemini-app login` · `quota` · 三语 MCP App 面板（`gemini_account`）· `gemini_generate_{image,music,video}` | [npm](https://www.npmjs.com/package/mcp-gemini-app) · [说明](extensions/mcp/README.md) |
 | **独立 CLI** | `npm i -g gemini-app-cli` *（或 `npx -y gemini-app-cli ask "..."`）* | `gemini-app login` · `ask` · `search` · `image` · `--schema` · `--tools readonly` | [npm](https://www.npmjs.com/package/gemini-app-cli) · [说明](extensions/cli/README.md) · [SKILL](extensions/cli/SKILL.md) |
 
-全部 6 个独立扩展均以单账户 Google OAuth 直连原生 HTTP/2，零第三方运行时依赖（无需启动网关服务器；支持 `15s` PING 保活、`HTTPS_PROXY`、256 工具声明、并发多图上传、免费账户自动切换 `gemini-auto`）。**Antigravity 插件（`agy-gemini-app`）** 提供交互式 MCP App 设置与配额面板、按 profile 隔离的 Tool Routing 开关（Nano Banana 生图、Google 搜索、YouTube 摘要）以及内置 `gemini-app-worker` 子代理。独立 CLI（`gemini-app-cli`）专为单次 pipeline、CI 与支持 bash 的编码 Agent 设计，提供经校验的 JSON Schema 结构化输出（`--schema`）、原生 Nano Banana 生图／改图（`image`）、本地文件／多图附加（`-f`/`-i`），以及可选的只读工作区分析循环（`--tools readonly`，支持 `read`/`grep`/`find`/`ls`，零写文件、零 shell 执行）。
+全部 6 个独立扩展均以单账户 Google OAuth 直连原生 HTTP/2，零第三方运行时依赖（无需启动网关服务器；支持 `15s` PING 保活、`HTTPS_PROXY`、256 工具声明、并发多图与 PDF 上传、免费账户自动切换 `gemini-auto`）。**Antigravity 插件（`agy-gemini-app`）** 提供支持 `hostContext.locale` 自动检测的三语（`EN`/`繁`/`简`）交互式 MCP App 设置与配额面板、按 profile 隔离的 Tool Routing 开关（Nano Banana 生图、Lyria 3.5 音乐、Veo MP4/GIF 视频及图生片、Google 搜索、YouTube 摘要）以及内置 `gemini-app-worker` 子代理。独立 CLI（`gemini-app-cli`）专为单次 pipeline、CI 与支持 bash 的编码 Agent 设计，提供经校验的 JSON Schema 结构化输出（`--schema`）、原生 Nano Banana 生图／改图（`image`）、Lyria 3.5 音乐（`music`）、Veo MP4/GIF 视频与图生片（`video --format mp4|gif`）、本地文件／图片／PDF 附加（`-f`/`-i`/`--pdf`），以及可选的只读工作区分析循环（`--tools readonly`，支持 `read`/`grep`/`find`/`ls`，零写文件、零 shell 执行）。
 
 ### 路线 B — 自托管多账户 OpenAI 兼容与 MCP 网关服务器
 
@@ -104,7 +105,7 @@ docker run -d --name gemini-app2api --init --restart unless-stopped \
 | **MCP 端点** | `http://127.0.0.1:18989/mcp` *（Streamable HTTP；可在后台 **设置** 一键开关；stdio 桥接可用 `bin/gemini-gateway mcp`）* |
 | **API Key** | 在后台 **API 密钥** 中创建的客户端密钥 *（同时鉴权 `/v1/*` 与 `/mcp`）* |
 | **模型** | `gemini-neon` *（旗舰 Pro；`gemini-argon` 自动别名为此）*、`gemini-carbon` *（Gemini 4 Carbon；符合资格的 Google AI Pro / Ultra 账户）*、`gemini-hydrogen` *（高速）*、`gemini-flash-lite`（[参考型号对照](docs/API_SUPPORT.md#reference-model-mapping-and-downstream-catalog-boundary)） |
-| **端点** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /v1/images/generations` · `POST /mcp`（[完整规格](docs/API_SUPPORT.md)） |
+| **端点** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /v1/images/generations` · `POST /v1/music/generations` · `POST /v1/videos/generations` · `POST /mcp`（[完整规格](docs/API_SUPPORT.md)） |
 
 ```sh
 curl -fsS http://127.0.0.1:18989/v1/chat/completions \
@@ -196,7 +197,7 @@ Gemini AI Pro 账户实测 `GetUsageInfo` 参考数据（`neon_pro_policy`，非
 
 **核心亮点：**
 - **稳定传输与代理支持：** `15s` HTTP/2 `PING`＋TCP 保活、零依赖 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 隧道、关机重启返回可重试 `503 SERVER_SHUTDOWN`，以及有界自动恢复。
-- **专为长流程 E2E 与 Agent 循环打造：** 支持最多 `256` 个工具声明（`512 KiB` / `16,384` 节点）、结构化输出（`json_schema` / `json_object`）、可选 `native_search` 网页引用、原生 Nano Banana 生图与参考图编辑（`POST /v1/images/generations`、`gemini_generate_image`、`gemini-app image`），以及并发 HTTP/2 多图上传（安全护栏 `256` 张／单张 `20 MiB`＋同账户纯内存 `blobId` 缓存）。
+- **专为长流程 E2E 与 Agent 循环打造：** 支持最多 `256` 个工具声明（`512 KiB` / `16,384` 节点）、结构化输出（`json_schema` / `json_object`）、可选 `native_search` 网页引用、原生多媒体生成（`POST /v1/images/generations`、`POST /v1/music/generations`、`POST /v1/videos/generations` 支持 MP4/GIF 与图生片、MCP `gemini_generate_*`、CLI `image`/`music`/`video`），以及并发 HTTP/2 多模态上传 PNG/JPEG/WebP/GIF、音频、视频与原生 PDF（安全护栏 `256` 个附件／单文件 `20 MiB`＋同账户纯内存 `blobId` 缓存）。
 - **零依赖安全与三语管理台：** `0700`/`0600` 私密状态、`scrypt` 密码哈希、SHA-256 密钥库、CSRF/Origin 防护、`POST /mcp` 一键开关与接入模板，以及零提示词日志的账户 × 模型实时观测后台（`English` / `繁體中文` / `简体中文`）。
 
 ![Gemini App2API 运维管理台 —— 深色主题（合成演示数据）](docs/assets/admin-v2-demo-dark-desktop.png)
@@ -232,8 +233,8 @@ Gemini AI Pro 账户实测 `GetUsageInfo` 参考数据（`neon_pro_policy`，非
 
 <div align="center">
 
-[MIT 许可证](LICENSE) · [免责声明](DISCLAIMER.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+[MIT 许可证](LICENSE) · [免责声明](DISCLAIMER.md) · [安全策略](SECURITY.md) · [贡献指南](CONTRIBUTING.md) · [赞助支持](https://github.com/sponsors/ShawTim)
 
-<sub>非官方自托管互通性软件。不分发任何 Google 二进制文件、凭据、Token、账户或模型额度。</sub>
+<sub>非官方自托管互通性软件。不分发任何 Google 二进制文件、凭据、Token、账户或模型额度。赞助纯属自愿支持开源维护与测试成本；所有功能完全免费开放，不设付费墙或商业 SLA。</sub>
 
 </div>

@@ -1881,7 +1881,7 @@ test("GitHub star topbar link and dismissible prompt banner render trilingually 
 
   // Check zh-HK, zh-CN, and mobile 390px zero overflow in dark and light themes.
   await page.locator("#lang-zh-HK").click();
-  await expect(banner).toContainText("去 GitHub 畀粒星");
+  await expect(banner).toContainText("前往 GitHub 點 Star");
   await page.locator("#lang-zh-CN").click();
   await expect(banner).toContainText("去 GitHub 点个 Star");
   for (const width of [1440, 390]) {

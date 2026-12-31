@@ -16,7 +16,13 @@ import {
   normalizeChatRequest,
   normalizeResponsesRequest,
   buildCanonicalPrompt,
+  PROMPT_MAX_BYTES,
+  DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES,
+  NATIVE_YOUTUBE_PROMPT_MAX_BYTES,
+  resolveNativeSearchMaxPromptBytes,
 } from "../src/openai-contract.mjs";
+import { runNativeSearchDiagnostic } from "../src/gateway/native-search-diagnostic.mjs";
+import { execFileSync } from "node:child_process";
 import {
   INTERNAL_RAW_ANSWER,
   mapNativeSearchAnnotations,
@@ -1709,4 +1715,363 @@ test("Issues #29 & #30 HTTP integration: field-8 thought summary, [span_N] strip
   assert.equal(incResult.content, "Hello world and `[span_1](start_span)` done.");
   assert.equal(deltas.join(""), incResult.content);
   assert.ok(deltas.length >= 2, "expected incremental streaming deltas across frames");
+});
+
+test("Issue #41: native_search: 'auto' supports searched 200, cleanly unsearched 200 (with benign thought summaries), and fails closed on ambiguous Google traces or foreign tools across Chat & Responses JSON/SSE", async (t) => {
+  // 1. Validation: accept true, false, 'auto', undefined; reject other values
+  for (const invalid of ["required", "AUTO", "", 1, null, {}]) {
+    assert.throws(
+      () => normalizeChatRequest({ model: "gemini-neon", native_search: invalid, messages: [{ role: "user", content: "hi" }] }),
+      (err) => err.code === "INVALID_NATIVE_SEARCH" && err.status === 400 && err.param === "native_search",
+    );
+    assert.throws(
+      () => normalizeResponsesRequest({ model: "gemini-neon", native_search: invalid, input: "hi" }),
+      (err) => err.code === "INVALID_NATIVE_SEARCH" && err.status === 400 && err.param === "native_search",
+    );
+  }
+  const autoNorm = normalizeChatRequest({
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: "auto",
+    messages: [{ role: "user", content: "Rewrite this." }],
+  });
+  assert.equal(autoNorm.native_search, "auto");
+  assert.match(buildCanonicalPrompt(autoNorm).messages[0].content, /when the provided prompt alone is sufficient, answer directly without searching/);
+  assert.throws(
+    () => normalizeChatRequest({
+      model: "gemini-neon",
+      native_search: "auto",
+      response_format: { type: "json_object" },
+      messages: [{ role: "user", content: "hi" }],
+    }),
+    { code: "NATIVE_SEARCH_RESPONSE_FORMAT_CONFLICT" },
+  );
+
+  // 2. Cleanly unsearched 200 OK (including benign field-8 thought summary status) across Chat & Responses JSON + SSE
+  const thoughtSummaryStatus = m(
+    8,
+    Buffer.concat([str(1, "Thinking through phrasing"), m(6, str(1, "Thinking through phrasing"))]),
+  );
+  const unsearchedEvents = [
+    frame({ text: "Quick brown fox jumps over lazy dog.", tool: null, thinking: 1, clientExtra: [thoughtSummaryStatus] }),
+    end,
+  ];
+  const unsearched = await setup(t, unsearchedEvents);
+  for (const [apiKind, bodyPayload, stream] of [
+    ["chat", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: false, messages: [{ role: "user", content: "Rewrite." }] }, false],
+    ["chat", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: true, messages: [{ role: "user", content: "Rewrite." }] }, true],
+    ["responses", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: false, input: "Rewrite." }, false],
+    ["responses", { model: "gemini-neon", thinking_level: 1, native_search: "auto", stream: true, input: "Rewrite." }, true],
+  ]) {
+    const res = await unsearched.request(apiKind, bodyPayload);
+    assert.equal(res.status, 200, `${apiKind} stream=${stream}`);
+    if (!stream) {
+      const json = await res.json();
+      assert.deepEqual(json.native_search, {
+        provider: "gemini",
+        mode: "auto",
+        evidence: "google_final_invocation_not_reported",
+        googleToolReported: false,
+        googleToolStatusCount: 0,
+        googleFinalInvocationCount: 0,
+        revisionCount: 0,
+        structuredCitationCount: 0,
+        structuredSourceCount: 0,
+        mappedAnnotationCount: 0,
+        sources: [],
+        sourceFormat: "answer_text; search_not_invoked",
+      });
+      if (apiKind === "chat") {
+        assert.equal(json.choices[0].message.annotations, undefined);
+      } else {
+        assert.deepEqual(json.output[0].content[0].annotations, []);
+      }
+    } else {
+      const raw = await res.text();
+      assert.match(raw, /"mode":"auto"/);
+      assert.match(raw, /"googleToolReported":false/);
+      assert.match(raw, /"sourceFormat":"answer_text; search_not_invoked"/);
+    }
+  }
+  // Same unsearched upstream under strict native_search: true still fails closed with 502 NATIVE_SEARCH_NOT_OBSERVED
+  const strictFail = await unsearched.request("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "Rewrite." }],
+  });
+  assert.equal(strictFail.status, 502);
+  assert.equal((await strictFail.json()).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+
+  // 3. Searched 200 OK under native_search: 'auto' and native_search: true reports mode & citations
+  const searchedEvents = [
+    frame({
+      text: "See Example Docs",
+      tool: "google",
+      thinking: 1,
+      modelExtra: [
+        citationMsg({ url: "https://example.org/docs", start: 4, end: 16, title: "Example Docs" }),
+        webSourceMsg({ url: "https://example.org/docs", sourceTitle: "Example Docs" }),
+      ],
+    }),
+    end,
+  ];
+  const searched = await setup(t, searchedEvents);
+  for (const [val, expectedMode] of [["auto", "auto"], [true, "required"]]) {
+    const res = await searched.request("chat", {
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: val,
+      messages: [{ role: "user", content: "Search docs" }],
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.native_search.mode, expectedMode);
+    assert.equal(json.native_search.googleToolReported, true);
+    assert.equal(json.native_search.evidence, "upstream_final_tool_invocation");
+    assert.equal(json.native_search.sourceFormat, "url_citation_annotations");
+    assert.equal(json.choices[0].message.annotations.length, 1);
+  }
+
+  // 4. Ambiguous Google traces without finalToolInvocations MUST fail closed with 502 NATIVE_SEARCH_NOT_OBSERVED under 'auto'
+  const googleRunningStatus = m(6, m(2, Buffer.concat([str(1, "google"), v(3, 1)])));
+  for (const [label, events] of [
+    ["google status without final report", [frame({ text: "Maybe searched", tool: null, thinking: 1, clientExtra: [googleRunningStatus] }), end]],
+    ["citation without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [citationMsg({ url: "https://example.org/a", start: 0, end: 8 })] }), end]],
+    ["webSource without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [webSourceMsg({ url: "https://example.org/a" })] }), end]],
+    ["filtered IP-literal raw source without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [webSourceMsg({ url: "http://93.184.216.34/doc" })] }), end]],
+    ["excludedUrl (forceAccount) without final report", [frame({ text: "See docs", tool: null, thinking: 1, modelExtra: [webSourceMsg({ url: "https://mail.google.com/a", forceAccount: true })] }), end]],
+  ]) {
+    const amb = await setup(t, events);
+    const res = await amb.request("chat", {
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: "auto",
+      messages: [{ role: "user", content: label }],
+    });
+    assert.equal(res.status, 502, `${label} must fail closed`);
+    assert.equal((await res.json()).error.code, "NATIVE_SEARCH_NOT_OBSERVED");
+  }
+
+  // 5. Foreign native tool under native_search: 'auto' still fails closed with 502 UNSUPPORTED_NATIVE_TOOL_REPORT
+  const foreign = await setup(t, [frame({ text: "Checked Gmail", tool: "gmail", thinking: 1 }), end]);
+  const foreignRes = await foreign.request("chat", {
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: "auto",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(foreignRes.status, 502);
+  assert.equal((await foreignRes.json()).error.code, "UNSUPPORTED_NATIVE_TOOL_REPORT");
+});
+
+test("Issue #42: GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES is strictly validated, raises native_search cap cleanly, preserves 16 KiB default & native_youtube cap, and respects GEMINI_PROMPT_MAX_CHARS", async (t) => {
+  // 1. Parser bounds & fail-fast validation
+  assert.equal(DEFAULT_NATIVE_SEARCH_PROMPT_MAX_BYTES, 16 * 1024);
+  assert.equal(NATIVE_YOUTUBE_PROMPT_MAX_BYTES, 16 * 1024);
+  assert.equal(resolveNativeSearchMaxPromptBytes(undefined), 16 * 1024);
+  assert.equal(resolveNativeSearchMaxPromptBytes(""), 16 * 1024);
+  assert.equal(resolveNativeSearchMaxPromptBytes("16384"), 16384);
+  assert.equal(resolveNativeSearchMaxPromptBytes(String(PROMPT_MAX_BYTES)), PROMPT_MAX_BYTES);
+  for (const bad of ["0", "-1", "16383", String(PROMPT_MAX_BYTES + 1), "abc", "16384.5", "16384px", 16383, {}]) {
+    assert.throws(
+      () => resolveNativeSearchMaxPromptBytes(bad),
+      (err) => err.code === "INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES",
+    );
+  }
+
+  // 2. Exact ±1 byte boundary on default 16 KiB and multibyte CJK prompt raised via custom limit (32 KiB)
+  const baseBody = { model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: "a" }] };
+  const baseBytes = Buffer.byteLength(buildCanonicalPrompt(normalizeChatRequest(baseBody)).messages[0].content, "utf8");
+  const exactBudgetDelta = 16 * 1024 - baseBytes;
+  assert.doesNotThrow(() => normalizeChatRequest({
+    model: "gemini-neon",
+    thinking_level: 1,
+    native_search: true,
+    messages: [{ role: "user", content: "a".repeat(1 + exactBudgetDelta) }],
+  }));
+  assert.throws(
+    () => normalizeChatRequest({
+      model: "gemini-neon",
+      thinking_level: 1,
+      native_search: true,
+      messages: [{ role: "user", content: "a".repeat(2 + exactBudgetDelta) }],
+    }),
+    (err) => err.code === "NATIVE_SEARCH_PROMPT_TOO_LARGE" && err.status === 413,
+  );
+
+  // Multibyte CJK (~18 KiB = 6,000 Korean chars) fails at default 16 KiB, passes at 32 KiB, fails at 32 KiB+
+  const cjk18KiB = "가".repeat(6000);
+  assert.throws(
+    () => normalizeChatRequest({ model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: cjk18KiB }] }),
+    { code: "NATIVE_SEARCH_PROMPT_TOO_LARGE" },
+  );
+  assert.doesNotThrow(() => normalizeChatRequest(
+    { model: "gemini-neon", thinking_level: 1, native_search: "auto", messages: [{ role: "user", content: cjk18KiB }] },
+    { nativeSearchMaxPromptBytes: 32 * 1024 },
+  ));
+  assert.throws(
+    () => normalizeChatRequest(
+      { model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: "가".repeat(11500) }] },
+      { nativeSearchMaxPromptBytes: 32 * 1024 },
+    ),
+    (err) => err.code === "NATIVE_SEARCH_PROMPT_TOO_LARGE" && err.status === 413,
+  );
+
+  // 3. native_youtube stays fixed at 16 KiB even when nativeSearchMaxPromptBytes is raised
+  assert.throws(
+    () => normalizeChatRequest(
+      {
+        model: "gemini-hydrogen",
+        thinking_level: 1,
+        native_youtube: true,
+        messages: [{ role: "user", content: `https://youtu.be/dQw4w9WgXcQ ${cjk18KiB}` }],
+      },
+      { nativeSearchMaxPromptBytes: 64 * 1024 },
+    ),
+    (err) => err.code === "NATIVE_YOUTUBE_PROMPT_TOO_LARGE" && err.status === 413,
+  );
+
+  // 4. Direct runNativeSearchDiagnostic stays bounded at 16 KiB by default and rejects >16 KiB on youtube_tool
+  const diagOverDefault = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "tok",
+    openTurn: () => { throw new Error("must not connect"); },
+    query: cjk18KiB,
+    model: "gemini-neon",
+    thinkingLevel: 1,
+  });
+  assert.equal(diagOverDefault.ok, false);
+  assert.equal(diagOverDefault.errorCode, "INVALID_DIAGNOSTIC_INPUT");
+  const diagYoutubeRaised = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "tok",
+    openTurn: () => { throw new Error("must not connect"); },
+    query: "https://youtu.be/dQw4w9WgXcQ",
+    model: "gemini-hydrogen",
+    thinkingLevel: 1,
+    toolMode: "youtube_tool",
+    maxPromptBytes: 32 * 1024,
+  });
+  assert.equal(diagYoutubeRaised.ok, false);
+  assert.equal(diagYoutubeRaised.errorCode, "INVALID_DIAGNOSTIC_INPUT");
+
+  // 5. End-to-end Gateway HTTP with raised nativeSearchMaxPromptBytes succeeds for 18 KiB CJK prompt
+  //    on Chat, Responses, and remote https:// user images (post-download prompt rebuild preserves cap)
+  const tinyPngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+  const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "native-search-cap-"));
+  const store = new StateStore({ directory, adminPassword: "synthetic-search-cap-password" });
+  store.data.profile = { clientId: "synthetic-client", clientSecret: "synthetic-secret", scopes: [] };
+  store.data.accounts = [{ id: "acc-cap", enabled: true, status: "ready", refreshToken: "synthetic-refresh" }];
+  store.data.settings = { ...store.settings(), allowRemoteImages: true };
+  const accounts = new Accounts(store, { refresh: async () => ({ accessToken: "tok-cap", expiresInSeconds: 3600 }) });
+  const key = store.createKey("cap-key").key;
+  const app = createGateway({
+    store,
+    accounts,
+    nativeSearchMaxPromptBytes: 32 * 1024,
+    downloadImages: async (items) => items.map(() => ({ kind: "image", mimeType: "image/png", data: tinyPngBytes, width: 1, height: 1 })),
+    uploadImages: async (_tok, items) => items.map(({ mimeType }, i) => ({ mimeType, blobId: `blob-${i}` })),
+    openTurn: () => ({
+      cancel() {},
+      events: (async function* () {
+        yield frame({ text: "CJK search ok", tool: "google", thinking: 1 });
+        yield end;
+      })(),
+    }),
+  });
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  t.after(async () => { await app.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  for (const [endpoint, body] of [
+    ["/v1/chat/completions", { model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: cjk18KiB }] }],
+    ["/v1/responses", { model: "gemini-neon", thinking_level: 1, native_search: "auto", input: cjk18KiB }],
+    [
+      "/v1/chat/completions",
+      {
+        model: "gemini-neon",
+        thinking_level: 1,
+        native_search: true,
+        messages: [{
+          role: "user",
+          content: [
+            { type: "text", text: cjk18KiB },
+            { type: "image_url", image_url: { url: "https://example.org/pic.png" } },
+          ],
+        }],
+      },
+    ],
+  ]) {
+    const res = await fetch(`${origin}${endpoint}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200, `${endpoint} with 18 KiB CJK prompt should succeed under 32 KiB cap`);
+  }
+
+  // 6. P1-1 regression: non-search turns with raised nativeSearchMaxPromptBytes preserve CANONICAL_BUILT
+  //    cache match (never force re-normalization or drop maxImages).
+  const nonSearchNormalized = normalizeChatRequest(
+    { model: "gemini-neon", messages: [{ role: "user", content: "ordinary turn" }] },
+    { nativeSearchMaxPromptBytes: 32 * 1024 },
+  );
+  const nonSearchProvider = new NativeDirectProvider(
+    { getValidAccessToken: async () => "tok" },
+    {
+      openTurn: () => ({
+        cancel() {},
+        events: (async function* () {
+          yield frame({ text: "ordinary ok", tool: null, thinking: 2 });
+          yield end;
+        })(),
+      }),
+    },
+  );
+  const nonSearchOut = await nonSearchProvider.runTurn("acc-1", nonSearchNormalized, () => {}, {
+    preNormalized: true,
+    nativeSearchMaxPromptBytes: 32 * 1024,
+  });
+  assert.equal(nonSearchOut.content, "ordinary ok");
+
+  // 7. Subprocess check: gateway-server.mjs fails fast with structured JSON error when
+  //    GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES is invalid in .env (GATEWAY_ENV_FILE),
+  //    and smaller GEMINI_PROMPT_MAX_CHARS triggers PROMPT_TOO_LARGE before larger byte cap.
+  const envDir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir()), "native-search-env-"));
+  t.after(() => fs.rmSync(envDir, { recursive: true, force: true }));
+  const badEnvFile = path.join(envDir, ".env");
+  fs.writeFileSync(badEnvFile, "GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES=1024\n", { mode: 0o600 });
+  let startStderr = "";
+  let startStatus = 0;
+  try {
+    execFileSync(process.execPath, ["src/gateway-server.mjs"], {
+      env: { ...process.env, GATEWAY_ENV_FILE: badEnvFile, GATEWAY_DATA_DIR: envDir },
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  } catch (err) {
+    startStatus = err.status;
+    startStderr = String(err.stderr || "");
+  }
+  assert.equal(startStatus, 1);
+  const parsedStartErr = JSON.parse(startStderr.trim().split("\n").at(-1));
+  assert.equal(parsedStartErr.event, "gateway.start_failed");
+  assert.equal(parsedStartErr.code, "INVALID_NATIVE_SEARCH_MAX_PROMPT_BYTES");
+
+  const precedenceOut = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { normalizeChatRequest } from "./src/openai-contract.mjs";
+       try {
+         normalizeChatRequest({ model: "gemini-neon", thinking_level: 1, native_search: true, messages: [{ role: "user", content: "a".repeat(25000) }] });
+         console.log("UNEXPECTED_OK");
+       } catch (e) {
+         console.log(e.code);
+       }`,
+    ],
+    {
+      env: { ...process.env, GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES: "65536", GEMINI_PROMPT_MAX_CHARS: "20000" },
+      encoding: "utf8",
+    },
+  );
+  assert.equal(precedenceOut.trim(), "PROMPT_TOO_LARGE");
 });

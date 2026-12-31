@@ -632,3 +632,13 @@ test("strict order honors the media route's explicit free-tier exclusion without
   assert.equal((await pool.run({ ...mediaReq, excludeConfirmedFree: true }, chosen)).accountId, B);
   await assert.rejects(pool.run({ ...mediaReq, excludeConfirmedFree: true, preferredAccountId: A }, chosen), { code: "SESSION_ACCOUNT_UNAVAILABLE" });
 });
+
+test("high-resolution image routing respects confirmed tier under strict order", async t => {
+  const { pool, accounts } = poolFor(t);
+  const official = nativeTier => ({ source: "official", provider: "google-robin", rpc: "GetUserStatus", status: "ok", nativeTier });
+  accounts.find(a => a.id === A).subscription = official(4);
+  accounts.find(a => a.id === B).subscription = official(2);
+  const mediaReq = { ...req, model: "gemini-hydrogen", requireConfirmedHighResImageTier: true };
+  assert.equal((await pool.run(mediaReq, chosen)).accountId, B);
+  await assert.rejects(pool.run({ ...mediaReq, preferredAccountId: A }, chosen), { code: "SESSION_ACCOUNT_UNAVAILABLE" });
+});

@@ -1,10 +1,19 @@
-import { MODEL_SPECS, canonicalModel } from '../../src/openai-contract.mjs';
+import { MODEL_SPECS, REASONING_EFFORT_LEVELS, canonicalModel } from '../../src/openai-contract.mjs';
 import { isCarbonExcludedTier, isNeonExcludedTier, isModelExcludedForTier } from '../../src/gateway/subscription.mjs';
 export { isCarbonExcludedTier, isNeonExcludedTier, isModelExcludedForTier };
 
 export const PROVIDER_ID = 'gemini-app';
 export const PROVIDER_NAME = 'Gemini App (Direct HTTP/2)';
 export const VIRTUAL_BASE_URL = 'https://gemini-app.local/v1';
+export const INPUT_MODALITIES = Object.freeze(['text', 'image', 'audio', 'video', 'pdf']);
+
+// Magpie/OpenCode reasoning levels use the effort names this plugin accepts via
+// reasoning_effort/reasoning.effort or Magpie's x-magpie-effort header.
+export const OPENCODE_REASONING_VARIANTS = Object.freeze(
+  Object.fromEntries(
+    Object.keys(REASONING_EFFORT_LEVELS).map((effort) => [effort, Object.freeze({ reasoningEffort: effort })]),
+  ),
+);
 
 export const OPENCODE_MODELS = Object.freeze(
   Object.fromEntries(
@@ -18,7 +27,7 @@ export const OPENCODE_MODELS = Object.freeze(
         tool_call: true,
         temperature: false,
         modalities: Object.freeze({
-          input: Object.freeze(['text', 'image']),
+          input: INPUT_MODALITIES,
           output: Object.freeze(['text']),
         }),
         cost: Object.freeze({
@@ -31,6 +40,7 @@ export const OPENCODE_MODELS = Object.freeze(
           context: spec.contextWindow,
           output: spec.maxTokens,
         }),
+        ...(spec.reasoning ? { variants: OPENCODE_REASONING_VARIANTS } : {}),
       }),
     ]),
   ),
@@ -40,6 +50,9 @@ export function buildOpenCodeProviderConfig() {
   return {
     npm: '@ai-sdk/openai-compatible',
     name: PROVIDER_NAME,
+    // Magpie's plugin host resolves provider.api and each model's url from this
+    // declaration; options.baseURL alone is ignored by Magpie (empty url -> 502).
+    api: VIRTUAL_BASE_URL,
     options: {
       baseURL: VIRTUAL_BASE_URL,
     },
@@ -84,11 +97,13 @@ export function buildOpenCodeV2Models({ providerID = PROVIDER_ID } = {}) {
     name: spec.name,
     capabilities: {
       tools: true,
-      input: ['text', 'image'],
+      input: [...INPUT_MODALITIES],
       output: ['text'],
       temperature: false,
     },
-    variants: [],
+    variants: spec.reasoning
+      ? Object.entries(OPENCODE_REASONING_VARIANTS).map(([id, settings]) => ({ id, settings: { ...settings } }))
+      : [],
     time: { released: 0 },
     cost: [
       {

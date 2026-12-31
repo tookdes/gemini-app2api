@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { fault } from "./oauth-client-defaults.mjs";
 import { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from "./native-response-limits.mjs";
 import { parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, formatCallerToolResult, buildToolInstruction } from "../tool-protocol.mjs";
 import { NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, buildToolTailReminder } from "../openai-contract.mjs";
@@ -6,10 +7,79 @@ import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 
 export const DEFAULT_MAX_CONTINUATION_ENTRIES = 128;
 export const DEFAULT_MAX_CONTINUATION_PER_OWNER = 8;
+export const MIN_CONTINUATION_ENTRIES = 1;
+export const MAX_CONTINUATION_ENTRIES = 1024;
+export const PREFIX_CACHE_MAX_ENTRIES_ENV = "GATEWAY_PREFIX_CACHE_MAX_ENTRIES";
+export const PREFIX_CACHE_MAX_PER_OWNER_ENV = "GATEWAY_PREFIX_CACHE_MAX_PER_OWNER";
 export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 25 * 60 * 1000;
 export const DEFAULT_CONTINUATION_MAX_AGE_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 64;
+export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
+  "invalid_request",
+  "native_search",
+  "native_youtube",
+  "response_format",
+  "unsupported_model",
+  "media",
+  "tool_id_collision",
+  "trailing_assistant",
+]);
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
+
+function parseBoundedPositiveIntEnv(raw, code) {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw !== "string" || !/^\d{1,5}$/.test(raw.trim())) throw fault(code);
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value) || value < MIN_CONTINUATION_ENTRIES || value > MAX_CONTINUATION_ENTRIES) {
+    throw fault(code);
+  }
+  return value;
+}
+
+export function parsePrefixCacheMaxEntriesEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_ENTRIES");
+}
+
+export function parsePrefixCacheMaxPerOwnerEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+}
+
+export function resolvePrefixCacheLimits(limits = undefined) {
+  if (limits === undefined || limits === null) {
+    return {
+      maxEntries: DEFAULT_MAX_CONTINUATION_ENTRIES,
+      maxEntriesPerOwner: DEFAULT_MAX_CONTINUATION_PER_OWNER,
+    };
+  }
+  if (typeof limits !== "object" || Array.isArray(limits)) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  }
+  const { maxEntries, maxEntriesPerOwner } = limits;
+  if (
+    maxEntries !== undefined &&
+    (!Number.isSafeInteger(maxEntries) || maxEntries < MIN_CONTINUATION_ENTRIES || maxEntries > MAX_CONTINUATION_ENTRIES)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_ENTRIES");
+  }
+  const resolvedMaxEntries = maxEntries ?? DEFAULT_MAX_CONTINUATION_ENTRIES;
+  if (
+    maxEntriesPerOwner !== undefined &&
+    (!Number.isSafeInteger(maxEntriesPerOwner) || maxEntriesPerOwner < MIN_CONTINUATION_ENTRIES || maxEntriesPerOwner > resolvedMaxEntries)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+  }
+  const resolvedMaxPerOwner = maxEntriesPerOwner ?? Math.min(DEFAULT_MAX_CONTINUATION_PER_OWNER, resolvedMaxEntries);
+  return {
+    maxEntries: resolvedMaxEntries,
+    maxEntriesPerOwner: resolvedMaxPerOwner,
+  };
+}
+
+export function resolvePrefixCacheLimitsEnv(env = {}) {
+  const maxEntries = parsePrefixCacheMaxEntriesEnv(env[PREFIX_CACHE_MAX_ENTRIES_ENV]);
+  const maxEntriesPerOwner = parsePrefixCacheMaxPerOwnerEnv(env[PREFIX_CACHE_MAX_PER_OWNER_ENV]);
+  return resolvePrefixCacheLimits({ maxEntries, maxEntriesPerOwner });
+}
 
 function canonicalJsonValue(value) {
   if (Array.isArray(value)) return "[" + value.map(canonicalJsonValue).join(",") + "]";
@@ -101,8 +171,9 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
   }
   if (lastAssistantIdx === body.messages.length - 1) return ineligible("trailing_assistant");
 
-  const policy = isCompiledToolPolicy(compiledPolicy)
-    ? compiledPolicy
+  const effectivePolicy = compiledPolicy ?? built?.policy;
+  const policy = isCompiledToolPolicy(effectivePolicy)
+    ? effectivePolicy
     : compileToolPolicy(body.tools ?? [], body.tool_choice ?? "auto");
   const serializedTools = getCompiledSerializedTools(policy) ?? "[]";
   const identities = body[RESPONSE_TOOL_IDENTITIES];
@@ -218,16 +289,16 @@ export class ContinuationCache {
   #evictions = 0;
   #savedWireBytes = 0;
 
-  constructor({
-    maxEntries = DEFAULT_MAX_CONTINUATION_ENTRIES,
-    maxEntriesPerOwner = DEFAULT_MAX_CONTINUATION_PER_OWNER,
-    idleTtlMs = DEFAULT_CONTINUATION_IDLE_TTL_MS,
-    maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
-    maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
-    now = Date.now,
-  } = {}) {
-    this.maxEntries = maxEntries;
-    this.maxEntriesPerOwner = maxEntriesPerOwner;
+  constructor(options = undefined) {
+    const resolvedLimits = resolvePrefixCacheLimits(options);
+    const {
+      idleTtlMs = DEFAULT_CONTINUATION_IDLE_TTL_MS,
+      maxAgeMs = DEFAULT_CONTINUATION_MAX_AGE_MS,
+      maxTurnsPerConversation = DEFAULT_MAX_TURNS_PER_CONVERSATION,
+      now = Date.now,
+    } = options ?? {};
+    this.maxEntries = resolvedLimits.maxEntries;
+    this.maxEntriesPerOwner = resolvedLimits.maxEntriesPerOwner;
     this.idleTtlMs = idleTtlMs;
     this.maxAgeMs = maxAgeMs;
     this.maxTurnsPerConversation = maxTurnsPerConversation;
@@ -528,6 +599,7 @@ export class ContinuationCache {
       enabled: Boolean(enabled),
       entries: this.#byKey.size,
       maxEntries: this.maxEntries,
+      maxEntriesPerOwner: this.maxEntriesPerOwner,
       leased,
       hits: this.#hits,
       misses: this.#misses,

@@ -4,7 +4,47 @@ import { MODEL_MODES, canonicalModel } from '../openai-contract.mjs';
 import { parse } from '../../native-wire/protobuf.mjs';
 import { protocolError } from '../tool-protocol.mjs';
 export const EMPTY_RESPONSE_REASONS = Object.freeze(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
-export function inspectNativeOutput(fields, preParsedModelFields = null) {
+const thoughtUtf8 = new TextDecoder('utf-8', { fatal: true });
+const DISALLOWED_THOUGHT_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+function decodePlainThoughtUtf8(bytes) {
+  try {
+    const text = thoughtUtf8.decode(bytes);
+    return DISALLOWED_THOUGHT_CONTROL_RE.test(text) ? null : text;
+  } catch {
+    return null;
+  }
+}
+function decodeWrappedThought12_1_1(payload) {
+  try {
+    const inner = parse(payload);
+    if (inner.length === 1 && inner[0].number === 1 && inner[0].wire === 2 && inner[0].payload.length > 0) {
+      return decodePlainThoughtUtf8(inner[0].payload);
+    }
+  } catch {}
+  return null;
+}
+function decodeThoughtPayloadWithMeta(payload, { preferWrapped = false } = {}) {
+  if (!Buffer.isBuffer(payload) || payload.length === 0) return null;
+  if (preferWrapped) {
+    const wrapped = decodeWrappedThought12_1_1(payload);
+    if (wrapped !== null) return { text: wrapped, wrapped: true };
+    const direct = decodePlainThoughtUtf8(payload);
+    return direct !== null ? { text: direct, wrapped: false } : null;
+  }
+  const direct = decodePlainThoughtUtf8(payload);
+  if (direct !== null) return { text: direct, wrapped: false };
+  const wrapped = decodeWrappedThought12_1_1(payload);
+  return wrapped !== null ? { text: wrapped, wrapped: true } : null;
+}
+// Decode cumulative thought snapshot (ModelResponse field 12.1).
+// Always test direct UTF-8 plaintext first (never unwrap leading 0x0a/\n heuristically);
+// only fall back to a single-field 12.1.1 protobuf wrapper when direct UTF-8 fails or
+// contains disallowed C0/DEL control bytes (unless preferWrapped is set after a prior
+// frame in the same turn already proved 12.1.1 wrapping).
+export function decodeThoughtPayload(payload, options = undefined) {
+  return decodeThoughtPayloadWithMeta(payload, options)?.text ?? null;
+}
+export function inspectNativeOutput(fields, preParsedModelFields = null, { includeThoughts = false, preferWrappedThought = false, onThoughtText = null } = {}) {
   const singular = (list, number, wire = 2) => {
     const found = list.filter(field => field.number === number);
     if (found.length > 1 || found.some(field => field.wire !== wire)) throw protocolError('INVALID_NATIVE_RESPONSE', 502);
@@ -16,6 +56,10 @@ export function inspectNativeOutput(fields, preParsedModelFields = null) {
   const shareable = singular(mf, 7), thoughts = singular(mf, 12);
   const tf = thoughts ? parse(thoughts.payload) : [];
   const thoughtText = singular(tf, 1);
+  if (includeThoughts === true && typeof onThoughtText === 'function' && thoughtText?.payload.length) {
+    const decodedThought = decodeThoughtPayloadWithMeta(thoughtText.payload, { preferWrapped: preferWrappedThought === true });
+    if (decodedThought !== null) onThoughtText(decodedThought.text, { wrapped: decodedThought.wrapped });
+  }
   let thoughtBytes = thoughtText?.payload.length ?? 0;
   for (const field of tf) {
     if (field.number === 3 && field.wire === 2 && field.payload.length > 0) thoughtBytes += field.payload.length;

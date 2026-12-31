@@ -1,7 +1,7 @@
 import { fault } from './state.mjs';
 import { normalizeAccountOrder } from './routing-policy.mjs';
 import { isGenerationQuotaLimit, quotaDowngradeCode } from './quota-failover.mjs';
-import { modelRoutingAllowed, isConfirmedFreeSubscription } from './provider-state.mjs';
+import { modelRoutingAllowed, isConfirmedFreeSubscription, isConfirmedHighResImageSubscription } from './provider-state.mjs';
 
 // No fixed refill period is implied by a downgrade reason. Permit the next
 // real request to recheck that model after a bounded hold, not a paid probe.
@@ -139,11 +139,11 @@ export class OrderedRouting {
 
   // Resolve the intended account BEFORE capacity filtering. Empty capacity
   // means "wait for this account", never "find the next idle account".
-  target(accounts, model, autoRoute, { boundAccountId, preferredAccountId, excludeConfirmedFree = false } = {}) {
+  target(accounts, model, autoRoute, { boundAccountId, preferredAccountId, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false } = {}) {
     const byId = new Map(accounts.map(a => [a.id, a]));
     const exhausted = a => this.hold(a.id, model, isRobin(a, autoRoute) ? 'robin' : 'web-agent');
     const heldError = entry => fault(entry.reason === 'quota_usage' ? 'ORDERED_USAGE_LIMIT' : 'NATIVE_QUOTA_EXHAUSTED', 429);
-    const eligible = a => a?.enabled && a.status === 'ready' && modelRoutingAllowed(a, model, autoRoute) && (!excludeConfirmedFree || !isConfirmedFreeSubscription(a));
+    const eligible = a => a?.enabled && a.status === 'ready' && modelRoutingAllowed(a, model, autoRoute) && (!excludeConfirmedFree || !isConfirmedFreeSubscription(a)) && (!requireConfirmedHighResImageTier || isConfirmedHighResImageSubscription(a));
     if (boundAccountId) {
       const bound = byId.get(boundAccountId);
       if (!this.ids.includes(boundAccountId) || !eligible(bound)) return { error: fault('SESSION_ACCOUNT_UNAVAILABLE', 503) };
@@ -159,7 +159,7 @@ export class OrderedRouting {
       // Typos, a deleted account, or broken login must not silently authorize
       // spending a later account's quota. Operators may explicitly disable it.
       if (!account) return { error: fault('ORDERED_ACCOUNT_MISSING', 503) };
-      if (!account.enabled || !modelRoutingAllowed(account, model, autoRoute) || (excludeConfirmedFree && isConfirmedFreeSubscription(account))) continue;
+      if (!account.enabled || !modelRoutingAllowed(account, model, autoRoute) || (excludeConfirmedFree && isConfirmedFreeSubscription(account)) || (requireConfirmedHighResImageTier && !isConfirmedHighResImageSubscription(account))) continue;
       if (account.status !== 'ready') return { error: fault('ORDERED_ACCOUNT_NOT_READY', 503) };
       const hold = exhausted(account);
       if (hold) { held = hold; continue; }

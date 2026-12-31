@@ -261,3 +261,114 @@ export async function uploadNativeImages(
     try { session?.destroy(); } catch {}
   }
 }
+
+/** Shared native attachment resolver used by both Chat (NativeDirectProvider) and
+ * media generators (Nano Banana I2I). Provides:
+ * - Per-account + token-scoped ephemeral blobCache reuse (when blobCache is provided)
+ * - Intra-batch deduplication (even when blobCache is absent)
+ * - Preservation of already-uploaded slots across retries via onUploaded
+ * - Bounded NATIVE_IMAGE_UPLOAD_RESET recovery (up to 2 retries at concurrency: 1)
+ */
+export async function resolveNativeImageAttachments(
+  token,
+  images,
+  {
+    accountId = null,
+    blobCache = null,
+    bypassCache = false,
+    uploadImages = uploadNativeImages,
+    signal,
+    timeoutMs = 60_000,
+    maxUploadTimeoutMs = 180_000,
+    retryDelayMs = 200,
+    now = Date.now,
+  } = {},
+) {
+  if (!Array.isArray(images) || !images.length) return { attachments: [], usedCachedKeys: [] };
+  const uploadTimeoutMs = Math.max(1, Math.min(Math.floor(timeoutMs), maxUploadTimeoutMs));
+  const cache = !bypassCache ? blobCache : null;
+  const scope = `${accountId ? `${accountId}:` : ''}${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`;
+  const cacheKeys = images.map(img =>
+    blobCache && Buffer.isBuffer(img?.data) ? blobCache.keyOf(scope, img.mimeType, img.data) : null,
+  );
+  const dedupKeys = images.map((img, i) => {
+    if (cacheKeys[i]) return cacheKeys[i];
+    if (Buffer.isBuffer(img?.data) && typeof img?.mimeType === 'string') {
+      const digest = crypto.createHash('sha256').update(img.data).digest('hex');
+      return `${img.mimeType}\0${digest}`;
+    }
+    return null;
+  });
+  const attachments = new Array(images.length);
+  const usedCachedKeys = [];
+  const missImages = [];
+  const missKeyToSlot = new Map();
+  const missSlotIndices = [];
+  for (let i = 0; i < images.length; i++) {
+    const cacheKey = cacheKeys[i];
+    const cached = cache && cacheKey ? cache.get(cacheKey) : null;
+    if (cached && cached.mimeType === images[i].mimeType) {
+      attachments[i] = cached;
+      usedCachedKeys.push(cacheKey);
+      continue;
+    }
+    const dedupKey = dedupKeys[i];
+    if (dedupKey && missKeyToSlot.has(dedupKey)) {
+      missSlotIndices[missKeyToSlot.get(dedupKey)].push(i);
+    } else {
+      const slot = missImages.length;
+      if (dedupKey) missKeyToSlot.set(dedupKey, slot);
+      missImages.push(images[i]);
+      missSlotIndices.push([i]);
+    }
+  }
+  if (missImages.length) {
+    const deadline = now() + uploadTimeoutMs;
+    const completed = new Array(missImages.length);
+    const recordSlot = (slot, item) => {
+      if (!item || item.mimeType !== missImages[slot].mimeType || typeof item.blobId !== 'string' || !item.blobId.length) return false;
+      completed[slot] = item;
+      for (const targetIndex of missSlotIndices[slot]) {
+        attachments[targetIndex] = item;
+        const cacheKey = cacheKeys[targetIndex];
+        if (blobCache && cacheKey) blobCache.set(cacheKey, item);
+      }
+      return true;
+    };
+    const invalidUpload = () => { throw protocolError('INVALID_NATIVE_IMAGE_UPLOAD', 502); };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const pendingSlots = [];
+      for (let slot = 0; slot < missImages.length; slot++) {
+        if (!completed[slot]) pendingSlots.push(slot);
+      }
+      if (!pendingSlots.length) break;
+      const remainingMs = Math.max(1, Math.floor(deadline - now()));
+      const batch = pendingSlots.map(slot => missImages[slot]);
+      try {
+        const uploaded = await uploadImages(token, batch, {
+          ...(signal ? { signal } : {}),
+          timeoutMs: remainingMs,
+          ...(attempt > 0 ? { concurrency: 1 } : {}),
+          onUploaded: (batchIndex, item) => {
+            const slot = pendingSlots[batchIndex];
+            if (slot !== undefined) recordSlot(slot, item);
+          },
+        });
+        if (!Array.isArray(uploaded) || uploaded.length !== batch.length) invalidUpload();
+        for (let batchIndex = 0; batchIndex < uploaded.length; batchIndex++) {
+          if (!recordSlot(pendingSlots[batchIndex], uploaded[batchIndex])) invalidUpload();
+        }
+        break;
+      } catch (err) {
+        const retryableReset = err?.code === 'NATIVE_IMAGE_UPLOAD_RESET' && !signal?.aborted && attempt < 2 && now() + retryDelayMs + 50 < deadline;
+        if (!retryableReset) throw err;
+        await new Promise((resolve, reject) => {
+          const onAbort = () => { clearTimeout(t); reject(protocolError('NATIVE_IMAGE_UPLOAD_CANCELLED', 499)); };
+          const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, retryDelayMs);
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      }
+    }
+  }
+  return { attachments, usedCachedKeys };
+}

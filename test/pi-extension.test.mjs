@@ -1821,7 +1821,7 @@ test('Pi registers gemini-carbon with Neon-equivalent metadata and hides it from
   assert.equal(carbon.name, 'Gemini Carbon');
   assert.equal(carbon.provider, 'gemini-app');
   assert.equal(carbon.api, 'gemini-app-api');
-  assert.equal(carbon.contextWindow, 512000);
+  assert.equal(carbon.contextWindow, 256000);
   assert.equal(carbon.maxTokens, 16384);
   assert.equal(carbon.reasoning, true);
   assert.deepEqual(carbon.input, ['text', 'image']);
@@ -2378,4 +2378,157 @@ test('verified EMPTY_NATIVE_RESPONSE retries once through real classifier, stops
   assert.equal(unverifiedCalls, 1);
   assert.equal(unverifiedResult.stopReason, 'error');
   assert.match(unverifiedResult.errorMessage, /EMPTY_NATIVE_RESPONSE/);
+});
+
+test('pi-gemini-app opt-in thought streaming: default OFF preserves retry, opt-in emits Pi thinking blocks, handles divergence, and supports /gemini-thoughts', async () => {
+  const model = MODELS.find((item) => item.id === 'gemini-neon');
+  const context = { messages: [{ role: 'user', content: 'Think then answer', timestamp: 1 }] };
+  const buildThoughtFrame = ({ thought = null, text = null, complete = false, responseId = 'resp_think_1' } = {}) => {
+    const modelFields = Buffer.concat([
+      m(1, Buffer.from(responseId)),
+      ...(text !== null ? [m(2, m(1, Buffer.from(text)))] : []),
+      ...(thought !== null ? [m(12, m(1, Buffer.from(thought)))] : []),
+    ]);
+    return m(
+      1003,
+      m(
+        1,
+        Buffer.concat([
+          m(1, modelFields),
+          m(30, Buffer.from('Used 4 Neon High model')),
+          v(9, Number(complete)),
+          v(41, 3),
+          v(42, 2),
+        ]),
+      ),
+    );
+  };
+
+  // 1. Default OFF: no thinking blocks, thoughts_only still retries and recovers.
+  let offAttempts = 0;
+  const offHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    env: {},
+    openTurn: () => {
+      offAttempts++;
+      const a = offAttempts;
+      return {
+        cancel() {},
+        events: (async function* () {
+          if (a === 1) {
+            yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Only thoughts', complete: true }) };
+            yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+            return;
+          }
+          yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Hidden', text: 'Recovered text', complete: true }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+  const offEvents = [];
+  const offStream = offHandler.streamSimple(model, context, { apiKey: 'fixture-token' });
+  for await (const ev of offStream) offEvents.push(ev);
+  const offResult = await offStream.result();
+  assert.equal(offAttempts, 2);
+  assert.equal(offResult.stopReason, 'stop');
+  assert.equal(offEvents.some((e) => e.type.startsWith('thinking_')), false);
+  assert.deepEqual(offResult.content, [{ type: 'text', text: 'Recovered text' }]);
+
+  // 2. Opt-in via GEMINI_PI_STREAM_THOUGHTS=1: emits thinking_start/delta/end (including split emoji surrogate) before text_start/delta/end.
+  const emoji = '🧠';
+  const onHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    env: { GEMINI_PI_STREAM_THOUGHTS: '1' },
+    openTurn: () => ({
+      cancel() {},
+      events: (async function* () {
+        yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Step 1 ' + emoji, complete: false }) };
+        yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Step 1 ' + emoji + ' -> Step 2', complete: false }) };
+        // Diverging snapshot must disable further thought emission without failing the turn
+        yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Completely different rewrite', complete: false }) };
+        yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Completely different rewrite', text: 'Final Pi reply', complete: true }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+    }),
+  });
+  const onEvents = [];
+  const onStream = onHandler.streamSimple(model, context, { apiKey: 'fixture-token' });
+  for await (const ev of onStream) onEvents.push(ev);
+  const onResult = await onStream.result();
+  assert.equal(onResult.stopReason, 'stop');
+  assert.deepEqual(
+    onEvents.map((e) => e.type),
+    ['start', 'thinking_start', 'thinking_delta', 'thinking_delta', 'thinking_end', 'text_start', 'text_delta', 'text_end', 'done'],
+  );
+  assert.deepEqual(onResult.content, [
+    { type: 'thinking', thinking: 'Step 1 🧠 -> Step 2' },
+    { type: 'text', text: 'Final Pi reply' },
+  ]);
+  assert.ok(onResult.usage.output >= 8, 'Pi usage.output must include thinking bytes');
+
+  // 3. Thought-only drop after thinking_delta is NEVER promoted to stopReason='stop' and does NOT retry.
+  let dropAttempts = 0;
+  const dropHandler = createGeminiStreamHandler({
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    streamThoughts: true,
+    openTurn: () => {
+      dropAttempts++;
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Thinking before abrupt drop', complete: false }) };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+  const dropStream = dropHandler.streamSimple(model, context, { apiKey: 'fixture-token' });
+  const dropResult = await dropStream.result();
+  assert.equal(dropAttempts, 1);
+  assert.equal(dropResult.stopReason, 'error');
+  assert.equal(dropResult.content[0]?.type, 'thinking');
+
+  // 4. /gemini-thoughts command toggles thought streaming dynamically within a Pi session.
+  const commands = new Map();
+  let registeredProvider = null;
+  const notices = [];
+  const fakePi = {
+    registerProvider: (_id, cfg) => { registeredProvider = cfg; },
+    registerCommand: (name, def) => { commands.set(name, def); },
+  };
+  registerGeminiAppExtension(fakePi, {
+    createAssistantMessageEventStream: () => new MockEventStream(),
+    ...systemHelpers,
+    env: {},
+    openTurn: () => ({
+      cancel() {},
+      events: (async function* () {
+        yield { type: 'frame', bytes: buildThoughtFrame({ thought: 'Toggle thought', text: 'Toggle reply', complete: true }) };
+        yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+      })(),
+    }),
+  });
+  assert.ok(commands.has('gemini-thoughts'));
+  const cmd = commands.get('gemini-thoughts');
+  const uiCtx = { ui: { notify: (msg, level) => notices.push({ msg, level }) } };
+  // Off initially
+  const firstMsg = await registeredProvider.streamSimple(model, context, { apiKey: 'fixture-token' }).result();
+  assert.equal(firstMsg.content.some((b) => b.type === 'thinking'), false);
+  // Enable via /gemini-thoughts on
+  await cmd.handler('on', uiCtx);
+  const secondMsg = await registeredProvider.streamSimple(model, context, { apiKey: 'fixture-token' }).result();
+  assert.deepEqual(secondMsg.content, [
+    { type: 'thinking', thinking: 'Toggle thought' },
+    { type: 'text', text: 'Toggle reply' },
+  ]);
+  // Disable via /gemini-thoughts toggle
+  await cmd.handler('toggle', uiCtx);
+  const thirdMsg = await registeredProvider.streamSimple(model, context, { apiKey: 'fixture-token' }).result();
+  assert.equal(thirdMsg.content.some((b) => b.type === 'thinking'), false);
+  assert.ok(notices.some((n) => /enabled/i.test(n.msg)));
+  assert.ok(notices.some((n) => /disabled/i.test(n.msg)));
 });

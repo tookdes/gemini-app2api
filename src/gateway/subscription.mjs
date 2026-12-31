@@ -11,10 +11,18 @@ const TIERS = Object.freeze({ 1: 'free', 2: 'pro', 3: 'ultra', 4: 'plus', 5: 'ul
 // Pro and Ultra accounts are eligible (actual entitlement is still verified upstream per account).
 export const NEON_EXCLUDED_TIERS = Object.freeze(['free', 'plus']);
 export const CARBON_EXCLUDED_TIERS = Object.freeze(['free', 'plus']);
+// Empirical native Robin (=s0) image resolution tiers: Free & Plus output 1K (1024x1024),
+// whereas Pro & Ultra output 2K+ (2048x2048).
+export const STANDARD_IMAGE_TIERS = Object.freeze(['free', 'plus']);
+export const HIGH_RES_IMAGE_TIERS = Object.freeze(['pro', 'ultra', 'ultra_neon']);
 const NEON_EXCLUDED_TIER_SET = new Set(NEON_EXCLUDED_TIERS);
 const CARBON_EXCLUDED_TIER_SET = new Set(CARBON_EXCLUDED_TIERS);
+const STANDARD_IMAGE_TIER_SET = new Set(STANDARD_IMAGE_TIERS);
+const HIGH_RES_IMAGE_TIER_SET = new Set(HIGH_RES_IMAGE_TIERS);
 export const isNeonExcludedTier = (tier) => typeof tier === 'string' && NEON_EXCLUDED_TIER_SET.has(tier);
 export const isCarbonExcludedTier = (tier) => typeof tier === 'string' && CARBON_EXCLUDED_TIER_SET.has(tier);
+export const isStandardImageTier = (tier) => typeof tier === 'string' && STANDARD_IMAGE_TIER_SET.has(tier);
+export const isHighResImageTier = (tier) => typeof tier === 'string' && HIGH_RES_IMAGE_TIER_SET.has(tier);
 export const isModelExcludedForTier = (model, tier) =>
   (model === 'gemini-neon' && isNeonExcludedTier(tier)) ||
   (model === 'gemini-carbon' && isCarbonExcludedTier(tier));

@@ -1,7 +1,7 @@
 {
   "name": "gemini-app2api",
-  "version": "1.16.0",
-  "description": "Zero-dependency native Gemini HTTP/2 gateway & in-process Pi extension (pi-gemini-app) with OpenAI compatibility, caller-validated tools, multi-account pooling, and operations console.",
+  "version": "1.17.1",
+  "description": "Zero-dependency native Gemini App HTTP/2 gateway, Antigravity plugin, MCP server, CLI & coding-agent extensions (Pi, OpenClaw, OpenCode) — Gemini 4 Neon/Carbon/Hydrogen, native Search, Nano Banana images, Lyria music, Veo video/GIF & multimodal PDF/media.",
   "private": true,
   "repository": {
     "type": "git",
@@ -107,10 +107,11 @@
     "test:cli-package": "node scripts/check-cli-package.mjs",
     "publish:cli": "node scripts/build-cli-package.mjs --clean --out .cli-package-build/package && npm publish .cli-package-build/package --access public",
     "publish:extensions": "npm run publish:pi && npm run publish:openclaw && npm run publish:mcp && npm run publish:opencode && npm run publish:cli",
-    "test:release": "node scripts/check-release.mjs && node scripts/check-pi-package.mjs && node scripts/check-openclaw-package.mjs && node scripts/check-mcp-package.mjs && node scripts/check-opencode-package.mjs && node scripts/check-cli-package.mjs",
+    "test:release": "node scripts/run-parallel.mjs --release",
     "test:python": "node scripts/sdk-smoke.mjs",
     "test:docker": "node scripts/docker-smoke.mjs",
-    "test:prerelease": "node scripts/verify-offline-product-runner.mjs && npm run test:current-contract && npm run test:product && npm run test:browser && npm run test:python && docker build -t gemini-app2api-smoke . && npm run test:docker && npm run test:release",
+    "test:prerelease": "node scripts/run-parallel.mjs --prerelease",
+    "test:prerelease:nodocker": "node scripts/run-parallel.mjs --prerelease --no-docker",
     "test:live": "node scripts/live-acceptance.mjs",
     "release:source": "node scripts/export-release.mjs",
     "preview:admin": "node test/browser/server.mjs",

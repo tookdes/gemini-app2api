@@ -67,9 +67,9 @@ test('all four Hydrogen HTTP formats forward FAST and preserve requested/resolve
   const models = await (await f.api('/v1/models')).json();
   assert.ok(models.data.some(m => m.id === HYDROGEN));
   assert.equal(models.data.some(m => m.id === 'gemini-flash'), false);
-  assert.equal(models.data.find(m => m.id === 'gemini-neon').context_window, 512000); // advisory client budget
-  assert.equal(models.data.find(m => m.id === HYDROGEN).context_window, 512000); // advisory client budget
-  assert.equal(models.data.find(m => m.id === 'gemini-carbon').context_window, 512000); // advisory client budget, same as Neon
+  assert.equal(models.data.find(m => m.id === 'gemini-neon').context_window, 256000); // advisory client budget
+  assert.equal(models.data.find(m => m.id === HYDROGEN).context_window, 256000); // advisory client budget
+  assert.equal(models.data.find(m => m.id === 'gemini-carbon').context_window, 256000); // advisory client budget, same as Neon
   assert.ok(models.data.filter(m => !['gemini-neon', 'gemini-carbon', HYDROGEN].includes(m.id)).every(m => !Object.hasOwn(m, 'context_window')));
   const before = (await (await f.admin('accounts')).json()).accounts[0];
   assert.equal(before.modelStates[HYDROGEN].state, 'unverified'); assert.equal(f.seen.length, 0);

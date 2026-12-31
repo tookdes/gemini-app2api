@@ -39,7 +39,7 @@ function fixture(demo = false, fetchImpl = () => { throw Error('Unexpected netwo
     window: { addEventListener() {} }, localStorage: { getItem: () => null, setItem() {} }, fetch: fetchImpl,
   };
   const context = vm.createContext(sandbox);
-  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, continuationLabel, setAccountProviderMode, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession, upstreamErrorView };', context, { timeout: 2000 });
+  vm.runInContext(source.replace(/\nboot\(\);\s*$/, '\n') + '\nglobalThis.subject = { api, versionTag, shouldShowStarPrompt, dismissStarPrompt, hasSignedInAccountOrActivity, GITHUB_REPO_URL, requestMetadata, continuationLabel, setAccountProviderMode, isNormalRequest, presetSnippetText, snippet, sanitizeDiagnostics, safeError, makeDemo, demoApi, setDemoScenario, syncDemoState, formatBytes, overviewModelTelemetry, accountModelTelemetryView, planExcludedLabel, modelExcludedByPlan, accountModelChips, S, words, I18N, t, toZhCN, reasonLabel, modelStateLabel, accountCoolingDown, accountNeedsSignIn, accountRoutingEligible, accountRoutingLabel, accountAttentionReasons, accountHasAttention, poolCurrentWindowSummary, filteredAccounts, editableSettings, filteredRequests, addAccount, modelEvidence, localRoutingState, readableMilliseconds, quotaRowIdentity, applyRouteFromHash, openAccountDrawer, closeAccountDrawer, renderAccountDrawer, refresh, focusRouteTarget, copyApiKey, toggleRevealKey, revealedKeys, expireSession, upstreamErrorView, prefixCacheStatsText };', context, { timeout: 2000 });
   return { ...sandbox.subject, nodesById, createdTexts, location: sandbox.location };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -924,6 +924,31 @@ test("upstream error evidence shows GOAWAY provenance without an undefined reset
   assert.doesNotMatch(session, /RST_STREAM/);
   assert.match(session, /23/);
   assert.match(session, /too_many_pings/);
+});
+
+test("prefixCacheStatsText displays bypass/eviction counters and both global and per-API-key cursor caps in EN, zh-HK, and zh-CN", () => {
+  const f = fixture();
+  const sample = { hits: 12, misses: 1, seeds: 13, fallbacks: 0, bypasses: 3, evictions: 2, savedWireBytes: 4096, entries: 12, maxEntries: 256, maxEntriesPerOwner: 32 };
+  f.S.lang = "en";
+  assert.match(f.prefixCacheStatsText(sample), /0 fallbacks · 3 bypasses · 2 evictions · /);
+  assert.match(f.prefixCacheStatsText(sample), /12\/256 cursors · 32 per API key/);
+  f.S.lang = "zh-HK";
+  assert.match(f.prefixCacheStatsText(sample), /3 次略過 · 2 次淘汰/);
+  assert.match(f.prefixCacheStatsText(sample), /游標 12\/256 · 每把 API 金鑰上限 32/);
+  f.S.lang = "zh-CN";
+  assert.match(f.prefixCacheStatsText(sample), /3 次跳过 · 2 次淘汰/);
+  assert.match(f.prefixCacheStatsText(sample), /游标 12\/256 · 每把 API 密钥上限 32/);
+  // Fallback when older snapshot omits maxEntriesPerOwner and the new counters.
+  f.S.lang = "en";
+  assert.match(f.prefixCacheStatsText({ entries: 4, maxEntries: 4 }), /0 bypasses · 0 evictions/);
+  assert.match(f.prefixCacheStatsText({ entries: 4, maxEntries: 4 }), /4\/4 cursors · 4 per API key/);
+});
+
+test("prefix cache help discloses that enabling it overrides store:false in all three languages and no longer promises a fixed quota saving", () => {
+  assert.match(source, /Enabling this option overrides store: false for continuation caching only \(store: true still returns HTTP 400\)/);
+  assert.match(source, /啟用此選項會忽略 store: false，但僅用於續接控制碼（store: true 仍然回傳 HTTP 400）/);
+  assert.match(source, /启用此选项会忽略 store: false，但仅用于续接句柄（store: true 仍返回 HTTP 400）/);
+  assert.doesNotMatch(source, /78[–-]85%/);
 });
 
 test('versionTag reads overview.version dynamically without stale hardcoded fallback', () => {

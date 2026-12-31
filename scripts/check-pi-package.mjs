@@ -8,7 +8,7 @@ import { root, checkFiles } from './release-files.mjs';
 import { buildPiPackage, ALLOWED_PI_RUNTIME_FILES, PI_DOC_FILES } from './build-pi-package.mjs';
 import { scanEcmaModule } from './js-module-scanner.mjs';
 
-const MAX_UNPACKED_BYTES = 544 * 1024;
+const MAX_UNPACKED_BYTES = 592 * 1024;
 
 export async function verifyPiPackageStaging({
   baseRoot = root,
@@ -203,7 +203,7 @@ export async function verifyPiPackageStaging({
         'assert.equal(providers.length, 1);',
         'assert.equal(providers[0].id, "gemini-app");',
         'assert.equal(providers[0].models.length, 5);',
-        'assert.deepEqual(commands.map((c) => c.name), ["gemini-quota"]);',
+        'assert.deepEqual(commands.map((c) => c.name), ["gemini-quota", "gemini-thoughts"]);',
       ].join('\n');
 
       const guardPath = path.join(baseRoot, 'scripts', 'offline-contract-network-guard.mjs');

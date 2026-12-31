@@ -11,6 +11,7 @@ import {
   createOpenClawStreamFnFactory,
   classifyOpenClawFailoverReason,
   matchesOpenClawContextOverflow,
+  resolveOpenClawPrefixCache,
 } from './stream.js';
 import { formatQuotaDisplay } from '../pi/provider.js';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
@@ -22,6 +23,19 @@ export const PLUGIN_ID = PROVIDER_ID;
 export const PLUGIN_NAME = 'Gemini App';
 export const PLUGIN_DESCRIPTION =
   'Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Carbon, Hydrogen, Flash Lite, Auto) using your Google Gemini subscription via OAuth.';
+
+export const PLUGIN_CONFIG_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: Object.freeze({
+    prefixCache: Object.freeze({
+      type: 'boolean',
+      default: false,
+      description:
+        'Opt-in stateless prefix caching using ephemeral temporaryChat Robin continuation handles (saves prompt payload bytes on long multi-turn text/tool sessions; off by default).',
+    }),
+  }),
+});
 
 export const EMPTY_CONFIG_SCHEMA = Object.freeze({
   type: 'object',
@@ -42,7 +56,7 @@ export function buildGeminiAppOpenClawProvider(deps = {}) {
     id: PROVIDER_ID,
     label: PLUGIN_NAME,
     aliases: ['gemini-app2api'],
-    envVars: ['GEMINI_OAUTH_CLIENT_ID', 'GEMINI_OAUTH_CLIENT_SECRET'],
+    envVars: ['GEMINI_OAUTH_CLIENT_ID', 'GEMINI_OAUTH_CLIENT_SECRET', 'GEMINI_OPENCLAW_PREFIX_CACHE'],
     auth: [
       {
         id: 'oauth',
@@ -54,7 +68,7 @@ export function buildGeminiAppOpenClawProvider(deps = {}) {
         wizard: {
           choiceId: 'gemini-app-oauth',
           choiceLabel: 'Gemini App (Google OAuth)',
-          choiceHint: 'Sign in with your Google Gemini subscription (Neon 512k, Carbon 512k on Pro/Ultra, Hydrogen 512k, Flash Lite, Auto)',
+          choiceHint: 'Sign in with your Google Gemini subscription (Neon 256k, Carbon 256k on Pro/Ultra, Hydrogen 256k, Flash Lite, Auto)',
           groupId: 'google',
           groupLabel: 'Google',
           methodId: 'oauth',
@@ -124,12 +138,22 @@ export function createGeminiAppOpenClawPlugin(deps = {}) {
     id: PLUGIN_ID,
     name: PLUGIN_NAME,
     description: PLUGIN_DESCRIPTION,
-    configSchema: EMPTY_CONFIG_SCHEMA,
+    configSchema: PLUGIN_CONFIG_SCHEMA,
     register(api) {
       if (!api || typeof api.registerProvider !== 'function') {
         throw new TypeError('OpenClaw plugin api.registerProvider is required');
       }
-      api.registerProvider(buildGeminiAppOpenClawProvider(deps));
+      const pluginConfig =
+        api.pluginConfig ??
+        api.config?.plugins?.entries?.[PLUGIN_ID]?.config ??
+        deps.pluginConfig ??
+        null;
+      const prefixCache = resolveOpenClawPrefixCache(
+        pluginConfig,
+        deps.env ?? process.env,
+        deps.prefixCache,
+      );
+      api.registerProvider(buildGeminiAppOpenClawProvider({ ...deps, pluginConfig, prefixCache }));
 
       if (typeof api.registerCommand === 'function') {
         api.registerCommand({

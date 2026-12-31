@@ -40,11 +40,15 @@ const stringValue = (fields, number) => {
 export const IMAGE_GENERATION_CAPABILITIES = Object.freeze([1, 374, 579]);
 export const MUSIC_GENERATION_CAPABILITIES = Object.freeze([1, 374, 579, 615, 647]);
 export const VIDEO_GENERATION_CAPABILITIES = Object.freeze([
-  1, 346, 363, 374, 418, 429, 430, 435, 455, 529, 550, 579, 591, 639, 641, 667, 705, 732, 738, 822,
+  1, 346, 363, 374, 418, 429, 430, 435, 455, 529, 550, 579, 591, 639, 641, 667, 705, 732, 738, 822, 824,
 ]);
 export const VIDEO_ASPECT_RATIO_COMPANION_IDS = Object.freeze({
   '16:9': 16,
   '9:16': 17,
+});
+export const VIDEO_FORMAT_COMPANION_IDS = Object.freeze({
+  mp4: null,
+  gif: 66,
 });
 export const VIDEO_AUTO_MODEL_ID = '8c46e95b1a07cecc';
 export const FEATURE_MODE_MUSIC_GENERATION = 21;
@@ -130,19 +134,24 @@ function imageAttachments(images) {
  * Model IDs and mode numbers are passed explicitly by caller policy.
  * Built-in tools, overage credits and smart model selection default off.
  */
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9' } = {}) {
+export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4' } = {}) {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
   if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
   if (typeof generateMessageTree !== 'boolean') throw new TypeError('Invalid generate message tree flag');
   if (typeof musicGeneration !== 'boolean') throw new TypeError('Invalid music generation flag');
   if (typeof videoGeneration !== 'boolean') throw new TypeError('Invalid video generation flag');
   if (musicGeneration && videoGeneration) throw new Error('Cannot enable both musicGeneration and videoGeneration');
-  let videoCompanionId = null;
+  let videoCompanionIds = null;
   if (videoGeneration) {
     if (!Object.hasOwn(VIDEO_ASPECT_RATIO_COMPANION_IDS, videoAspectRatio)) {
       throw new RangeError(`Unsupported video aspect ratio: ${videoAspectRatio}`);
     }
-    videoCompanionId = VIDEO_ASPECT_RATIO_COMPANION_IDS[videoAspectRatio];
+    if (!Object.hasOwn(VIDEO_FORMAT_COMPANION_IDS, videoFormat)) {
+      throw new RangeError(`Unsupported video format: ${videoFormat}`);
+    }
+    videoCompanionIds = [VIDEO_ASPECT_RATIO_COMPANION_IDS[videoAspectRatio]];
+    const formatCompanionId = VIDEO_FORMAT_COMPANION_IDS[videoFormat];
+    if (formatCompanionId !== null) videoCompanionIds.push(formatCompanionId);
   }
   const queryParts = [string(1, userText), ...imageAttachments(images)];
   // Query.user_query_attached_context (5) -> media_gen_context (5) -> music_gen (3) or video_gen (1) + source (11=3)
@@ -174,7 +183,7 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
-  if (videoCompanionId !== null) fields.push(message(35, message(1, varint(videoCompanionId))));
+  if (videoCompanionIds !== null) fields.push(message(35, message(1, Buffer.concat(videoCompanionIds.map(varint)))));
   if (includePolicyFlags) fields.push(varintField(55, 0), varintField(56, smartModelSelection ? 1 : 0));
   const output = Buffer.concat(fields);
   if (output.length > MAX_MESSAGE_BYTES) throw new RangeError('Message exceeds budget');
@@ -260,6 +269,7 @@ export function decodeGeneratedImagesDetailed(fields) {
   const images = [];
   const seenUrls = new Set();
   let malformed = false;
+  let hasGeneratedImageEvidence = false;
   for (const model of fields) {
     if (model.number !== 1 || model.wire !== 2) continue;
     const modelParsed = parseMessageStrict(model.payload);
@@ -300,14 +310,30 @@ export function decodeGeneratedImagesDetailed(fields) {
               malformed = true;
             }
             const url = optionalString(img, 1) || optionalString(asset3114.fields, 4);
-            if (!url || seenUrls.has(url)) continue;
-            seenUrls.add(url);
+            const altDownloadUrl = optionalString(img, 2);
             const mimeType = optionalString(fileMeta8.fields, 12) || optionalString(asset3114.fields, 12);
             const imageId = optionalString(img, 10) || optionalString(content31.fields, 9);
             const generator = optionalString(meta314.fields, 19);
             const width = optionalScalar(dims.fields, 1);
             const height = optionalScalar(dims.fields, 2);
             const fileSize = optionalScalar(dims.fields, 3);
+            // Any recognized non-empty image attribute proves upstream started/committed
+            // an image generation (even if URL is absent or in an unrecognized field),
+            // preventing quota double-burn on transient retry.
+            if (
+              url ||
+              altDownloadUrl ||
+              imageId ||
+              generator ||
+              mimeType ||
+              (Number.isSafeInteger(width) && width > 0) ||
+              (Number.isSafeInteger(height) && height > 0) ||
+              (Number.isSafeInteger(fileSize) && fileSize > 0)
+            ) {
+              hasGeneratedImageEvidence = true;
+            }
+            if (!url || seenUrls.has(url)) continue;
+            seenUrls.add(url);
             images.push({
               url,
               ...(mimeType ? { mimeType } : {}),
@@ -322,7 +348,7 @@ export function decodeGeneratedImagesDetailed(fields) {
       }
     }
   }
-  return { images, malformed };
+  return { images, malformed, hasGeneratedImageEvidence };
 }
 
 export function decodeGeneratedImagesFromResponseFields(fields) {

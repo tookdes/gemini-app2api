@@ -1,13 +1,47 @@
+import crypto from 'node:crypto';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.mjs';
 import { NativeDirectProvider as DefaultNativeDirectProvider } from '../../src/native-provider.mjs';
+import { ContinuationCache } from '../../src/gateway/continuation-cache.mjs';
+import { resolveOptInBoolean } from '../../src/gateway/continuation-turn.mjs';
 import { createGeminiStreamHandler } from '../pi/stream.js';
 import { normalizeGeminiAppModelId, PROVIDER_ID } from './models.js';
+
+export function resolveOpenClawPrefixCache(pluginConfig, env = process.env, explicitOverride = undefined) {
+  if (typeof explicitOverride === 'boolean') return explicitOverride;
+  return resolveOptInBoolean(pluginConfig?.prefixCache, env?.GEMINI_OPENCLAW_PREFIX_CACHE);
+}
 
 export function createOpenClawStreamFnFactory({
   openTurn = defaultOpenDirectTurn,
   NativeDirectProvider = DefaultNativeDirectProvider,
   createEventStream,
+  prefixCache,
+  pluginConfig = null,
+  env = process.env,
+  continuationCache: providedContinuationCache = null,
 } = {}) {
+  const prefixCacheEnabled = resolveOpenClawPrefixCache(pluginConfig, env, prefixCache);
+  const sharedContinuationCache = prefixCacheEnabled
+    ? (providedContinuationCache || new ContinuationCache())
+    : null;
+  const tokenHmacSecret = prefixCacheEnabled ? crypto.randomBytes(32) : null;
+
+  const toScopedCredential = (token, assertCurrent = null) => {
+    if (!prefixCacheEnabled) return token;
+    const digest = crypto.createHmac('sha256', tokenHmacSecret).update(token).digest('hex');
+    const isCurrent = typeof assertCurrent === 'function'
+      ? () => {
+          try {
+            assertCurrent();
+            return true;
+          } catch {
+            return false;
+          }
+        }
+      : null;
+    return { accessToken: token, accountId: `oclaw-tok:${digest}`, ...(isCurrent ? { isCurrent } : {}) };
+  };
+
   return function createStreamFn(ctx) {
     const requestAuth = ctx?.requestAuth;
     const hasRequestAuthV1 =
@@ -18,7 +52,7 @@ export function createOpenClawStreamFnFactory({
     const resolveAccessToken = async ({ signal, apiKey }) => {
       if (hasRequestAuthV1) {
         // Resolve fresh right before each physical dispatch (including automatic
-        // recovery retries). Never cache or fall back to a stale bearer when rejected.
+        // recovery retries and continuation fallback). Never cache or fall back to a stale bearer.
         const resolved = await requestAuth.resolve({ signal });
         if (typeof resolved?.assertCurrent === 'function') {
           resolved.assertCurrent();
@@ -30,7 +64,7 @@ export function createOpenClawStreamFnFactory({
             { code: 'ACCOUNT_LOGIN_REQUIRED', status: 401 },
           );
         }
-        return token;
+        return toScopedCredential(token, resolved?.assertCurrent);
       }
       const fallback = typeof apiKey === 'string' ? apiKey.trim() : '';
       if (!fallback) {
@@ -39,7 +73,7 @@ export function createOpenClawStreamFnFactory({
           { code: 'ACCOUNT_LOGIN_REQUIRED', status: 401 },
         );
       }
-      return fallback;
+      return toScopedCredential(fallback);
     };
 
     const { streamSimple } = createGeminiStreamHandler({
@@ -47,6 +81,9 @@ export function createOpenClawStreamFnFactory({
       NativeDirectProvider,
       ...(createEventStream ? { createAssistantMessageEventStream: createEventStream } : {}),
       resolveAccessToken,
+      // Explicitly inject OpenClaw's resolved flag so GEMINI_PI_PREFIX_CACHE never leaks in.
+      prefixCache: prefixCacheEnabled,
+      ...(sharedContinuationCache ? { continuationCache: sharedContinuationCache } : {}),
     });
 
     return (model, context, options) => {

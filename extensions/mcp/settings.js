@@ -7,18 +7,32 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { MODEL_SPECS } from '../../src/openai-contract.mjs';
 import { DEFAULT_MCP_HOME_DIRNAME } from './auth.js';
 
 export const DEFAULT_SETTINGS_FILENAME = 'settings.json';
 export const DEFAULT_SETTINGS_PROFILE = 'default';
 export const DEFAULT_WORKER_MODEL_AUTO = 'auto';
+export const CONNECTION_MODE_DIRECT = 'direct';
+export const CONNECTION_MODE_GATEWAY = 'gateway';
+export const ALLOWED_CONNECTION_MODES = Object.freeze([
+  CONNECTION_MODE_DIRECT,
+  CONNECTION_MODE_GATEWAY,
+]);
+const ALLOWED_CONNECTION_MODE_SET = new Set(ALLOWED_CONNECTION_MODES);
 export const ALLOWED_WORKER_DEFAULT_MODELS = Object.freeze([
   DEFAULT_WORKER_MODEL_AUTO,
   ...Object.keys(MODEL_SPECS),
 ]);
 const ALLOWED_WORKER_DEFAULT_MODEL_SET = new Set(ALLOWED_WORKER_DEFAULT_MODELS);
 const MAX_SETTINGS_BYTES = 64 * 1024;
+const MAX_GATEWAY_URL_LENGTH = 2048;
+const MAX_GATEWAY_API_KEY_LENGTH = 4096;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const PRINTABLE_ASCII_TOKEN_RE = /^[\x21-\x7e]+$/;
+export const SAFE_GATEWAY_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const GATEWAY_ENDPOINT_SUFFIX_RE = /\/(?:v1\/(?:chat\/completions|responses|models|images\/generations|music\/generations|videos\/generations)|v1|mcp)$/i;
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
 const LOCK_TIMEOUT_MS = 3_000;
 const LOCK_RETRY_MIN_MS = 5;
@@ -99,6 +113,160 @@ export function normalizeWorkerDefaultModel(raw) {
     );
   }
   return trimmed;
+}
+
+export function normalizeGatewayDefaultModel(raw) {
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_WORKER_MODEL_AUTO;
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('`model` must be a string.'), { code: 'INVALID_MODEL' });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === DEFAULT_WORKER_MODEL_AUTO) return DEFAULT_WORKER_MODEL_AUTO;
+  if (!SAFE_GATEWAY_MODEL_RE.test(trimmed)) {
+    throw Object.assign(
+      new Error(`Invalid gateway default model "${trimmed}". Expected 1-128 alphanumeric, dot, dash, underscore, colon, or slash characters.`),
+      { code: 'INVALID_MODEL' },
+    );
+  }
+  return trimmed;
+}
+
+export function normalizeConnectionMode(raw) {
+  if (raw === undefined || raw === null || raw === '') return CONNECTION_MODE_DIRECT;
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('`mode` must be "direct" or "gateway".'), { code: 'INVALID_CONNECTION_MODE' });
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!ALLOWED_CONNECTION_MODE_SET.has(trimmed)) {
+    throw Object.assign(
+      new Error(`Unsupported connection mode "${raw}". Expected "direct" or "gateway".`),
+      { code: 'INVALID_CONNECTION_MODE' },
+    );
+  }
+  return trimmed;
+}
+
+function isPrivateOrLoopbackIpv4(octets) {
+  if (!Array.isArray(octets) || octets.length !== 4) return false;
+  const [a, b] = octets;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale / CGNAT
+  return false;
+}
+
+const BLOCKED_CLEARTEXT_HOSTS = new Set([
+  'metadata',
+  'metadata.google.internal',
+  'metadata.goog',
+]);
+
+function isAllowedCleartextHttpHost(rawHostname) {
+  const host = String(rawHostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || BLOCKED_CLEARTEXT_HOSTS.has(host)) return false;
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true;
+  if (net.isIPv4(host)) {
+    const octets = host.split('.').map((n) => Number.parseInt(n, 10));
+    return isPrivateOrLoopbackIpv4(octets);
+  }
+  if (net.isIPv6(host)) {
+    const v4MappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4MappedHex) {
+      const hi = Number.parseInt(v4MappedHex[1], 16);
+      const lo = Number.parseInt(v4MappedHex[2], 16);
+      return isPrivateOrLoopbackIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+    const v4MappedDotted = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (v4MappedDotted && net.isIPv4(v4MappedDotted[1])) {
+      return isPrivateOrLoopbackIpv4(v4MappedDotted[1].split('.').map((n) => Number.parseInt(n, 10)));
+    }
+    // RFC4193 IPv6 Unique Local Address (fc00::/7)
+    if (/^f[cd][0-9a-f]{2}:/.test(host)) return true;
+    return false;
+  }
+  if (host.endsWith('.local') || host.endsWith('.lan') || host.endsWith('.internal') || host.endsWith('.home.arpa')) {
+    return true;
+  }
+  // Single-label private/Docker hostname (e.g. "gateway", "gemini-app2api")
+  if (!host.includes('.') && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(host)) {
+    return true;
+  }
+  return false;
+}
+
+function sameGatewayOrigin(urlA, urlB) {
+  if (!urlA || !urlB) return false;
+  try {
+    return new URL(urlA).origin === new URL(urlB).origin;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeGatewayUrl(raw, { stripEndpointSuffix = true } = {}) {
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('Gateway URL must be a non-empty http(s) URL.'), { code: 'INVALID_GATEWAY_URL' });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_GATEWAY_URL_LENGTH || CONTROL_CHAR_RE.test(trimmed)) {
+    throw Object.assign(new Error('Gateway URL must be a valid http(s) URL.'), { code: 'INVALID_GATEWAY_URL' });
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw Object.assign(new Error('Gateway URL is not a valid URL (e.g. http://127.0.0.1:18989 or https://gateway.example.com).'), {
+      code: 'INVALID_GATEWAY_URL',
+    });
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw Object.assign(new Error('Gateway URL must use http:// or https://.'), { code: 'INVALID_GATEWAY_URL' });
+  }
+  if (parsed.username || parsed.password) {
+    throw Object.assign(new Error('Gateway URL must not contain embedded credentials.'), { code: 'INVALID_GATEWAY_URL' });
+  }
+  if (parsed.search || parsed.hash) {
+    throw Object.assign(new Error('Gateway URL must not contain query parameters or fragments.'), { code: 'INVALID_GATEWAY_URL' });
+  }
+  if (parsed.protocol === 'http:' && !isAllowedCleartextHttpHost(parsed.hostname)) {
+    throw Object.assign(
+      new Error('Remote public gateways must use https:// (http:// is allowed only for localhost and private LAN/Tailscale hosts).'),
+      { code: 'INVALID_GATEWAY_URL' },
+    );
+  }
+  let basePath = parsed.pathname.replace(/\/+$/, '');
+  if (stripEndpointSuffix) {
+    basePath = basePath.replace(GATEWAY_ENDPOINT_SUFFIX_RE, '').replace(/\/+$/, '');
+  }
+  return `${parsed.origin}${basePath}`;
+}
+
+export function canonicalizeGatewayBaseUrl(raw) {
+  return normalizeGatewayUrl(raw, { stripEndpointSuffix: false });
+}
+
+export function normalizeGatewayApiKey(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('Gateway API key must be a string.'), { code: 'INVALID_GATEWAY_API_KEY' });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_GATEWAY_API_KEY_LENGTH || !PRINTABLE_ASCII_TOKEN_RE.test(trimmed)) {
+    throw Object.assign(new Error('Gateway API key must contain only printable ASCII characters without spaces and be at most 4096 characters.'), {
+      code: 'INVALID_GATEWAY_API_KEY',
+    });
+  }
+  return trimmed;
+}
+
+export function maskGatewayApiKey(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const key = raw.trim();
+  if (key.length < 8) return '••••';
+  return `••••${key.slice(-4)}`;
 }
 
 export function resolveSettingsFilePath({
@@ -388,16 +556,30 @@ function backupCorruptSettingsFile(filePath, rawText) {
 
 function deriveStateFromFileResult(res, normalizedProfile, youtubeDefault) {
   const defaults = defaultFeatures({ youtubeDefault });
+  const baseDefault = {
+    profile: normalizedProfile,
+    features: defaults,
+    overrides: {},
+    defaultModel: DEFAULT_WORKER_MODEL_AUTO,
+    connectionMode: CONNECTION_MODE_DIRECT,
+    gateway: null,
+    corrupt: false,
+    corruptKind: null,
+    errorMessage: null,
+  };
+  const corruptState = (corruptKind, errorMessage) => ({
+    profile: normalizedProfile,
+    features: allFeaturesOff(),
+    overrides: {},
+    defaultModel: DEFAULT_WORKER_MODEL_AUTO,
+    connectionMode: CONNECTION_MODE_DIRECT,
+    gateway: null,
+    corrupt: true,
+    corruptKind,
+    errorMessage,
+  });
   if (res.kind === 'missing') {
-    return {
-      profile: normalizedProfile,
-      features: defaults,
-      overrides: {},
-      defaultModel: DEFAULT_WORKER_MODEL_AUTO,
-      corrupt: false,
-      corruptKind: null,
-      errorMessage: null,
-    };
+    return baseDefault;
   }
   if (res.kind !== 'ok') {
     const errorMessage = res.kind === 'unsupported_version'
@@ -405,68 +587,59 @@ function deriveStateFromFileResult(res, normalizedProfile, youtubeDefault) {
       : res.kind === 'corrupt_json'
         ? 'Settings file is unreadable or corrupt; optional features are paused until you reset settings.'
         : `Settings file could not be read (${res.error || res.kind}); optional features are paused.`;
-    return {
-      profile: normalizedProfile,
-      features: allFeaturesOff(),
-      overrides: {},
-      defaultModel: DEFAULT_WORKER_MODEL_AUTO,
-      corrupt: true,
-      corruptKind: res.kind,
-      errorMessage,
-    };
+    return corruptState(res.kind, errorMessage);
   }
   const profileEntry = res.data.profiles[normalizedProfile];
   if (profileEntry === undefined) {
-    return {
-      profile: normalizedProfile,
-      features: defaults,
-      overrides: {},
-      defaultModel: DEFAULT_WORKER_MODEL_AUTO,
-      corrupt: false,
-      corruptKind: null,
-      errorMessage: null,
-    };
+    return baseDefault;
   }
   if (!isPlainObject(profileEntry) || !isPlainObject(profileEntry.features)) {
-    return {
-      profile: normalizedProfile,
-      features: allFeaturesOff(),
-      overrides: {},
-      defaultModel: DEFAULT_WORKER_MODEL_AUTO,
-      corrupt: true,
-      corruptKind: 'corrupt_profile',
-      errorMessage: 'Settings profile entry is invalid; optional features are paused until you reset settings.',
-    };
+    return corruptState('corrupt_profile', 'Settings profile entry is invalid; optional features are paused until you reset settings.');
   }
   let defaultModel = DEFAULT_WORKER_MODEL_AUTO;
   if (Object.hasOwn(profileEntry, 'defaultModel') && profileEntry.defaultModel !== undefined) {
     if (typeof profileEntry.defaultModel !== 'string' || !ALLOWED_WORKER_DEFAULT_MODEL_SET.has(profileEntry.defaultModel)) {
-      return {
-        profile: normalizedProfile,
-        features: allFeaturesOff(),
-        overrides: {},
-        defaultModel: DEFAULT_WORKER_MODEL_AUTO,
-        corrupt: true,
-        corruptKind: 'corrupt_profile',
-        errorMessage: 'Invalid defaultModel in settings; optional features are paused until you reset settings.',
-      };
+      return corruptState('corrupt_profile', 'Invalid defaultModel in settings; optional features are paused until you reset settings.');
     }
     defaultModel = profileEntry.defaultModel;
+  }
+  let connectionMode = CONNECTION_MODE_DIRECT;
+  if (Object.hasOwn(profileEntry, 'connectionMode') && profileEntry.connectionMode !== undefined) {
+    if (typeof profileEntry.connectionMode !== 'string' || !ALLOWED_CONNECTION_MODE_SET.has(profileEntry.connectionMode)) {
+      return corruptState('corrupt_profile', 'Invalid connectionMode in settings; optional features are paused until you reset settings.');
+    }
+    connectionMode = profileEntry.connectionMode;
+  }
+  let gateway = null;
+  if (Object.hasOwn(profileEntry, 'gateway') && profileEntry.gateway !== undefined && profileEntry.gateway !== null) {
+    if (!isPlainObject(profileEntry.gateway)) {
+      return corruptState('corrupt_profile', 'Invalid gateway configuration in settings; optional features are paused until you reset settings.');
+    }
+    let normalizedUrl;
+    let normalizedApiKey = null;
+    let normalizedGatewayModel = DEFAULT_WORKER_MODEL_AUTO;
+    try {
+      normalizedUrl = canonicalizeGatewayBaseUrl(profileEntry.gateway.url);
+      if (Object.hasOwn(profileEntry.gateway, 'apiKey') && profileEntry.gateway.apiKey !== undefined && profileEntry.gateway.apiKey !== null) {
+        normalizedApiKey = normalizeGatewayApiKey(profileEntry.gateway.apiKey);
+      }
+      if (Object.hasOwn(profileEntry.gateway, 'defaultModel') && profileEntry.gateway.defaultModel !== undefined && profileEntry.gateway.defaultModel !== null) {
+        normalizedGatewayModel = normalizeGatewayDefaultModel(profileEntry.gateway.defaultModel);
+      }
+    } catch {
+      return corruptState('corrupt_profile', 'Invalid gateway URL, API key, or defaultModel in settings; optional features are paused until you reset settings.');
+    }
+    gateway = { url: normalizedUrl, apiKey: normalizedApiKey, defaultModel: normalizedGatewayModel };
   }
   const merged = { ...defaults };
   const overrides = {};
   for (const def of FEATURE_DEFINITIONS) {
     if (Object.hasOwn(profileEntry.features, def.id)) {
       if (typeof profileEntry.features[def.id] !== 'boolean') {
-        return {
-          profile: normalizedProfile,
-          features: allFeaturesOff(),
-          overrides: {},
-          defaultModel: DEFAULT_WORKER_MODEL_AUTO,
-          corrupt: true,
-          corruptKind: 'corrupt_profile',
-          errorMessage: `Invalid feature flag "${def.id}" in settings; optional features are paused until you reset settings.`,
-        };
+        return corruptState(
+          'corrupt_profile',
+          `Invalid feature flag "${def.id}" in settings; optional features are paused until you reset settings.`,
+        );
       }
       overrides[def.id] = profileEntry.features[def.id];
       merged[def.id] = profileEntry.features[def.id];
@@ -477,17 +650,50 @@ function deriveStateFromFileResult(res, normalizedProfile, youtubeDefault) {
     features: merged,
     overrides,
     defaultModel,
+    connectionMode,
+    gateway,
     corrupt: false,
     corruptKind: null,
     errorMessage: null,
   };
 }
 
-function buildProfileRecord(overrides, defaultModel) {
+function buildProfileRecord(overrides, defaultModel, connectionMode = CONNECTION_MODE_DIRECT, gateway = null) {
   return {
     features: { ...overrides },
     ...(defaultModel && defaultModel !== DEFAULT_WORKER_MODEL_AUTO ? { defaultModel } : {}),
+    ...(connectionMode && connectionMode !== CONNECTION_MODE_DIRECT ? { connectionMode } : {}),
+    ...(gateway && gateway.url
+      ? {
+          gateway: {
+            url: gateway.url,
+            ...(gateway.apiKey ? { apiKey: gateway.apiKey } : {}),
+            ...(gateway.defaultModel && gateway.defaultModel !== DEFAULT_WORKER_MODEL_AUTO
+              ? { defaultModel: gateway.defaultModel }
+              : {}),
+          },
+        }
+      : {}),
   };
+}
+
+function deriveNextGatewayConfig(prevGateway, { normalizedUrl, explicitApiKey }) {
+  // Only carry forward an existing API key when staying on the exact same origin
+  // (scheme + hostname + port) so switching local ports or downgrading https->http never leaks credentials.
+  // Reset gateway defaultModel whenever the canonical base URL changes.
+  const keepPrevOrigin = sameGatewayOrigin(prevGateway?.url, normalizedUrl);
+  const nextApiKey = explicitApiKey !== undefined ? explicitApiKey : (keepPrevOrigin ? (prevGateway?.apiKey || null) : null);
+  const keepPrevModel = keepPrevOrigin && prevGateway?.url === normalizedUrl;
+  const nextGwModel = keepPrevModel ? (prevGateway?.defaultModel || DEFAULT_WORKER_MODEL_AUTO) : DEFAULT_WORKER_MODEL_AUTO;
+  return { url: normalizedUrl, apiKey: nextApiKey, defaultModel: nextGwModel };
+}
+
+function gatewayEqual(a, b) {
+  return (
+    (a?.url || null) === (b?.url || null) &&
+    (a?.apiKey || null) === (b?.apiKey || null) &&
+    (a?.defaultModel || DEFAULT_WORKER_MODEL_AUTO) === (b?.defaultModel || DEFAULT_WORKER_MODEL_AUTO)
+  );
 }
 
 function featuresEqual(a, b) {
@@ -510,6 +716,8 @@ export function createMcpFeatureSettingsStore({
   const filePath = persist ? resolveSettingsFilePath({ env, homedir, explicitPath: settingsPath }) : null;
   let memoryOverrides = {};
   let memoryDefaultModel = DEFAULT_WORKER_MODEL_AUTO;
+  let memoryConnectionMode = CONNECTION_MODE_DIRECT;
+  let memoryGateway = null;
 
   function readMemoryState() {
     const defaults = defaultFeatures({ youtubeDefault });
@@ -518,6 +726,8 @@ export function createMcpFeatureSettingsStore({
       features: { ...defaults, ...memoryOverrides },
       overrides: { ...memoryOverrides },
       defaultModel: memoryDefaultModel,
+      connectionMode: memoryConnectionMode,
+      gateway: memoryGateway ? { ...memoryGateway } : null,
       corrupt: false,
       corruptKind: null,
       errorMessage: null,
@@ -574,7 +784,7 @@ export function createMcpFeatureSettingsStore({
       // Persist only explicit overrides so transient CLI/env defaults (e.g. --enable-youtube)
       // are never accidentally crystallized into settings.json when toggling another switch.
       const nextOverrides = { ...prev.overrides, [featureId]: enabled };
-      existingProfiles[normalizedProfile] = buildProfileRecord(nextOverrides, prev.defaultModel);
+      existingProfiles[normalizedProfile] = buildProfileRecord(nextOverrides, prev.defaultModel, prev.connectionMode, prev.gateway);
       const payload = { version: 1, profiles: existingProfiles };
       writeSettingsFileAtomic(filePath, payload);
       const next = deriveStateFromFileResult(
@@ -606,7 +816,7 @@ export function createMcpFeatureSettingsStore({
       const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)
         ? { ...currentFile.data.profiles }
         : {};
-      existingProfiles[normalizedProfile] = buildProfileRecord(prev.overrides, normalizedModel);
+      existingProfiles[normalizedProfile] = buildProfileRecord(prev.overrides, normalizedModel, prev.connectionMode, prev.gateway);
       const payload = { version: 1, profiles: existingProfiles };
       writeSettingsFileAtomic(filePath, payload);
       const next = deriveStateFromFileResult(
@@ -617,6 +827,168 @@ export function createMcpFeatureSettingsStore({
       return { prevState: prev, nextState: next };
     });
     if (prevState.defaultModel !== nextState.defaultModel) {
+      onChange?.(nextState);
+    }
+    return nextState;
+  }
+
+  function setConnectionMode(mode) {
+    const normalizedMode = normalizeConnectionMode(mode);
+    if (!persist) {
+      const prev = readMemoryState();
+      memoryConnectionMode = normalizedMode;
+      const next = readMemoryState();
+      if (prev.connectionMode !== next.connectionMode) onChange?.(next);
+      return next;
+    }
+    const { prevState, nextState } = withSettingsLock(filePath, () => {
+      const currentFile = readSettingsFileBounded(filePath);
+      const prev = deriveStateFromFileResult(currentFile, normalizedProfile, youtubeDefault);
+      assertWritableState(prev);
+      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)
+        ? { ...currentFile.data.profiles }
+        : {};
+      existingProfiles[normalizedProfile] = buildProfileRecord(prev.overrides, prev.defaultModel, normalizedMode, prev.gateway);
+      const payload = { version: 1, profiles: existingProfiles };
+      writeSettingsFileAtomic(filePath, payload);
+      const next = deriveStateFromFileResult(
+        { kind: 'ok', exists: true, data: payload, corrupt: false, rawText: null },
+        normalizedProfile,
+        youtubeDefault,
+      );
+      return { prevState: prev, nextState: next };
+    });
+    if (prevState.connectionMode !== nextState.connectionMode) {
+      onChange?.(nextState);
+    }
+    return nextState;
+  }
+
+  function setGatewayConfig({ url, apiKey, clearApiKey = false, mode } = {}) {
+    // Validate syntax and cleartext rules upfront before acquiring locks.
+    const canonicalUrl = canonicalizeGatewayBaseUrl(url);
+    const strippedUrl = normalizeGatewayUrl(url);
+    const resolveTargetUrl = (prevGateway) => (
+      prevGateway?.url && canonicalUrl === prevGateway.url ? canonicalUrl : strippedUrl
+    );
+    const explicitApiKey = clearApiKey
+      ? null
+      : apiKey !== undefined
+        ? normalizeGatewayApiKey(apiKey)
+        : undefined;
+    const normalizedMode = mode !== undefined ? normalizeConnectionMode(mode) : undefined;
+    if (!persist) {
+      const prev = readMemoryState();
+      const normalizedUrl = resolveTargetUrl(prev.gateway);
+      memoryGateway = deriveNextGatewayConfig(prev.gateway, { normalizedUrl, explicitApiKey });
+      if (normalizedMode !== undefined) memoryConnectionMode = normalizedMode;
+      const next = readMemoryState();
+      if (prev.connectionMode !== next.connectionMode || !gatewayEqual(prev.gateway, next.gateway)) {
+        onChange?.(next);
+      }
+      return next;
+    }
+    const { prevState, nextState } = withSettingsLock(filePath, () => {
+      const currentFile = readSettingsFileBounded(filePath);
+      const prev = deriveStateFromFileResult(currentFile, normalizedProfile, youtubeDefault);
+      assertWritableState(prev);
+      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)
+        ? { ...currentFile.data.profiles }
+        : {};
+      const normalizedUrl = resolveTargetUrl(prev.gateway);
+      const nextGateway = deriveNextGatewayConfig(prev.gateway, { normalizedUrl, explicitApiKey });
+      const nextMode = normalizedMode !== undefined ? normalizedMode : prev.connectionMode;
+      existingProfiles[normalizedProfile] = buildProfileRecord(prev.overrides, prev.defaultModel, nextMode, nextGateway);
+      const payload = { version: 1, profiles: existingProfiles };
+      writeSettingsFileAtomic(filePath, payload);
+      const next = deriveStateFromFileResult(
+        { kind: 'ok', exists: true, data: payload, corrupt: false, rawText: null },
+        normalizedProfile,
+        youtubeDefault,
+      );
+      return { prevState: prev, nextState: next };
+    });
+    if (prevState.connectionMode !== nextState.connectionMode || !gatewayEqual(prevState.gateway, nextState.gateway)) {
+      onChange?.(nextState);
+    }
+    return nextState;
+  }
+
+  function setGatewayDefaultModel(modelId) {
+    const normalizedModel = normalizeGatewayDefaultModel(modelId);
+    if (!persist) {
+      const prev = readMemoryState();
+      if (!prev.gateway?.url) {
+        throw Object.assign(new Error('Configure a Gateway URL before setting a Gateway default model.'), {
+          code: 'GATEWAY_NOT_CONFIGURED',
+          fromGateway: true,
+        });
+      }
+      memoryGateway = { ...prev.gateway, defaultModel: normalizedModel };
+      const next = readMemoryState();
+      if (!gatewayEqual(prev.gateway, next.gateway)) onChange?.(next);
+      return next;
+    }
+    const { prevState, nextState } = withSettingsLock(filePath, () => {
+      const currentFile = readSettingsFileBounded(filePath);
+      const prev = deriveStateFromFileResult(currentFile, normalizedProfile, youtubeDefault);
+      assertWritableState(prev);
+      if (!prev.gateway?.url) {
+        throw Object.assign(new Error('Configure a Gateway URL before setting a Gateway default model.'), {
+          code: 'GATEWAY_NOT_CONFIGURED',
+          fromGateway: true,
+        });
+      }
+      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)
+        ? { ...currentFile.data.profiles }
+        : {};
+      const nextGateway = { ...prev.gateway, defaultModel: normalizedModel };
+      existingProfiles[normalizedProfile] = buildProfileRecord(prev.overrides, prev.defaultModel, prev.connectionMode, nextGateway);
+      const payload = { version: 1, profiles: existingProfiles };
+      writeSettingsFileAtomic(filePath, payload);
+      const next = deriveStateFromFileResult(
+        { kind: 'ok', exists: true, data: payload, corrupt: false, rawText: null },
+        normalizedProfile,
+        youtubeDefault,
+      );
+      return { prevState: prev, nextState: next };
+    });
+    if (!gatewayEqual(prevState.gateway, nextState.gateway)) {
+      onChange?.(nextState);
+    }
+    return nextState;
+  }
+
+  function clearGatewayConfig({ resetModeToDirect = false } = {}) {
+    if (!persist) {
+      const prev = readMemoryState();
+      memoryGateway = null;
+      if (resetModeToDirect) memoryConnectionMode = CONNECTION_MODE_DIRECT;
+      const next = readMemoryState();
+      if (prev.connectionMode !== next.connectionMode || !gatewayEqual(prev.gateway, next.gateway)) {
+        onChange?.(next);
+      }
+      return next;
+    }
+    const { prevState, nextState } = withSettingsLock(filePath, () => {
+      const currentFile = readSettingsFileBounded(filePath);
+      const prev = deriveStateFromFileResult(currentFile, normalizedProfile, youtubeDefault);
+      assertWritableState(prev);
+      const existingProfiles = currentFile.kind === 'ok' && isPlainObject(currentFile.data?.profiles)
+        ? { ...currentFile.data.profiles }
+        : {};
+      const nextMode = resetModeToDirect ? CONNECTION_MODE_DIRECT : prev.connectionMode;
+      existingProfiles[normalizedProfile] = buildProfileRecord(prev.overrides, prev.defaultModel, nextMode, null);
+      const payload = { version: 1, profiles: existingProfiles };
+      writeSettingsFileAtomic(filePath, payload);
+      const next = deriveStateFromFileResult(
+        { kind: 'ok', exists: true, data: payload, corrupt: false, rawText: null },
+        normalizedProfile,
+        youtubeDefault,
+      );
+      return { prevState: prev, nextState: next };
+    });
+    if (prevState.connectionMode !== nextState.connectionMode || !gatewayEqual(prevState.gateway, nextState.gateway)) {
       onChange?.(nextState);
     }
     return nextState;
@@ -661,7 +1033,12 @@ export function createMcpFeatureSettingsStore({
       }
 
       // Clearing this profile's explicit overrides restores built-in/CLI defaults while preserving all sibling profiles.
-      existingProfiles[normalizedProfile] = buildProfileRecord({}, DEFAULT_WORKER_MODEL_AUTO);
+      existingProfiles[normalizedProfile] = buildProfileRecord(
+        {},
+        DEFAULT_WORKER_MODEL_AUTO,
+        prev.corrupt ? CONNECTION_MODE_DIRECT : prev.connectionMode,
+        prev.corrupt ? null : prev.gateway,
+      );
       const payload = { version: 1, profiles: existingProfiles };
       writeSettingsFileAtomic(filePath, payload);
       const next = deriveStateFromFileResult(
@@ -685,6 +1062,14 @@ export function createMcpFeatureSettingsStore({
       corrupt: state.corrupt,
       errorMessage: state.errorMessage,
       defaultModel: state.defaultModel,
+      connectionMode: state.connectionMode,
+      gateway: {
+        configured: Boolean(state.gateway?.url),
+        url: state.gateway?.url || null,
+        hasApiKey: Boolean(state.gateway?.apiKey),
+        apiKeyMask: maskGatewayApiKey(state.gateway?.apiKey),
+        defaultModel: state.gateway?.defaultModel || DEFAULT_WORKER_MODEL_AUTO,
+      },
       items: FEATURE_DEFINITIONS.map((def) => ({
         id: def.id,
         toolName: def.toolName,
@@ -702,6 +1087,10 @@ export function createMcpFeatureSettingsStore({
     isToolEnabled,
     setFeature,
     setDefaultModel,
+    setConnectionMode,
+    setGatewayConfig,
+    setGatewayDefaultModel,
+    clearGatewayConfig,
     resetFeatures,
     snapshotForUi,
   };

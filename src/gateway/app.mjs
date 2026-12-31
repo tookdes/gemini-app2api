@@ -4,7 +4,12 @@ import crypto from "node:crypto";
 import net from "node:net";
 import { TextDecoder } from "node:util";
 import * as protocol from "../native-provider.mjs";
-import { CANONICAL_BUILT, CANONICAL_PROMPT_CHARS, CANONICAL_IMAGE_COUNT } from "../openai-contract.mjs";
+import {
+  CANONICAL_BUILT,
+  CANONICAL_PROMPT_CHARS,
+  CANONICAL_IMAGE_COUNT,
+  resolveNativeSearchMaxPromptBytes,
+} from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
 import { Security } from "./security.mjs";
 import { openDirectTurn } from "./native-transport.mjs";
@@ -20,6 +25,9 @@ import {
   DEFAULT_MAX_TOTAL_SOCKETS,
 } from "./admission-queue.mjs";
 import { ContinuationCache, buildContinuationPlan } from "./continuation-cache.mjs";
+import {
+  GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
+} from "./continuation-turn.mjs";
 import { QUOTA_DOWNGRADE_REASONS, quotaDowngradeCode, isExplicitQuotaFailure } from "./quota-failover.mjs";
 import { fault } from "./state.mjs";
 import { normalizeAdminAccountOrder } from "./routing-policy.mjs";
@@ -42,17 +50,23 @@ import {
   normalizeGeminiGenerateMusicArgs,
   normalizeGeminiGenerateVideoArgs,
   formatMcpCitationsMarkdown,
-  formatGatewayPoolQuotaSummary,
+  buildGatewayPoolQuotaSummary,
+  formatGatewayPoolQuotaText,
   jsonRpcError,
 } from './mcp-core.mjs';
 import {
   normalizeImageGenerationRequest,
+  resolveImageQualityRouting,
   runNativeImageGeneration,
   downloadGeneratedImage as defaultDownloadGeneratedImage,
   MAX_IMAGE_GEN_PROMPT_BYTES,
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
   MAX_HTTP_MCP_INLINE_IMAGE_BYTES,
 } from './native-image-generation.mjs';
+import {
+  createMediaDiagnostics,
+  formatMediaTimeoutMessage,
+} from './native-media-turn.mjs';
 import {
   normalizeMusicGenerationRequest,
   runNativeMusicGeneration,
@@ -170,6 +184,13 @@ function parseIPv6Words(bareHost) {
     ...right,
   ];
   return groups.length === 8 ? groups.map((g) => parseInt(g, 16)) : null;
+}
+/** Parse optional GATEWAY_CHAT_STREAM_THOUGHTS ('0' or '1'; default false). */
+export function parseChatStreamThoughtsEnv(value) {
+  if (value === undefined || value === null || value === "") return false;
+  if (value === "0") return false;
+  if (value === "1") return true;
+  throw fault("INVALID_CHAT_STREAM_THOUGHTS", 400);
 }
 /** Parse optional GATEWAY_ALLOWED_PROBE_HOSTS (comma-separated string or array of host[:port]). */
 export function parseProbeHosts(value) {
@@ -400,8 +421,17 @@ export function createGateway({
   downgradeBackoffRetries = undefined,
   downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
   downgradeBackoffJitter = 0.15,
+  nativeSearchMaxPromptBytes = undefined,
+  chatStreamThoughts = false,
+  prefixCacheLimits = undefined,
 } = {}) {
   if (!store) throw new TypeError("store required");
+  if (typeof chatStreamThoughts !== "boolean") {
+    throw fault("INVALID_CHAT_STREAM_THOUGHTS", 400);
+  }
+  const effectiveNativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(
+    nativeSearchMaxPromptBytes ?? process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES,
+  );
   if (queueWaitMs !== undefined && (!Number.isSafeInteger(queueWaitMs) || (queueWaitMs !== 0 && (queueWaitMs < 100 || queueWaitMs > 90000)))) {
     throw fault("INVALID_QUEUE_WAIT_MS");
   }
@@ -439,14 +469,7 @@ export function createGateway({
   const controllers = new Set(),
     inFlightTasks = new Set();
   let admission = null;
-  const continuationCache = new ContinuationCache();
-  const PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = new Set([
-    "CONTINUATION_STALE_HANDLE",
-    "NATIVE_TURN_FAILED",
-    "NATIVE_PRECONDITION_REQUIRED",
-    "NATIVE_HTTP_REJECTED",
-    "NATIVE_INVALID_STATUS",
-  ]);
+  const continuationCache = new ContinuationCache(prefixCacheLimits);
   const auditEvent = (action, target = null) => {
     audit.unshift({ id: crypto.randomUUID(), at: Date.now(), action, target });
     audit.length = Math.min(audit.length, 200);
@@ -501,6 +524,31 @@ export function createGateway({
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
+  // ---- active turn slot + deferred session invalidation (single source of truth) ----
+  // Three sites share this accounting: the AdmissionQueue grant (admission-queue
+  // #createGrant), the inline /v1 turn (execute) and committed native media
+  // (executeCommittedNativeMedia). Keep it in one place: the deferred
+  // provider-session invalidation must only flush once the last accepted turn has
+  // finished, and `admission.pump()` must run after the slot is free.
+  const acquireTurnSlot = () => {
+    active++;
+  };
+  // `pump: false` is for the queue grant, whose release() pumps after decActive()
+  // and after the per-account slot reservation has been released.
+  const releaseTurnSlot = ({ pump = true } = {}) => {
+    active--;
+    if (!active && settingsInvalidationPending) {
+      settingsInvalidationPending = false;
+      provider.sessions?.clear();
+    }
+    if (pump) admission.pump();
+  };
+  // Admin mutations that change credentials or routing either clear provider
+  // sessions now or wait for the last accepted turn to finish.
+  const invalidateProviderSessions = () => {
+    if (active) settingsInvalidationPending = true;
+    else provider.sessions?.clear();
+  };
   admission = new AdmissionQueue({
     queueWaitMs: liveQueueWaitMs(),
     maxPending: liveQueueMaxPending(),
@@ -509,14 +557,8 @@ export function createGateway({
     maxQueuedBytes: maxQueuedRawBytes,
     maxTotalSockets,
     getActive: () => active,
-    incActive: () => { active++; },
-    decActive: () => {
-      active--;
-      if (!active && settingsInvalidationPending) {
-        settingsInvalidationPending = false;
-        provider.sessions?.clear();
-      }
-    },
+    incActive: acquireTurnSlot,
+    decActive: () => releaseTurnSlot({ pump: false }),
     getMaxConcurrent: () => store.settings().maxConcurrent,
     getUnavailableError: (model, hint) => pool.unavailableError(model, hint),
     tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint),
@@ -666,8 +708,15 @@ export function createGateway({
       canonical =
         preNormalized ??
         (route === "responses"
-          ? protocol.normalizeResponsesRequest(body, { maxImages, includePrompts: false }).body
-          : protocol.normalizeChatRequest(body, { maxImages }));
+          ? protocol.normalizeResponsesRequest(body, {
+              maxImages,
+              nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+              includePrompts: false,
+            }).body
+          : protocol.normalizeChatRequest(body, {
+              maxImages,
+              nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+            }));
       if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
         Array.isArray(message.content) && message.content.some(part =>
           part.type === "image_url" && /^https?:/i.test(part.image_url.url))))
@@ -716,7 +765,7 @@ export function createGateway({
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
     inFlightTasks.add(inFlightPromise);
-    if (!grant) active++;
+    if (!grant) acquireTurnSlot();
     totalRequests++;
     const id = "req_" + crypto.randomUUID(),
       at = Date.now();
@@ -857,6 +906,15 @@ export function createGateway({
         }
         let attemptTiming = null;
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
+        const includeThoughts = Boolean(
+          chatStreamThoughts &&
+          route === "chat" &&
+          !playground &&
+          !mcp &&
+          !accountTestId &&
+          !canonical.native_search &&
+          !canonical.native_youtube,
+        );
         const baseTurnOptions = {
           ...context,
           onTaskPhase(phase) {
@@ -869,7 +927,9 @@ export function createGateway({
           },
           timeoutMs: settings.timeoutMs,
           preNormalized: true,
+          nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
           incrementalOutput: true,
+          includeThoughts,
           deferToolCalls: true,
           outputMode: outputStreaming ? 'stream' : 'buffered',
           getOutputCommitState: delivery.outputCommitState,
@@ -912,7 +972,7 @@ export function createGateway({
               const canFallbackInPlace =
                 !disposition.replayBlocked &&
                 !controller.signal.aborted &&
-                PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(deltaErr?.code);
+                GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES.has(deltaErr?.code);
               if (robinCacheStatus() === null) lease.releaseWithoutCommit();
               else lease.invalidate();
               leaseSettled = true;
@@ -1114,13 +1174,7 @@ export function createGateway({
       if (grant) {
         releaseGrant();
       } else {
-        active--;
-        // Defer session-cache invalidation until all accepted work has finished.
-        if (!active && settingsInvalidationPending) {
-          settingsInvalidationPending = false;
-          provider.sessions?.clear();
-        }
-        admission.pump();
+        releaseTurnSlot();
       }
       controllers.delete(controller);
       clearTimeout(timer);
@@ -1167,6 +1221,36 @@ export function createGateway({
       resolveInFlight();
     }
   }
+  function awaitWithAbort(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      promise.catch(() => {});
+      return Promise.reject(signal.reason || fault("REQUEST_CANCELLED", 499));
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(signal.reason || fault("REQUEST_CANCELLED", 499));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
   async function executeCommittedNativeMedia(
     req,
     res,
@@ -1175,9 +1259,12 @@ export function createGateway({
       mcp = false,
       signal: outerSignal = null,
       httpPath,
+      mediaLabel = "media",
       model,
       routingModel,
       excludeConfirmedFree = false,
+      requireConfirmedHighResImageTier = false,
+      preferTierOrder = undefined,
       imageCount = 0,
       runAccount,
     },
@@ -1186,7 +1273,7 @@ export function createGateway({
     const settings = store.settings();
     if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
 
-    active++;
+    acquireTurnSlot();
     totalRequests++;
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => {
@@ -1219,6 +1306,7 @@ export function createGateway({
     let errorCode = null;
     let providerAttempts = 0;
     let generationCommitted = false;
+    let lastDiagnostics = null;
     const onGenerationCommitted = () => {
       generationCommitted = true;
     };
@@ -1234,18 +1322,37 @@ export function createGateway({
           model: routingModel,
           deadlineAt,
           ...(excludeConfirmedFree ? { excludeConfirmedFree: true } : {}),
+          ...(requireConfirmedHighResImageTier ? { requireConfirmedHighResImageTier: true } : {}),
+          ...(preferTierOrder !== undefined ? { preferTierOrder } : {}),
         },
         async (acc) => {
           accountId = acc;
           providerAttempts++;
-          const accessToken = await accounts.getValidAccessToken(acc);
-          return await runAccount({
-            acc,
-            accessToken,
-            signal: controller.signal,
-            deadlineAt,
-            onGenerationCommitted,
-          });
+          const attemptDiagnostics = createMediaDiagnostics();
+          lastDiagnostics = attemptDiagnostics;
+          attemptDiagnostics.setPhase("auth");
+          try {
+            const accessToken = await awaitWithAbort(
+              accounts.getValidAccessToken(acc),
+              controller.signal,
+            );
+            return await runAccount({
+              acc,
+              accessToken,
+              signal: controller.signal,
+              deadlineAt,
+              onGenerationCommitted,
+              diagnostics: attemptDiagnostics,
+            });
+          } catch (attemptErr) {
+            if (generationCommitted && attemptErr && typeof attemptErr === "object") {
+              attemptErr.generationCommitted = true;
+            }
+            if (attemptErr && typeof attemptErr === "object" && !attemptErr.mediaDiagnostics) {
+              attemptErr.mediaDiagnostics = attemptDiagnostics.snapshot();
+            }
+            throw attemptErr;
+          }
         },
       );
       // If the runner already produced a complete result (e.g. optional cover timed out
@@ -1268,8 +1375,23 @@ export function createGateway({
       if (error?.generationCommitted === true) {
         generationCommitted = true;
       }
+      const diagSnapshot = error?.mediaDiagnostics || lastDiagnostics?.snapshot?.() || null;
+      if (diagSnapshot && generationCommitted) {
+        diagSnapshot.generationCommitted = true;
+      }
       if (controller.signal.reason?.code === "NATIVE_TURN_TIMEOUT") {
-        error = fault("NATIVE_TURN_TIMEOUT", 504);
+        const genericCancelOrTimeout =
+          !error?.code ||
+          error.code === "REQUEST_CANCELLED" ||
+          error.code === "NATIVE_IMAGE_UPLOAD_CANCELLED" ||
+          error.code === "NATIVE_TRANSPORT_TIMEOUT" ||
+          error.code === "NATIVE_TURN_TIMEOUT";
+        if (genericCancelOrTimeout) {
+          const timeoutErr = fault("NATIVE_TURN_TIMEOUT", 504);
+          timeoutErr.publicMessage = error?.publicMessage || formatMediaTimeoutMessage(mediaLabel, diagSnapshot);
+          if (diagSnapshot) timeoutErr.mediaDiagnostics = diagSnapshot;
+          error = timeoutErr;
+        }
       } else if (controller.signal.reason?.code === "SERVER_SHUTDOWN") {
         error = fault("SERVER_SHUTDOWN", 503);
       }
@@ -1284,17 +1406,14 @@ export function createGateway({
       totalErrors++;
       throw error;
     } finally {
-      active--;
-      if (!active && settingsInvalidationPending) {
-        settingsInvalidationPending = false;
-        provider.sessions?.clear();
-      }
-      admission.pump();
+      releaseTurnSlot();
       controllers.delete(controller);
       clearTimeout(timer);
       if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
       req.off("aborted", disconnect);
       res.off("close", disconnect);
+      const finalDiag = lastDiagnostics?.snapshot?.() || null;
+      if (finalDiag && generationCommitted) finalDiag.generationCommitted = true;
       requests.unshift({
         id,
         at,
@@ -1304,8 +1423,19 @@ export function createGateway({
         status,
         durationMs: Math.max(0, Date.now() - at),
         errorCode,
+        ...(controller.signal.aborted
+          ? {
+              cancellationSource:
+                controller.signal.reason?.code === "NATIVE_TURN_TIMEOUT"
+                  ? "request_deadline"
+                  : controller.signal.reason?.code === "SERVER_SHUTDOWN"
+                    ? "server_shutdown"
+                    : "client_disconnect",
+            }
+          : {}),
         providerAttempts,
         imageCount,
+        ...(finalDiag ? { mediaDiagnostics: finalDiag } : {}),
       });
       requests.length = Math.min(200, requests.length);
       inFlightTasks.delete(inFlightPromise);
@@ -1328,24 +1458,32 @@ export function createGateway({
       maxPromptBytes,
       maxReferenceImages: effectiveImageGenMaxRefs(settings),
     });
+    const qualityRouting = resolveImageQualityRouting(normalized.quality);
     return await executeCommittedNativeMedia(req, res, {
       owner,
       mcp,
       signal: outerSignal,
       httpPath: "/v1/images/generations",
+      mediaLabel: "image",
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
+      requireConfirmedHighResImageTier: qualityRouting.requireConfirmedHighResImageTier,
+      preferTierOrder: qualityRouting.preferTierOrder,
       imageCount: normalized.images.length,
-      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted }) =>
+      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
         runNativeImageGeneration(accessToken, normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),
-          refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
+          accountId: acc,
+          blobCache: provider.blobCache ?? null,
+          refreshAccessToken: () =>
+            awaitWithAbort(accounts.getValidAccessToken(acc, { forceRefresh: true }), signal),
           ...(uploadImages ? { uploadImages } : {}),
           openTurn,
           downloadImage: downloadGeneratedImage,
           onGenerationCommitted,
+          diagnostics,
         }),
     });
   }
@@ -1367,20 +1505,24 @@ export function createGateway({
       mcp,
       signal: outerSignal,
       httpPath: "/v1/music/generations",
+      mediaLabel: "music",
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
+      preferTierOrder: "lowest_first",
       imageCount: 0,
-      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted }) =>
+      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) =>
         runNativeMusicGeneration(accessToken, normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),
           ...(maxBytes !== undefined ? { maxBytes } : {}),
-          refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
+          refreshAccessToken: () =>
+            awaitWithAbort(accounts.getValidAccessToken(acc, { forceRefresh: true }), signal),
           openTurn,
           downloadMusic: downloadGeneratedMusic,
           downloadCover: downloadGeneratedImage,
           onGenerationCommitted,
+          diagnostics,
         }),
     });
   }
@@ -1405,18 +1547,22 @@ export function createGateway({
       mcp,
       signal: outerSignal,
       httpPath: "/v1/videos/generations",
+      mediaLabel: "video",
       model: normalized.model,
       routingModel: normalized.modelSpec.routingModel,
       excludeConfirmedFree: true,
+      preferTierOrder: "lowest_first",
       imageCount: normalized.images.length,
-      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted }) =>
-        runNativeVideoGeneration(accessToken, normalized, {
+      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted, diagnostics }) => {
+        diagnostics?.setPhase?.("generating");
+        return runNativeVideoGeneration(accessToken, normalized, {
           signal,
           deadlineAt,
           timeoutMs: Math.max(1000, deadlineAt - Date.now()),
           ...(videoPollIntervalMs !== undefined ? { pollIntervalMs: videoPollIntervalMs } : {}),
           ...(maxBytes !== undefined ? { maxBytes } : {}),
-          refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
+          refreshAccessToken: () =>
+            awaitWithAbort(accounts.getValidAccessToken(acc, { forceRefresh: true }), signal),
           ...(uploadImages ? { uploadImages } : {}),
           openTurn,
           pollTurn: pollVideoTurn,
@@ -1424,7 +1570,8 @@ export function createGateway({
           downloadThumbnail: downloadGeneratedImage,
           ...(deleteConversation ? { deleteConversation } : {}),
           onGenerationCommitted,
-        }),
+        });
+      },
     });
   }
   const server = http.createServer(async (req, res) => {
@@ -1803,8 +1950,7 @@ export function createGateway({
             provider.invalidateChatPolicy?.(acc[1]);
           } else {
             provider.invalidateAccount?.(acc[1]);
-            if (active) settingsInvalidationPending = true;
-            else provider.sessions?.clear();
+            invalidateProviderSessions();
           }
           auditEvent("account.updated", acc[1]);
           return json(res, { ok: true });
@@ -1813,8 +1959,7 @@ export function createGateway({
           accounts.remove(acc[1]);
           provider.invalidateAccount?.(acc[1]);
           pool.forgetAccount(acc[1]);
-          if (active) settingsInvalidationPending = true;
-          else provider.sessions?.clear();
+          invalidateProviderSessions();
           auditEvent("account.removed", acc[1]);
           return json(res, { ok: true });
         }
@@ -1853,10 +1998,7 @@ export function createGateway({
           admission.reconfigure();
           if (value.prefixCacheEnabled !== true) continuationCache.clear();
           // Accepted work keeps its settings snapshot; saving never aborts it.
-          if (active) settingsInvalidationPending = true;
-          else {
-            provider.sessions?.clear();
-          }
+          invalidateProviderSessions();
           auditEvent("settings.updated");
           return json(res, effectiveSettings());
         }
@@ -1971,8 +2113,15 @@ export function createGateway({
           }
           const maxImages = effectiveMaxImages(settings);
           const canonical = route === 'responses'
-            ? protocol.normalizeResponsesRequest(body, { maxImages, includePrompts: false }).body
-            : protocol.normalizeChatRequest(body, { maxImages });
+            ? protocol.normalizeResponsesRequest(body, {
+                maxImages,
+                nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+                includePrompts: false,
+              }).body
+            : protocol.normalizeChatRequest(body, {
+                maxImages,
+                nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+              });
           if (settings.allowRemoteImages !== true && canonical.messages.some(message =>
             Array.isArray(message.content) && message.content.some(part =>
               part.type === "image_url" && /^https?:/i.test(part.image_url.url)))) {
@@ -2059,17 +2208,26 @@ export function createGateway({
             maxReferenceImages: effectiveImageGenMaxRefs(settings),
           });
           const result = await executeImageGeneration(req, res, body, { owner, normalized });
-          return json(res, {
-            created: result.created,
-            data: result.images.map((img) => ({
-              b64_json: img.data.toString("base64"),
-              mime_type: img.mimeType,
-              width: img.width,
-              height: img.height,
-            })),
-            model: result.model,
-            ...(result.attribution ? { attribution: result.attribution } : {}),
-          });
+          const qualityRouting = resolveImageQualityRouting(normalized.quality);
+          return json(
+            res,
+            {
+              created: result.created,
+              data: result.images.map((img) => ({
+                b64_json: img.data.toString("base64"),
+                mime_type: img.mimeType,
+                width: img.width,
+                height: img.height,
+              })),
+              model: result.model,
+              ...(result.attribution ? { attribution: result.attribution } : {}),
+            },
+            200,
+            {
+              "X-Gemini-Image-Quality": normalized.quality,
+              "X-Gemini-Image-Quality-Routing": qualityRouting.routingLabel,
+            },
+          );
         }
         if (req.method === "POST" && p === "/v1/music/generations") {
           const settings = store.settings();
@@ -2350,6 +2508,7 @@ export function createGateway({
                 const first = result.images[0];
                 if (first.data.length > MAX_HTTP_MCP_INLINE_IMAGE_BYTES) {
                   const err = fault("MCP_IMAGE_RESPONSE_TOO_LARGE", 502);
+                  err.generationCommitted = true;
                   err.publicMessage = `Generated image (${first.data.length} bytes) exceeds HTTP /mcp inline delivery limit (${MAX_HTTP_MCP_INLINE_IMAGE_BYTES} bytes).`;
                   throw err;
                 }
@@ -2369,6 +2528,7 @@ export function createGateway({
                   content,
                   _meta: {
                     model: result.model,
+                    quality: normalized.quality,
                     mimeType: first.mimeType,
                     width: first.width,
                     height: first.height,
@@ -2558,11 +2718,12 @@ export function createGateway({
                 };
               }
               if (name === "gemini_quota") {
-                const text = formatGatewayPoolQuotaSummary({
+                const structuredContent = buildGatewayPoolQuotaSummary({
                   overviewData: overview(),
                   accountsList: accounts.list(),
                 });
-                return { content: [{ type: "text", text }] };
+                const text = formatGatewayPoolQuotaText(structuredContent);
+                return { content: [{ type: "text", text }], structuredContent };
               }
               return { isError: true, content: [{ type: "text", text: `Unknown tool: ${name}` }] };
             } catch (err) {
@@ -2573,11 +2734,12 @@ export function createGateway({
               if (committed) {
                 mcpNonRetryable = true;
               }
-              const code = err?.code ? `[${err.code}] ` : "";
+              const code = err?.code || "";
               const msg = err?.publicMessage || err?.message || "Tool execution failed";
+              const text = code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
               return {
                 isError: true,
-                content: [{ type: "text", text: `${code}${msg}` }],
+                content: [{ type: "text", text }],
                 ...(committed ? { _meta: { retryable: false, generationCommitted: true } } : {}),
               };
             }

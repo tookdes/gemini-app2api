@@ -1,9 +1,10 @@
+import crypto from 'node:crypto';
 import { createGeminiOAuthAuth } from './auth.js';
-import { createGeminiStreamHandler } from './stream.js';
+import { createGeminiStreamHandler, resolvePiPrefixCache, resolvePiStreamThoughts } from './stream.js';
 import { MODEL_SPECS } from '../../src/openai-contract.mjs';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
-import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.mjs';
+import { decodeUsageInfo as defaultDecodeUsageInfo, sortQuotaUsageRows } from '../../src/gateway/quota.mjs';
 import { decodeSubscription as defaultDecodeSubscription, isModelExcludedForTier } from '../../src/gateway/subscription.mjs';
 
 const BASE_URL = 'https://robinfrontend-pa.googleapis.com';
@@ -67,7 +68,7 @@ export function formatQuotaDisplay(usageInfo, subscriptionInfo) {
     const emptyMsg = 'No active quota limits reported for this account.';
     return header ? `${header}\n${emptyMsg}` : emptyMsg;
   }
-  const lines = usageInfo.usageRows.map((row) => {
+  const lines = sortQuotaUsageRows(usageInfo.usageRows).map((row) => {
     if (row.providerPercent === null || !Number.isFinite(row.providerPercent)) {
       const reset = row.providerTimestamp ? ` (resets: ${row.providerTimestamp})` : '';
       return `• ${row.label || 'Usage'}: N/A${reset}`;
@@ -79,6 +80,47 @@ export function formatQuotaDisplay(usageInfo, subscriptionInfo) {
   });
   const body = `Gemini Quota:\n${lines.join('\n')}`;
   return header ? `${header}\n${body}` : body;
+}
+
+const MAX_CREDENTIAL_LINEAGE_ENTRIES = 64;
+
+function createCredentialLineageTracker() {
+  const secret = crypto.randomBytes(32);
+  const accessToLineage = new Map();
+  const refreshToLineage = new Map();
+
+  const digest = (kind, value) =>
+    crypto.createHmac('sha256', secret).update(kind).update('\0').update(value).digest('hex');
+
+  const putBounded = (map, key, val) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > MAX_CREDENTIAL_LINEAGE_ENTRIES) {
+      map.delete(map.keys().next().value);
+    }
+  };
+
+  const bindCredential = (cred, priorRefresh = null) => {
+    if (!cred || typeof cred !== 'object') return;
+    const refresh = typeof cred.refresh === 'string' && cred.refresh ? cred.refresh : null;
+    const access = typeof cred.access === 'string' && cred.access ? cred.access : null;
+    if (!refresh || !access) return;
+    const priorKey = typeof priorRefresh === 'string' && priorRefresh ? digest('refresh', priorRefresh) : null;
+    const refreshKey = digest('refresh', refresh);
+    const lineage =
+      (priorKey ? refreshToLineage.get(priorKey) : null) ||
+      refreshToLineage.get(refreshKey) ||
+      `pi-lin:${refreshKey}`;
+    putBounded(refreshToLineage, refreshKey, lineage);
+    putBounded(accessToLineage, digest('access', access), lineage);
+  };
+
+  const resolve = (accessToken) => {
+    if (typeof accessToken !== 'string' || !accessToken) return null;
+    return accessToLineage.get(digest('access', accessToken)) ?? null;
+  };
+
+  return { bindCredential, resolve };
 }
 
 export function createGeminiAppProvider({
@@ -97,19 +139,38 @@ export function createGeminiAppProvider({
     throw new TypeError('createProvider factory is required');
   }
 
-  const resolvedAuth =
+  const lineage = createCredentialLineageTracker();
+  const baseAuth =
     auth ||
     createGeminiOAuthAuth({
       ...(fetchGoogleSubscription ? { fetchGoogleSubscription } : {}),
       ...(fetchGoogleUsageInfo ? { fetchGoogleUsageInfo } : {}),
       ...(decodeSubscription ? { decodeSubscription } : {}),
     });
+  const resolvedAuth = {
+    ...baseAuth,
+    login: async (...args) => {
+      const cred = await baseAuth.login(...args);
+      lineage.bindCredential(cred);
+      return cred;
+    },
+    refresh: async (cred, ...args) => {
+      const next = await baseAuth.refresh(cred, ...args);
+      lineage.bindCredential(next, cred?.refresh);
+      return next;
+    },
+    toAuth: async (cred, ...args) => {
+      lineage.bindCredential(cred);
+      return baseAuth.toAuth(cred, ...args);
+    },
+  };
 
   const streamHandler = createGeminiStreamHandler({
     createAssistantMessageEventStream,
     getCurrentSystemPrompt,
     getCurrentTools,
     toToolDeclaration,
+    resolveCredentialIdentity: lineage.resolve,
     ...streamDependencies,
   });
 
@@ -132,6 +193,15 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
   const fetchSub = dependencies?.fetchGoogleSubscription || (dependencies?.fetchGoogleUsageInfo ? null : defaultFetchGoogleSubscription);
   const decodeUsage = dependencies?.decodeUsageInfo || defaultDecodeUsageInfo;
   const decodeSub = dependencies?.decodeSubscription || defaultDecodeSubscription;
+  let sessionStreamThoughts =
+    dependencies?.streamThoughts !== undefined
+      ? Boolean(dependencies.streamThoughts)
+      : resolvePiStreamThoughts(dependencies?.env ?? process.env);
+  const effectiveGetStreamThoughts = dependencies?.getStreamThoughts ?? (() => sessionStreamThoughts);
+  const effectivePrefixCache =
+    dependencies?.prefixCache !== undefined
+      ? Boolean(dependencies.prefixCache)
+      : resolvePiPrefixCache(dependencies?.env ?? process.env);
 
   if (dependencies?.createProvider === undefined) {
     const {
@@ -143,6 +213,7 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
       decodeSubscription: _ignoredDecodeSub,
       ...streamDependencies
     } = dependencies;
+    const lineage = createCredentialLineageTracker();
     const resolvedAuth =
       auth ||
       createGeminiOAuthAuth({
@@ -150,7 +221,12 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
         ...(dependencies?.fetchGoogleUsageInfo ? { fetchGoogleUsageInfo: dependencies.fetchGoogleUsageInfo } : {}),
         ...(dependencies?.decodeSubscription ? { decodeSubscription: dependencies.decodeSubscription } : {}),
       });
-    const streamHandler = createGeminiStreamHandler(streamDependencies);
+    const streamHandler = createGeminiStreamHandler({
+      ...streamDependencies,
+      getStreamThoughts: effectiveGetStreamThoughts,
+      prefixCache: effectivePrefixCache,
+      resolveCredentialIdentity: streamDependencies.resolveCredentialIdentity ?? lineage.resolve,
+    });
     pi.registerProvider(PROVIDER_ID, {
       name: 'Google Gemini App',
       baseUrl: BASE_URL,
@@ -159,8 +235,8 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
       streamSimple: streamHandler.streamSimple,
       oauth: {
         name: resolvedAuth.name,
-        login: (callbacks) =>
-          resolvedAuth.login({
+        login: async (callbacks) => {
+          const cred = await resolvedAuth.login({
             signal: callbacks?.signal,
             notify: (ev) => {
               if (ev.type === 'auth_url') {
@@ -173,14 +249,28 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
               p.type === 'manual_code' && typeof callbacks?.onManualCodeInput === 'function'
                 ? callbacks.onManualCodeInput()
                 : callbacks?.onPrompt?.({ message: p.message, placeholder: p.placeholder }),
-          }),
-        refreshToken: (cred, signal) => resolvedAuth.refresh(cred, signal),
-        getApiKey: (cred) => cred.access,
+          });
+          lineage.bindCredential(cred);
+          return cred;
+        },
+        refreshToken: async (cred, signal) => {
+          const next = await resolvedAuth.refresh(cred, signal);
+          lineage.bindCredential(next, cred?.refresh);
+          return next;
+        },
+        getApiKey: (cred) => {
+          lineage.bindCredential(cred);
+          return cred.access;
+        },
         modifyModels: filterGeminiModels,
       },
     });
   } else {
-    const provider = createGeminiAppProvider(dependencies);
+    const provider = createGeminiAppProvider({
+      ...dependencies,
+      getStreamThoughts: effectiveGetStreamThoughts,
+      prefixCache: effectivePrefixCache,
+    });
     pi.registerProvider(provider);
   }
 
@@ -217,6 +307,36 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
       } catch (err) {
         ctx.ui?.notify?.(`Failed to fetch Gemini quota: ${err.message}`, 'error');
       }
+    },
+  });
+
+  pi.registerCommand('gemini-thoughts', {
+    description: 'Toggle live Gemini thought streaming for this session (on|off|toggle|status)',
+    handler: async (args, ctx) => {
+      const arg = typeof args === 'string' ? args.trim().toLowerCase() : '';
+      if (!arg || arg === 'status') {
+        ctx.ui?.notify?.(
+          `Gemini live thought streaming is currently ${sessionStreamThoughts ? 'ON' : 'OFF'}. Usage: /gemini-thoughts on|off|toggle`,
+          'info',
+        );
+        return;
+      }
+      if (arg === 'on' || arg === 'true' || arg === '1') {
+        sessionStreamThoughts = true;
+      } else if (arg === 'off' || arg === 'false' || arg === '0') {
+        sessionStreamThoughts = false;
+      } else if (arg === 'toggle') {
+        sessionStreamThoughts = !sessionStreamThoughts;
+      } else {
+        ctx.ui?.notify?.('Invalid argument. Usage: /gemini-thoughts on|off|toggle|status', 'warning');
+        return;
+      }
+      ctx.ui?.notify?.(
+        sessionStreamThoughts
+          ? 'Gemini live thought streaming enabled for this session (automatic post-thought retry is disabled once thoughts stream).'
+          : 'Gemini live thought streaming disabled for this session (full automatic pre-output recovery restored).',
+        'info',
+      );
     },
   });
 }

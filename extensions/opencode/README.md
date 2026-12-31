@@ -53,19 +53,21 @@ The package automatically exposes OpenCode V2's server plugin on `./server` and 
 
 | Model ID | Context Window | Notes |
 |---|---:|---|
-| `gemini-app/gemini-neon` | `512,000` | High-capability Gemini 4 Neon (`PRO`, Google AI Pro / Ultra; hidden on Free and Plus; thinking + tools + images) |
-| `gemini-app/gemini-carbon` | `512,000` | Gemini 4 Carbon (eligible Google AI Pro / Ultra accounts; hidden on Free and Plus) |
-| `gemini-app/gemini-hydrogen` | `512,000` | Fast Gemini 4 Hydrogen (`FAST`, ~2× faster and lower quota usage) |
+| `gemini-app/gemini-neon` | `256,000` | High-capability Gemini 4 Neon (`PRO`, Google AI Pro / Ultra; hidden on Free and Plus; thinking + tools + images) |
+| `gemini-app/gemini-carbon` | `256,000` | Gemini 4 Carbon (eligible Google AI Pro / Ultra accounts; hidden on Free and Plus) |
+| `gemini-app/gemini-hydrogen` | `256,000` | Fast Gemini 4 Hydrogen (`FAST`, ~2× faster and lower quota usage) |
 | `gemini-app/gemini-flash-lite` | `128,000` | Lightweight model for quick tasks |
 | `gemini-app/gemini-auto` | `128,000` | Dynamic routing (automatically used for Free-tier Google accounts) |
 
 ## Features
 
-- **Dual OpenCode V2 + V1 Support**: Ships native V2 (`./server` via `ctx.integration` / `ctx.provider` / `ctx.model` + authenticated in-process loopback bridge) and native V1 (`.` via `auth.loader` custom `fetch`) from one package.
-- **Direct Native HTTP/2**: Speaks Google Gemini's native HTTP/2 protocol directly with full live SSE streaming (`15s` keepalives + upstream stall watchdogs).
+- **Dual OpenCode V2 + V1 & Magpie Host Support**: Ships native V2 (`./server` via `ctx.integration` / `ctx.provider` / `ctx.model` + authenticated in-process loopback bridge) and native V1 (`.` via `auth.loader` custom `fetch`) from one package, exposing `provider.api` / `baseURL`, reasoning effort `variants` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, honoring `x-magpie-effort` across V1 and V2), `auth.usage()` quota cards (`GetUsageInfo`), and an inlined provider icon.
+- **Direct Native HTTP/2**: Speaks Google Gemini's native HTTP/2 protocol directly with full live SSE streaming (`15s` keepalives + upstream stall watchdogs). Request and V2 bridge timeout defaults to `300,000 ms` (5 min) and can be tuned within `10,000–600,000 ms` via `GEMINI_OPENCODE_TIMEOUT_MS` (V1 and V2), host V1 plugin options `{ timeoutMs }`, or `provider["gemini-app"].options.timeoutMs` (`provider.options` > plugin options > env; invalid or out-of-range values fall back to lower precedence / `300,000 ms`).
 - **Zero Runtime Dependencies**: Pure ESM compatible with both Bun (OpenCode runtime) and Node.js `>=22`.
-- **Full Tool Calling & Multimodal Images**: Up to 256 caller tools, strict schema validation, hallucinated tool-result suppression, and parallel HTTP/2 image uploads with per-session in-memory Blob-ID caching.
+- **Full Tool Calling & Multimodal Attachments**: Up to 256 caller tools, strict schema validation, hallucinated tool-result suppression, and 5-modality user attachments—images (`image_url`), audio (`input_audio` with base64 data and format), short videos (`video_url`), and PDFs (`file.file_data`), plus inline `audio_url` and inline audio/video/PDF wrapped in `image_url` or `file.file_data`—with parallel HTTP/2 uploads and per-session in-memory Blob-ID caching. Estimated image tokens count images only.
 - **Built-in Proxy Support**: Honors standard `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables.
+- **Opt-in Thought Streaming (`reasoning_content`)**: Disabled by default so pre-output retries (`thoughts_only`, `tool_protocol`, transient drops) remain intact. Set `GEMINI_OPENCODE_STREAM_THOUGHTS=1` (V1, V2, and Magpie), host V1 plugin options `{ streamThoughts: true }`, or `provider["gemini-app"].options.streamThoughts: true` in `opencode.json(c)` (V1 / Magpie; `provider.options` overrides plugin options and env) to stream verified native field `12.1` thoughts as `delta.reasoning_content` (SSE) and `message.reasoning_content` (JSON). Once thoughts stream on a turn, HTTP `200` is committed and post-thought automatic retries are disabled.
+- **Opt-in Prefix Caching (`temporaryChat: true`)**: Disabled by default. Set `GEMINI_OPENCODE_PREFIX_CACHE=1` (V1 and V2), host V1 plugin options `{ prefixCache: true }`, or `provider["gemini-app"].options.prefixCache: true` in `opencode.json(c)` (V1; `provider.options` overrides plugin options and env) to reuse ephemeral in-memory Robin continuation handles for exact-matching multi-turn text and tool-loop prefixes (prompt-payload savings only; no guaranteed proportional drop in weekly quota; zero Gemini history saved). Enabling it overrides `store: false` for continuation cursors only (`store: true` still returns HTTP 400). Cursors live only in RAM, are scoped to the active OAuth account within each plugin instance or loader, and stay reusable for up to 25 minutes idle or 60 minutes total; no retrievable responses are stored. Media turns, structured output, and `gemini-auto` bypass safely; stale handles fall back transparently to full replay before output; switching accounts or logging out evicts old handles immediately.
 
 ## Troubleshooting & Terms of Service (`NATIVE_PRECONDITION_REQUIRED`)
 

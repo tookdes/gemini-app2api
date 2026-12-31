@@ -39,9 +39,9 @@ Once authenticated, select any `gemini-app/*` model in OpenClaw:
 
 | Model ID | Context Window | Notes |
 |---|---:|---|
-| `gemini-app/gemini-neon` | `512,000` | High-capability Gemini 4 Neon (`PRO`, Google AI Pro / Ultra; thinking supported; `gemini-argon` aliases here; omitted at login on Free and Plus) |
-| `gemini-app/gemini-carbon` | `512,000` | Gemini 4 Carbon (eligible Google AI Pro / Ultra accounts; left out of the model list written at login for Free and Plus accounts, while the static catalog in `openclaw.plugin.json` and the dynamic catalog still list it) |
-| `gemini-app/gemini-hydrogen` | `512,000` | Fast Gemini 4 Hydrogen (`FAST`, ~2× faster and lower quota usage) |
+| `gemini-app/gemini-neon` | `256,000` | High-capability Gemini 4 Neon (`PRO`, Google AI Pro / Ultra; thinking supported; `gemini-argon` aliases here; omitted at login on Free and Plus) |
+| `gemini-app/gemini-carbon` | `256,000` | Gemini 4 Carbon (eligible Google AI Pro / Ultra accounts; left out of the model list written at login for Free and Plus accounts, while the static catalog in `openclaw.plugin.json` and the dynamic catalog still list it) |
+| `gemini-app/gemini-hydrogen` | `256,000` | Fast Gemini 4 Hydrogen (`FAST`, ~2× faster and lower quota usage) |
 | `gemini-app/gemini-flash-lite` | `128,000` | Lightweight model for quick tasks |
 | `gemini-app/gemini-auto` | `128,000` | Dynamic routing (automatically selected for Free-tier Google accounts) |
 
@@ -51,10 +51,12 @@ Once authenticated, select any `gemini-app/*` model in OpenClaw:
 - **Built-in Proxy Support**: Honors standard `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment variables via zero-dependency HTTP `CONNECT` tunneling.
 - **Full Tool Calling & Multimodal Images**: Up to 256 caller tool declarations (512 KiB / 16,384 nodes), strict schema validation, hallucinated tool-result suppression, and parallel HTTP/2 multimodal image uploads (static PNG/JPEG/WebP and native pass-through GIF up to 20 MiB per image with per-account in-memory Blob-ID caching; animated GIFs rely on upstream first-frame handling).
 - **Live Quota Integration**: Integrates with OpenClaw's `/usage` quota snapshot (`GetUsageInfo` + subscription tier detection) and exposes `/gemini-quota`.
+- **Opt-in Prefix Caching (`temporaryChat: true`)**: Disabled by default. Enable via plugin config `{ "prefixCache": true }` or `GEMINI_OPENCLAW_PREFIX_CACHE=1` to reuse ephemeral in-memory Robin continuation handles across exact-matching multi-turn text and tool-loop prefixes (prompt-payload savings only; no guaranteed proportional drop in weekly quota; zero Gemini history saved). Strictly scoped to each verified `requestAuth` credential snapshot with automatic pre-output fallback and accurate `input`/`cacheRead`/`totalTokens` accounting.
 - **Zero Runtime Dependencies**: Pure Node.js `>=22` ESM.
 
-## Optional Environment Variables
+## Optional Configuration & Environment Variables
 
+- Plugin config `prefixCache` (`boolean`, default `false`) or `GEMINI_OPENCLAW_PREFIX_CACHE=1`: Opt in to stateless in-memory Robin prefix caching.
 - `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`: Route outbound Google OAuth and HTTP/2 calls through an HTTP(S) proxy.
 - `GEMINI_OAUTH_CLIENT_ID` / `GEMINI_OAUTH_CLIENT_SECRET`: Optional custom OAuth client override.
 

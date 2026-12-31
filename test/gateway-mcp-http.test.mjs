@@ -309,11 +309,42 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
     body: { jsonrpc: '2.0', id: 101, method: 'ping' },
   })).status, 200);
 
-  // 12. gemini_quota distinguishes usageRows snapshots (remainingPercent: null) from "none recorded yet"
+  // 12. gemini_quota emits per-tier structuredContent + usageRows windows without blending tiers
+  f.store.data.accounts[0].subscription = {
+    source: 'official',
+    provider: 'google-robin',
+    rpc: 'GetUserStatus',
+    status: 'ok',
+    nativeTier: 2,
+  };
   f.store.data.accounts[0].quota = {
     source: 'official',
+    provider: 'google-robin',
+    status: 'ok',
     remainingPercent: null,
-    usageRows: [{ label: 'Weekly limit', providerPercent: 32, percentMeaning: 'used' }],
+    usageRows: [
+      { label: 'Weekly limit', providerPercent: 32, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[1]' },
+      { label: 'Current usage', providerPercent: 10, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[0]' },
+      // Untrusted row without sourcePath -> safeQuota marks percentMeaning='unspecified'; must NOT invent remaining %
+      { label: 'Unspecified row', providerPercent: 75, percentMeaning: 'unspecified' },
+      // Custom/PII-looking label with trusted sourcePath -> canonicalized to generic "Usage window 1"
+      { label: 'private-user@example.com custom limit', providerPercent: 25, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[2]' },
+    ],
+    updatedAt: new Date().toISOString(),
+  };
+  f.store.data.accounts[1].subscription = {
+    source: 'official',
+    provider: 'google-robin',
+    rpc: 'GetUserStatus',
+    status: 'ok',
+    nativeTier: 4,
+  };
+  f.store.data.accounts[1].quota = {
+    source: 'official',
+    provider: 'google-robin',
+    status: 'ok',
+    remainingPercent: null,
+    usageRows: [{ label: 'Current usage', providerPercent: 0, percentMeaning: 'used', sourcePath: 'getUsageInfo.3[0].2[0]' }],
     updatedAt: new Date().toISOString(),
   };
   f.store.save();
@@ -321,7 +352,24 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
     method: 'POST',
     body: { jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'gemini_quota', arguments: {} } },
   })).json();
-  assert.match(rowQuotaBody.result.content[0].text, /1 account\(s\) recorded/);
+  assert.match(rowQuotaBody.result.content[0].text, /2 account\(s\) recorded/);
+  assert.match(rowQuotaBody.result.content[0].text, /Quota \[pro\].*Current usage 90% left, Weekly limit 68% left, Usage window 1 75% left/);
+  assert.match(rowQuotaBody.result.content[0].text, /Quota \[plus\].*Current usage 100% left/);
+  assert.doesNotMatch(rowQuotaBody.result.content[0].text, /avg across 2 account/);
+  assert.doesNotMatch(rowQuotaBody.result.content[0].text, /Unspecified row/);
+  assert.doesNotMatch(rowQuotaBody.result.content[0].text, /private-user@example\.com/);
+  const sc = rowQuotaBody.result.structuredContent;
+  assert.equal(sc.snapshotCount, 2);
+  assert.deepEqual(sc.tiers.map((t) => t.tier), ['pro', 'plus']);
+  assert.equal(sc.tiers[0].windows.length, 3);
+  assert.equal(sc.tiers[0].windows[0].label, 'Current usage');
+  assert.equal(sc.tiers[0].windows[0].avgRemainingPercent, 90);
+  assert.equal(sc.tiers[0].windows[1].label, 'Weekly limit');
+  assert.equal(sc.tiers[0].windows[1].avgRemainingPercent, 68);
+  assert.equal(sc.tiers[0].windows[2].label, 'Usage window 1');
+  assert.equal(sc.tiers[0].windows[2].avgRemainingPercent, 75);
+  assert.equal(sc.tiers[1].windows[0].avgRemainingPercent, 100);
+  assert.equal(JSON.stringify(sc).includes('@'), false);
 
   // 13. Gateway POST /mcp preserves -32601 Method not found for resources/list and resources/read (standalone UI stays isolated)
   const gwResList = await (await f.api('/mcp', {
@@ -433,7 +481,7 @@ test('Gateway POST /mcp is session-less: session headers are ignored and the cha
   });
   const f = await fixture({ accountCount: 2, queueWaitMs: 5000, queueMaxPending: 16 });
   t.after(f.close);
-  f.app.provider.openTurn = reply('Sessionless MCP reply');
+  f.robin.openTurn = reply('Sessionless MCP reply');
 
   const session = { 'X-Session-ID': 'mcp_sessionless_probe' };
   const chat = (content) => f.api('/v1/chat/completions', {
@@ -485,7 +533,7 @@ test('Gateway POST /mcp is session-less: session headers are ignored and the cha
   // 4. MCP-only traffic carrying a session header creates no session record at all.
   const f2 = await fixture({ accountCount: 2, queueWaitMs: 5000, queueMaxPending: 16 });
   t.after(f2.close);
-  f2.app.provider.openTurn = reply('MCP only reply');
+  f2.robin.openTurn = reply('MCP only reply');
   const r4 = await f2.api('/mcp', {
     method: 'POST',
     headers: { 'X-Session-ID': 'mcp_only_session' },
@@ -511,6 +559,6 @@ test('gemini_quota omits disabled accounts and their stale snapshots from active
     ],
   });
   assert.match(summary, /1 \/ 1 total \(1 verified\)/);
-  assert.match(summary, /1 account\(s\)\): 20%/);
+  assert.match(summary, /Quota \[pro\] \(1 acc\): 20% left/);
   assert.doesNotMatch(summary, /other|private@|100%/);
 });

@@ -81,16 +81,28 @@ export async function verifyOpenCodePackageStaging({ baseRoot } = {}) {
     assert.equal(typeof hooks.config, 'function');
     assert.equal(hooks.auth?.provider, 'gemini-app');
     assert.equal(typeof hooks.auth?.loader, 'function');
+    assert.equal(typeof hooks.auth?.usage, 'function');
+    assert.match(hooks.auth?.icon, /^data:image\/png;base64,/);
     assert.equal(hooks.auth?.methods?.length, 2);
     assert.equal(hooks.provider?.id, 'gemini-app');
 
     const cfg = {};
     await hooks.config(cfg);
     assert.equal(cfg.provider['gemini-app'].npm, '@ai-sdk/openai-compatible');
+    assert.equal(cfg.provider['gemini-app'].api, 'https://gemini-app.local/v1');
+    assert.equal(cfg.provider['gemini-app'].options.baseURL, 'https://gemini-app.local/v1');
     assert.deepEqual(
       Object.keys(cfg.provider['gemini-app'].models),
       ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite', 'gemini-auto'],
     );
+    for (const id of ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']) {
+      assert.ok(Object.keys(cfg.provider['gemini-app'].models[id].variants || {}).length > 0);
+    }
+    assert.equal(cfg.provider['gemini-app'].models['gemini-auto'].variants, undefined);
+    const expectedInputs = ['text', 'image', 'audio', 'video', 'pdf'];
+    for (const model of Object.values(cfg.provider['gemini-app'].models)) {
+      assert.deepEqual(model.modalities.input, expectedInputs);
+    }
 
     const loaderRes = await hooks.auth.loader(async () => ({
       type: 'oauth',
@@ -98,6 +110,7 @@ export async function verifyOpenCodePackageStaging({ baseRoot } = {}) {
       access: 'synthetic-access',
       expires: Date.now() + 600_000,
     }));
+    assert.equal(loaderRes.baseURL, 'https://gemini-app.local/v1');
     assert.equal(typeof loaderRes.fetch, 'function');
 
     // Verify OpenCode V2 server entrypoint via package exports "./server" ("opencode-gemini-app/server").
@@ -164,8 +177,11 @@ export async function verifyOpenCodePackageStaging({ baseRoot } = {}) {
         assert.equal(m.status, 'active');
         assert.equal(m.enabled, true);
         assert.equal(m.capabilities.tools, true);
+        assert.deepEqual(m.capabilities.input, expectedInputs);
         assert.ok(Number.isInteger(m.limit.context) && m.limit.context > 0);
         assert.ok(Number.isInteger(m.limit.output) && m.limit.output > 0);
+        if (m.id === 'gemini-auto') assert.deepEqual(m.variants, []);
+        else assert.ok(Array.isArray(m.variants) && m.variants.length > 0);
       }
     } finally {
       await cleanupV2();

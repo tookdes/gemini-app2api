@@ -17,7 +17,10 @@ export {
   normalizeGeminiGenerateMusicArgs,
   normalizeGeminiGenerateVideoArgs,
   loadInlineOnlyImageParts,
+  loadInlineOnlyVideoParts,
   loadInlineOnlyDocumentParts,
+  loadInlineOnlyFileParts,
+  parseInlineFileDataUrl,
 } from './mcp-tool-args.mjs';
 
 export {

@@ -2,9 +2,14 @@ import crypto from 'node:crypto';
 import { openDirectTurn as defaultOpenDirectTurn } from '../../src/gateway/native-transport.mjs';
 import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
 import { NativeDirectProvider as DefaultNativeDirectProvider } from '../../src/native-provider.mjs';
-import { TOOL_ERRORS, automaticRecoveryKind as defaultAutomaticRecoveryKind } from '../../src/gateway/automatic-recovery.mjs';
+import {
+  TOOL_ERRORS,
+  automaticRecoveryKind as defaultAutomaticRecoveryKind,
+  maxAutomaticRecoveryRetries,
+  resolveMaxRecoveryRetriesEnv,
+} from '../../src/gateway/automatic-recovery.mjs';
 import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.mjs';
-import { ContinuationCache } from '../../src/gateway/continuation-cache.mjs';
+import { ContinuationCache, resolvePrefixCacheTtlEnv } from '../../src/gateway/continuation-cache.mjs';
 import {
   PLUGIN_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
   continuationProviderOptions,
@@ -14,14 +19,18 @@ import {
 } from '../../src/gateway/continuation-turn.mjs';
 import { deleteNativeConversation as defaultDeleteNativeConversation } from '../../src/gateway/native-conversation-cleanup.mjs';
 import { createConversationAutoCleanup } from '../../src/gateway/conversation-auto-cleanup.mjs';
-import { CANONICAL_PROMPT_CHARS, normalizeChatRequest } from '../../src/openai-contract.mjs';
+import {
+  CANONICAL_PROMPT_CHARS,
+  normalizeChatRequest,
+  resolveDefaultThinkingLevelEnv,
+} from '../../src/openai-contract.mjs';
 import { buildChatPayload as defaultBuildChatPayload } from './transcript.js';
 import { estimateUsage as defaultEstimateUsage, measurePromptImagePayload } from '../../src/openai-usage.mjs';
 import {
-  contentChars,
   defaultCreateAssistantMessageEventStream,
   formatFriendlyError,
   formatPartialUsage,
+  promptPayloadChars,
 } from './stream-support.js';
 import {
   createDispatchAuthManager,
@@ -98,6 +107,8 @@ export function createGeminiStreamHandler({
   getStreamThoughts,
   prefixCache,
   getPrefixCache,
+  defaultReasoningEffort = undefined,
+  maxRecoveryRetries = undefined,
   continuationCache: providedContinuationCache = null,
   autoDeleteConversations,
   deleteConversation,
@@ -108,6 +119,8 @@ export function createGeminiStreamHandler({
     throw new TypeError('createAssistantMessageEventStream is required');
   }
   const sharedBlobCache = createImageBlobCache();
+  const effectiveDefaultThinkingLevel = resolveDefaultThinkingLevelEnv(env, defaultReasoningEffort);
+  const effectiveMaxRecoveryRetries = resolveMaxRecoveryRetriesEnv(env, maxRecoveryRetries);
   let ownedContinuationCache = null;
   const tokenHmacSecret = createTokenHmacSecret();
   const seenAccountIds = new Set();
@@ -149,10 +162,12 @@ export function createGeminiStreamHandler({
         Boolean(getActiveContinuationCache()?.hasActiveConversation(accountId, convId)),
     });
 
+  const prefixCacheTtl = resolvePrefixCacheTtlEnv(env);
   const getContinuationCache = () => {
     if (providedContinuationCache) return providedContinuationCache;
     if (!ownedContinuationCache) {
       ownedContinuationCache = new ContinuationCache({
+        ...prefixCacheTtl,
         onRetire: ({ accountId, conversationId }) => {
           if (accountId) seenAccountIds.add(accountId);
           autoCleanup.enqueue(accountId, conversationId);
@@ -261,16 +276,16 @@ export function createGeminiStreamHandler({
           getCurrentTools,
           toToolDeclaration,
           simple,
+          defaultThinkingLevel: effectiveDefaultThinkingLevel,
         }));
-        promptChars = Array.isArray(body?.messages)
-          ? body.messages.reduce((n, m) => n + contentChars(m?.content), 0)
-          : 0;
+        promptChars = promptPayloadChars(body);
         ({ imageCount } = measurePromptImagePayload(body));
 
         let canonical = null;
         if (requestPrefixCacheEnabled) {
           canonical = normalizeChatRequest(body, {
             allowAutoModel: true,
+            defaultThinkingLevel: effectiveDefaultThinkingLevel,
             ...(imageCache?.size ? { _imageCache: imageCache } : {}),
           });
         }
@@ -535,7 +550,7 @@ export function createGeminiStreamHandler({
               turnError?.code !== 'REQUEST_CANCELLED'
             ) {
               const kind = automaticRecoveryKind(turnError, model.id, { allowAutoModel: true });
-              const maxRetries = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
+              const maxRetries = maxAutomaticRecoveryRetries(kind, effectiveMaxRecoveryRetries);
               if (ALLOWED_RECOVERY_KINDS.has(kind) && attempts < maxRetries) {
                 attempts++;
                 recoveryCode = turnError.code;

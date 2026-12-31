@@ -19,7 +19,7 @@ import {
   matchesOpenClawContextOverflow,
   resolveOpenClawPrefixCache,
 } from './stream.js';
-import { formatQuotaDisplay } from '../pi/provider.js';
+import { formatQuotaDisplay, formatQuotaLookupError } from '../pi/provider.js';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
 import { decodeUsageInfo as defaultDecodeUsageInfo } from '../../src/gateway/quota.mjs';
@@ -32,7 +32,7 @@ import {
 export const PLUGIN_ID = PROVIDER_ID;
 export const PLUGIN_NAME = 'Gemini App';
 export const PLUGIN_DESCRIPTION =
-  'Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Carbon, Helium, Flash Lite, Auto) using your Google Gemini subscription via OAuth.';
+  'Zero-dependency native Gemini HTTP/2 provider for OpenClaw (Gemini Neon, Carbon, Helium, Auto) using your Google Gemini subscription via OAuth.';
 
 export const PLUGIN_CONFIG_SCHEMA = Object.freeze({
   type: 'object',
@@ -43,6 +43,13 @@ export const PLUGIN_CONFIG_SCHEMA = Object.freeze({
       default: true,
       description:
         'Stateless prefix caching using in-memory Robin continuation handles (on by default; set to false or GEMINI_OPENCLAW_PREFIX_CACHE=0 to opt out; saves prompt payload bytes and avoids creating a new Gemini history chat on every turn; explicit Neon/Carbon/Helium turns persist in Gemini history, only Auto/mode 6 stay temporaryChat).',
+    }),
+    maxRecoveryRetries: Object.freeze({
+      type: 'integer',
+      minimum: 0,
+      maximum: 2,
+      description:
+        'Optional cap on bounded non-transport automatic-recovery retries (tool_protocol, structured_output, empty_response, provider_soft_error, incomplete_response): 0, 1, or 2 (or GEMINI_MAX_RECOVERY_RETRIES). Does not disable transport retries.',
     }),
   }),
 });
@@ -94,7 +101,7 @@ export function buildGeminiAppOpenClawProvider(deps = {}) {
     id: PROVIDER_ID,
     label: PLUGIN_NAME,
     aliases: ['gemini-app2api'],
-    envVars: ['GEMINI_OAUTH_CLIENT_ID', 'GEMINI_OAUTH_CLIENT_SECRET', 'GEMINI_OPENCLAW_PREFIX_CACHE', 'GEMINI_AUTO_DELETE_CONVERSATIONS'],
+    envVars: ['GEMINI_OAUTH_CLIENT_ID', 'GEMINI_OAUTH_CLIENT_SECRET', 'GEMINI_OPENCLAW_PREFIX_CACHE', 'GEMINI_AUTO_DELETE_CONVERSATIONS', 'GEMINI_MAX_RECOVERY_RETRIES'],
     auth: [
       {
         id: 'oauth',
@@ -106,7 +113,7 @@ export function buildGeminiAppOpenClawProvider(deps = {}) {
         wizard: {
           choiceId: 'gemini-app-oauth',
           choiceLabel: 'Gemini App (Google OAuth)',
-          choiceHint: 'Sign in with your Google Gemini subscription (Neon 256k, Carbon 256k on Pro/Ultra, Helium 256k, Flash Lite, Auto)',
+          choiceHint: 'Sign in with your Google Gemini subscription (Neon 256k, Carbon 256k on Pro/Ultra, Helium 256k, Auto)',
           groupId: 'google',
           groupLabel: 'Google',
           methodId: 'oauth',
@@ -236,7 +243,7 @@ export function createGeminiAppOpenClawPlugin(deps = {}) {
               return { text: formatQuotaDisplay(usageInfo, subInfo) };
             } catch (err) {
               return {
-                text: `Failed to fetch Gemini quota: ${err instanceof Error ? err.message : String(err)}`,
+                text: formatQuotaLookupError(err, `openclaw models auth login --provider ${PROVIDER_ID}`),
               };
             }
           },

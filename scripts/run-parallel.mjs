@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Parallel stage runner for release package checks (`--release`) and pre-release suites (`--prerelease`).
 // Zero external dependencies; runs independent isolated verification stages concurrently and prints per-stage timings.
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -71,6 +72,7 @@ if (!modeRelease && !modePrerelease) {
 if (modeRelease) {
   await runStagesParallel([
     { name: 'check-release', cmd: process.execPath, args: ['scripts/check-release.mjs'], printSummaryLine: true },
+    { name: 'check-gateway-package', cmd: process.execPath, args: ['scripts/check-gateway-package.mjs'], printSummaryLine: true },
     { name: 'check-pi-package', cmd: process.execPath, args: ['scripts/check-pi-package.mjs'], printSummaryLine: true },
     { name: 'check-openclaw-package', cmd: process.execPath, args: ['scripts/check-openclaw-package.mjs'], printSummaryLine: true },
     { name: 'check-mcp-package', cmd: process.execPath, args: ['scripts/check-mcp-package.mjs'], printSummaryLine: true },
@@ -83,8 +85,21 @@ if (modeRelease) {
   const pwWorkers = process.env.PW_WORKERS || String(Math.max(2, Math.min(6, Math.ceil(cpus / 2))));
   const productConcurrency = process.env.OFFLINE_TEST_CONCURRENCY || String(Math.max(4, Math.min(8, cpus)));
 
+  const scratchDir = process.env.PI_SCRATCH_DIR || fs.realpathSync(os.tmpdir());
   const stages = [
     { name: 'verify-offline-product-runner', cmd: process.execPath, args: ['scripts/verify-offline-product-runner.mjs'] },
+    {
+      name: 'historical-entry-gate',
+      cmd: process.execPath,
+      args: ['--import', './scripts/offline-contract-network-guard.mjs', 'test/historical-entry-gate-offline.mjs'],
+      env: { PI_SCRATCH_DIR: scratchDir },
+    },
+    {
+      name: 'docker-copy-closure',
+      cmd: process.execPath,
+      args: ['--import', './scripts/offline-contract-network-guard.mjs', 'test/docker-copy-closure-offline.mjs'],
+      env: { PI_SCRATCH_DIR: scratchDir },
+    },
     { name: 'test:current-contract', cmd: process.execPath, args: ['scripts/run-current-contract.mjs', '--run'], printSummaryLine: true },
     {
       name: 'test:product',

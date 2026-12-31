@@ -12,8 +12,14 @@ export const MIN_CONTINUATION_ENTRIES = 1;
 export const MAX_CONTINUATION_ENTRIES = 1024;
 export const PREFIX_CACHE_MAX_ENTRIES_ENV = "GATEWAY_PREFIX_CACHE_MAX_ENTRIES";
 export const PREFIX_CACHE_MAX_PER_OWNER_ENV = "GATEWAY_PREFIX_CACHE_MAX_PER_OWNER";
-export const DEFAULT_CONTINUATION_IDLE_TTL_MS = 60 * 60 * 1000;
-export const DEFAULT_CONTINUATION_MAX_AGE_MS = 180 * 60 * 1000;
+export const PREFIX_CACHE_IDLE_TTL_MINUTES_ENV = "GEMINI_PREFIX_CACHE_IDLE_TTL_MINUTES";
+export const PREFIX_CACHE_MAX_AGE_MINUTES_ENV = "GEMINI_PREFIX_CACHE_MAX_AGE_MINUTES";
+export const MIN_CONTINUATION_TTL_MINUTES = 1;
+export const MAX_CONTINUATION_TTL_MINUTES = 1440;
+export const DEFAULT_CONTINUATION_IDLE_TTL_MINUTES = 60;
+export const DEFAULT_CONTINUATION_MAX_AGE_MINUTES = 180;
+export const DEFAULT_CONTINUATION_IDLE_TTL_MS = DEFAULT_CONTINUATION_IDLE_TTL_MINUTES * 60 * 1000;
+export const DEFAULT_CONTINUATION_MAX_AGE_MS = DEFAULT_CONTINUATION_MAX_AGE_MINUTES * 60 * 1000;
 export const DEFAULT_MAX_TURNS_PER_CONVERSATION = 64;
 export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
   "invalid_request",
@@ -27,11 +33,11 @@ export const PREFIX_CACHE_BYPASS_REASONS = Object.freeze([
 ]);
 export { MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH };
 
-function parseBoundedPositiveIntEnv(raw, code) {
+function parseBoundedPositiveIntEnv(raw, code, { min = MIN_CONTINUATION_ENTRIES, max = MAX_CONTINUATION_ENTRIES } = {}) {
   if (raw === undefined || raw === null || raw === "") return undefined;
   if (typeof raw !== "string" || !/^\d{1,5}$/.test(raw.trim())) throw fault(code);
   const value = Number(raw.trim());
-  if (!Number.isSafeInteger(value) || value < MIN_CONTINUATION_ENTRIES || value > MAX_CONTINUATION_ENTRIES) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw fault(code);
   }
   return value;
@@ -43,6 +49,60 @@ export function parsePrefixCacheMaxEntriesEnv(raw) {
 
 export function parsePrefixCacheMaxPerOwnerEnv(raw) {
   return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_PER_OWNER");
+}
+
+export function parsePrefixCacheIdleTtlMinutesEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES", {
+    min: MIN_CONTINUATION_TTL_MINUTES,
+    max: MAX_CONTINUATION_TTL_MINUTES,
+  });
+}
+
+export function parsePrefixCacheMaxAgeMinutesEnv(raw) {
+  return parseBoundedPositiveIntEnv(raw, "INVALID_PREFIX_CACHE_MAX_AGE_MINUTES", {
+    min: MIN_CONTINUATION_TTL_MINUTES,
+    max: MAX_CONTINUATION_TTL_MINUTES,
+  });
+}
+
+export function resolvePrefixCacheTtlOptions(options = undefined) {
+  if (options === undefined || options === null) {
+    return {
+      idleTtlMs: DEFAULT_CONTINUATION_IDLE_TTL_MS,
+      maxAgeMs: DEFAULT_CONTINUATION_MAX_AGE_MS,
+    };
+  }
+  if (typeof options !== "object" || Array.isArray(options)) {
+    throw fault("INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES");
+  }
+  const { idleTtlMinutes, maxAgeMinutes } = options;
+  if (
+    idleTtlMinutes !== undefined &&
+    (!Number.isSafeInteger(idleTtlMinutes) || idleTtlMinutes < MIN_CONTINUATION_TTL_MINUTES || idleTtlMinutes > MAX_CONTINUATION_TTL_MINUTES)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_IDLE_TTL_MINUTES");
+  }
+  if (
+    maxAgeMinutes !== undefined &&
+    (!Number.isSafeInteger(maxAgeMinutes) || maxAgeMinutes < MIN_CONTINUATION_TTL_MINUTES || maxAgeMinutes > MAX_CONTINUATION_TTL_MINUTES)
+  ) {
+    throw fault("INVALID_PREFIX_CACHE_MAX_AGE_MINUTES");
+  }
+  const resolvedIdleMinutes = idleTtlMinutes ?? DEFAULT_CONTINUATION_IDLE_TTL_MINUTES;
+  const resolvedMaxAgeMinutes = maxAgeMinutes ?? DEFAULT_CONTINUATION_MAX_AGE_MINUTES;
+  if (resolvedIdleMinutes > resolvedMaxAgeMinutes) {
+    throw fault("INVALID_PREFIX_CACHE_TTL_RANGE");
+  }
+  return {
+    idleTtlMs: resolvedIdleMinutes * 60 * 1000,
+    maxAgeMs: resolvedMaxAgeMinutes * 60 * 1000,
+  };
+}
+
+export function resolvePrefixCacheTtlEnv(env = {}) {
+  const idleTtlMinutes = parsePrefixCacheIdleTtlMinutesEnv(env?.[PREFIX_CACHE_IDLE_TTL_MINUTES_ENV]);
+  const maxAgeMinutes = parsePrefixCacheMaxAgeMinutesEnv(env?.[PREFIX_CACHE_MAX_AGE_MINUTES_ENV]);
+  return resolvePrefixCacheTtlOptions({ idleTtlMinutes, maxAgeMinutes });
 }
 
 export function resolvePrefixCacheLimits(limits = undefined) {
@@ -227,7 +287,9 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
   })).digest("hex");
 
   const normalizedAll = body.messages.map(normalizeMessageForPrefixKey);
-  const fullPromptChars = built?.messages?.[0]?.content?.length ?? 0;
+  const fullPromptChars = typeof built?.messages?.[0]?.content === "string"
+    ? Buffer.byteLength(built.messages[0].content, "utf8")
+    : 0;
 
   let canHit = false;
   let prefixHash = null;
@@ -261,7 +323,7 @@ export function buildContinuationPlan(body, { compiledPolicy } = {}) {
     deltaImages,
     deltaWire: canHit ? { messages: deltaMessages, images: deltaImages } : null,
     fullPromptChars,
-    deltaPromptChars: deltaPrompt ? deltaPrompt.length : 0,
+    deltaPromptChars: deltaPrompt ? Buffer.byteLength(deltaPrompt, "utf8") : 0,
     computeNextPrefixHash(assistantMessage) {
       if (!assistantMessage || assistantMessage.role !== "assistant") return null;
       return hashContinuationPrefix(policyHash, [...normalizedAll, normalizeMessageForPrefixKey(assistantMessage)]);
@@ -339,6 +401,7 @@ export class ContinuationCache {
   #bypasses = 0;
   #evictions = 0;
   #savedWireBytes = 0;
+  #retirements = { idle: 0, maxAge: 0, maxTurns: 0 };
   #commitRejections = new Map();
   #onRetire = null;
 
@@ -390,12 +453,20 @@ export class ContinuationCache {
       .digest("hex");
   }
 
+  #expiryReason(entry, now = this.now()) {
+    if (entry.turns >= this.maxTurnsPerConversation) return "maxTurns";
+    const idleAt = entry.lastUsedAt + this.idleTtlMs;
+    const maxAgeAt = entry.createdAt + this.maxAgeMs;
+    const idleExpired = now > idleAt;
+    const maxAgeExpired = now > maxAgeAt;
+    if (idleExpired && maxAgeExpired) return idleAt <= maxAgeAt ? "idle" : "maxAge";
+    if (idleExpired) return "idle";
+    if (maxAgeExpired) return "maxAge";
+    return null;
+  }
+
   #isExpired(entry, now = this.now()) {
-    return (
-      now - entry.lastUsedAt > this.idleTtlMs ||
-      now - entry.createdAt > this.maxAgeMs ||
-      entry.turns >= this.maxTurnsPerConversation
-    );
+    return this.#expiryReason(entry, now) !== null;
   }
 
   #notifyRetire(accountId, conversationId, reason) {
@@ -427,7 +498,10 @@ export class ContinuationCache {
 
   #purgeExpired(now = this.now()) {
     for (const entry of [...this.#byKey.values()]) {
-      if (!entry.leased && this.#isExpired(entry, now)) {
+      if (entry.leased) continue;
+      const reason = this.#expiryReason(entry, now);
+      if (reason) {
+        this.#retirements[reason]++;
         this.#deleteEntry(entry, true, "expired");
       }
     }
@@ -483,7 +557,9 @@ export class ContinuationCache {
       // Concurrent fork on the same prefix: miss immediately, zero lock wait.
       return null;
     }
-    if (this.#isExpired(entry, now)) {
+    const expiryReason = this.#expiryReason(entry, now);
+    if (expiryReason) {
+      this.#retirements[expiryReason]++;
       this.#deleteEntry(entry, true, "expired");
       return null;
     }
@@ -535,7 +611,13 @@ export class ContinuationCache {
         const nextTurns = entry.turns + 1;
         // Check expiry BEFORE removing old key from #byKey so #deleteEntry
         // accurately decrements #ownerCounts without leaking owner quota.
-        if (commitNow - entry.createdAt > this.maxAgeMs || nextTurns >= this.maxTurnsPerConversation) {
+        const commitExpiry = commitNow - entry.createdAt > this.maxAgeMs
+          ? "maxAge"
+          : nextTurns >= this.maxTurnsPerConversation
+            ? "maxTurns"
+            : null;
+        if (commitExpiry) {
+          this.#retirements[commitExpiry]++;
           this.#deleteEntry(entry, true, "expired");
           if (Number.isFinite(savedWireBytes) && savedWireBytes > 0) {
             this.#savedWireBytes += Math.floor(savedWireBytes);
@@ -673,12 +755,14 @@ export class ContinuationCache {
     return removed;
   }
 
-  evictByOwner(owner) {
+  evictByOwner(owner, predicate = null) {
     if (!owner) return 0;
-    this.#ownerEpochs.set(owner, (this.#ownerEpochs.get(owner) ?? 0) + 1);
+    if (typeof predicate !== "function") {
+      this.#ownerEpochs.set(owner, (this.#ownerEpochs.get(owner) ?? 0) + 1);
+    }
     let removed = 0;
     for (const entry of [...this.#byKey.values()]) {
-      if (entry.owner === owner) {
+      if (entry.owner === owner && (!predicate || predicate(entry))) {
         this.#deleteEntry(entry, true, "owner_evicted");
         removed++;
       }
@@ -738,6 +822,7 @@ export class ContinuationCache {
       fallbacks: this.#fallbacks,
       bypasses: this.#bypasses,
       evictions: this.#evictions,
+      retirements: { ...this.#retirements },
       ...(this.#commitRejections.size ? { commitRejections: Object.fromEntries(this.#commitRejections) } : {}),
       savedWireBytes: this.#savedWireBytes,
       ...(byAccount

@@ -19,6 +19,7 @@ import {
   date,
   duration,
   relativeTime,
+  formatResetCountdown,
   formatBytes,
   empty,
   definition,
@@ -55,7 +56,6 @@ import {
   accountPrivacyView,
   memoryPanel,
   historyPulse,
-  accountStatusStrip,
   scanAccountStatus,
   SUBSCRIPTION_GROUP_ORDER,
   accountSubscriptionKey,
@@ -63,6 +63,13 @@ import {
   subscriptionLabel,
   accountSubscriptionView,
 } from './account-privacy.js';
+import {
+  quotaRowIdentity,
+  dailyQuota,
+  accountOkCount,
+  accountCard,
+  syncAccountCardVisuals,
+} from './account-cards.js';
 
 const quotaPending = new Set();
 const accountDisclosures = new Set(), quotaRefreshErrors = new Map(), collapsedPlanGroups = new Set();
@@ -101,7 +108,11 @@ function applyBulkJob(job) {
       for (const list of [S.accounts, S.overview?.accounts]) { const account = list?.find(a => a.id === result.accountId); if (account) account.quota = result.quota; }
       quotaRefreshErrors.delete(result.accountId);
     } else if (result.status === 'failed') {
-      quotaRefreshErrors.set(result.accountId, L('Could not get newer data.', '未能取得較新資料。'));
+      const code = typeof result.reason === 'string' && /^[A-Z0-9_]{1,64}$/.test(result.reason) ? result.reason : '';
+      quotaRefreshErrors.set(result.accountId, {
+        code,
+        message: code ? safeError({ code }) : L('Could not get newer data.', '未能取得較新資料。'),
+      });
     }
     if (['updated', 'missing', 'failed', 'skipped'].includes(result.status)) terminalCount++;
   }
@@ -187,7 +198,8 @@ function scheduleBulkPoll(epoch) {
 }
 
 const quotaPercentLabel = (q, row) => q.source === 'official' && q.provider === 'google-robin' && row.percentMeaning === 'used' ? L('Used', '已用') : L('Provider percentage (meaning unspecified)', '供應商百分比（未指明含義）');
-const quotaTimestampLabel = (q, row) => q.source === 'official' && q.provider === 'google-robin' && row.timestampMeaning === 'window_refresh' ? L('Usage window refreshes: ', '用量視窗更新時間：') : L('Google quota time: ', 'Google 配額時間：');
+const isUsageWindowRefresh = (q, row) => q.source === 'official' && q.provider === 'google-robin' && row.timestampMeaning === 'window_refresh';
+const quotaTimestampLabel = (q, row) => isUsageWindowRefresh(q, row) ? L('Usage window refreshes: ', '用量視窗更新時間：') : L('Google quota time: ', 'Google 配額時間：');
 const isQuotaRefreshError = id => quotaRefreshErrors.has(id) && quotaRefreshErrors.get(id)?.code !== 'QUOTA_REFRESH_THROTTLED';
 function orderedQuotaRows(rows) {
   if (!Array.isArray(rows) || rows.length <= 1) return Array.isArray(rows) ? [...rows] : [];
@@ -201,7 +213,10 @@ function quotaView(account, detailed = false) {
   return el('div', { class: 'overview-quota', 'data-quota': account.id },
     el('div', { class: 'overview-quota-head' }, el('strong', {}, L('Usage', '用量')), failed && el('span', { class: 'help' }, L('Update failed', '更新失敗'))),
     el('p', { class: 'help' }, known ? L('Raw provider values; not inferred remaining balances.', '供應商原始數值，不會推算為剩餘額度。') : L('No provider quota snapshot. Local counts remain separate.', '未有供應商配額快照。本地計數會分開顯示。')),
-    rows.map(row => el('div', { class: 'overview-quota-row' }, el('span', {}, row.label), el('strong', { class: 'number' }, `${quotaPercentLabel(q, row)}: ` + (finite(row.providerPercent) ? `${num(row.providerPercent)}%` : L('Not supplied', '未提供'))), finite(row.providerPercent) && el('div', { class: 'mini-bar', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.max(0, Math.min(100, row.providerPercent))}%` })), el('small', { class: 'quota-time' }, quotaTimestampLabel(q, row), row.providerTimestamp ? el('time', { datetime: row.providerTimestamp, title: row.providerTimestamp }, date(row.providerTimestamp)) : '—'))),
+    rows.map(row => {
+      const cd = isUsageWindowRefresh(q, row) && row.providerTimestamp ? formatResetCountdown(row.providerTimestamp) : '';
+      return el('div', { class: 'overview-quota-row' }, el('span', {}, row.label), el('strong', { class: 'number' }, `${quotaPercentLabel(q, row)}: ` + (finite(row.providerPercent) ? `${num(row.providerPercent)}%` : L('Not supplied', '未提供'))), finite(row.providerPercent) && el('div', { class: 'mini-bar', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.max(0, Math.min(100, row.providerPercent))}%` })), el('small', { class: 'quota-time' }, quotaTimestampLabel(q, row), row.providerTimestamp ? [cd && `${cd} (`, el('time', { datetime: row.providerTimestamp, title: row.providerTimestamp }, date(row.providerTimestamp)), cd && ')'] : '—'));
+    }),
     budgets.map((budget, index) => el('div', { class: 'overview-quota-row' }, el('span', {}, L(`Budget ${index + 1} · scope not supplied`, `額度 ${index + 1} · 未提供適用範圍`)), el('strong', { class: 'number' }, finite(budget.available) || finite(budget.max) ? `${finite(budget.available) ? num(budget.available) : '—'} / ${finite(budget.max) ? num(budget.max) : '—'}` : L('Not supplied', '未提供')), finite(budget.remainingPercent) && el('small', {}, L('Remaining: ', '剩餘：') + `${num(budget.remainingPercent)}%`))),
     known && !rows.length && !budgets.length && el('p', { class: 'help' }, L('Quota not supplied', '未提供額度')),
     el('small', { class: 'quota-time' }, q.updatedAt ? L('Observed ', '觀察時間 ') + date(q.updatedAt) : L('Observation time not supplied', '未提供觀察時間')),
@@ -225,7 +240,7 @@ function bulkResultView(a) {
   const result = S.bulkJob?.results?.find(r => r.accountId === a.id);
   if (!result) return null;
   const status = { queued: L('Waiting', '等候中'), running: L('Checking', '查詢中'), updated: L('Usage updated', '用量已更新'), missing: L('No new usage values supplied', '未提供新用量數值'), failed: L('Lookup failed; saved values kept where available', '查詢失敗；如有已儲存數值會保留'), skipped: L('Skipped', '已略過') }[result.status] || t('unknown');
-  const reason = { ACCOUNT_DISABLED: L('account disabled', '帳戶已停用'), ACCOUNT_LOGIN_REQUIRED: L('sign-in needed', '需要登入'), ACCOUNT_BUSY: L('account busy', '帳戶忙碌中'), QUOTA_REFRESH_THROTTLED: L('checked less than 30 seconds ago', '30 秒內已查詢'), QUOTA_SNAPSHOT_NEWER: L('newer saved usage kept', '保留較新用量') }[result.reason];
+  const reason = { ACCOUNT_DISABLED: L('account disabled', '帳戶已停用'), ACCOUNT_LOGIN_REQUIRED: L('sign-in needed', '需要登入'), ACCOUNT_BUSY: L('account busy', '帳戶忙碌中'), QUOTA_REFRESH_THROTTLED: L('checked less than 30 seconds ago', '30 秒內已查詢'), QUOTA_SNAPSHOT_NEWER: L('newer saved usage kept', '保留較新用量'), QUOTA_AUTH_REJECTED: L('quota lookup rejected (Workspace / managed accounts may not expose quota)', '配額查詢被拒（Workspace／受管帳戶可能不支援）', '配额查询被拒（Workspace／托管账号可能不支持）') }[result.reason];
   return el('p', { class: 'help', 'data-bulk-account-result': a.id }, L('Last Refresh all: ', '上次全部更新：'), status, reason ? ` · ${reason}` : '', result.reason && !reason && /^[A-Z0-9_]{1,64}$/.test(result.reason) ? ` · ${result.reason}` : '');
 }
 function accountRawRowIdentities(a) {
@@ -237,16 +252,23 @@ function accountRawRowIdentities(a) {
 function accountQuotaView(a) {
   const q = a.quota || {}, known = q.source === 'official', pending = quotaPending.has(a.id);
   const rows = orderedQuotaRows(q.usageRows).slice(0, 32), budgets = (q.budgets || []).slice(0, 32), refills = (q.refills || []).slice(0, 32);
-  const stamp = (label, value, attrs = {}) => el('span', { class: 'quota-time', ...attrs }, label, value ? el('time', { datetime: value, title: value }, date(value)) : '—');
+  const stamp = (label, value, attrs = {}, { countdown = false } = {}) => {
+    const cd = countdown && value ? formatResetCountdown(value) : '';
+    return el('span', { class: 'quota-time', ...attrs }, label, value ? [cd && `${cd} (`, el('time', { datetime: value, title: value }, date(value)), cd && ')'] : '—');
+  };
   const blocked = quotaRefreshBlockReason(a), hasData = rows.length > 0 || budgets.length > 0 || refills.length > 0;
   const quotaErr = quotaRefreshErrors.get(a.id);
   const throttled = quotaErr?.code === 'QUOTA_REFRESH_THROTTLED';
   const failed = q.status === 'error' || (Boolean(quotaErr) && !throttled);
+  const effectiveQuotaErrorCode = quotaErr?.code || q.errorCode || '';
+  const quotaLookupRejectedWithoutData = failed && !hasData && effectiveQuotaErrorCode === 'QUOTA_AUTH_REJECTED' && a.status === 'ready' && a.subscription?.status === 'ok';
   const observedAt = r => r.observedAt || r.updatedAt || q.usageUpdatedAt || q.updatedAt;
   const commonObservation = rows.length > 0 && rows.every(r => observedAt(r) === observedAt(rows[0]));
   const feedback = pending
     ? L('Updating usage…', '正在更新用量…')
     : throttled ? quotaErr.message
+    : quotaLookupRejectedWithoutData
+      ? L('Google rejected the quota lookup (GetUsageInfo). Google Workspace or managed accounts may not expose consumer quota windows, so chat may still work; if sign-in expired or chat also fails, reconnect this account. (QUOTA_AUTH_REJECTED)', 'Google 拒絕了配額查詢（GetUsageInfo）。Google Workspace 或受管帳戶可能不支援消費版配額視窗，對話仍可能正常；若登入已過期或對話亦失敗，請重新連接此帳戶。（QUOTA_AUTH_REJECTED）', 'Google 拒绝了配额查询（GetUsageInfo）。Google Workspace 或托管账号可能不支持消费版配额窗口，对话仍可能正常；若登录已过期或对话也失败，请重新连接此账号。（QUOTA_AUTH_REJECTED）')
     : failed ? L('Update failed. ', '更新失敗。') + (hasData ? L('Showing previous values. ', '顯示上次數字。') : L('No usage data yet. ', '尚未取得用量。')) + (quotaErr?.message || q.errorCode || 'QUOTA_ERROR')
     : q.status === 'missing' ? hasData ? L('No new values returned. Showing previous values.', '未取得新數字，顯示上次數字。') : L('No usage data returned.', '未取得用量資料。')
     : hasData ? '' : L('No usage data yet.', '尚未取得用量。');
@@ -257,7 +279,7 @@ function accountQuotaView(a) {
     el('div', { class: 'quota-tiles', 'aria-busy': String(pending) }, rows.map(r => el('div', { class: 'quota-tile', 'data-quota-usage': '' },
       el('h4', {}, r.label), el('span', { class: 'quota-time', 'data-quota-percent-meaning': '' }, quotaPercentLabel(q, r)), el('strong', { class: 'quota-value number', 'data-quota-percent': '' }, finite(r.providerPercent) ? `${num(r.providerPercent)}%` : L('Not supplied', '未提供')),
       finite(r.providerPercent) && el('div', { class: 'quota-bar', 'aria-hidden': true }, el('span', { style: `width:${Math.max(0, Math.min(100, r.providerPercent))}%` })),
-      stamp(quotaTimestampLabel(q, r), r.providerTimestamp, { 'data-quota-provider-time': '' }),
+      stamp(quotaTimestampLabel(q, r), r.providerTimestamp, { 'data-quota-provider-time': '' }, { countdown: isUsageWindowRefresh(q, r) }),
       !commonObservation && stamp(L('Display observed: ', '顯示值觀察時間：'), observedAt(r), { 'data-quota-observed': '' }))),
     budgets.map((b, i) => el('div', { class: 'quota-tile quota-budget', 'data-quota-budget': '' },
       el('h4', {}, L(`Budget ${i + 1} · scope not supplied`, `額度 ${i + 1} · 未提供適用範圍`)),
@@ -265,7 +287,7 @@ function accountQuotaView(a) {
       finite(b.remainingPercent) && el('span', {}, L('Remaining: ', '剩餘：') + `${num(b.remainingPercent)}%`),
       finite(b.providerPercent) && el('span', {}, L('Provider percentage (meaning unspecified): ', '供應商百分比（未指明含義）：') + `${num(b.providerPercent)}%`),
       b.unit != null && el('span', { class: 'quota-time' }, L('Provider unit code: ', '供應商單位代碼：') + b.unit),
-      b.refillAt && stamp(L('Next refill: ', '下次補充：'), b.refillAt), stamp(L('Budget observed: ', '額度觀察時間：'), q.budgetsUpdatedAt || q.budgetUpdatedAt || q.updatedAt))),
+      b.refillAt && stamp(L('Next refill: ', '下次補充：'), b.refillAt, {}, { countdown: true }), stamp(L('Budget observed: ', '額度觀察時間：'), q.budgetsUpdatedAt || q.budgetUpdatedAt || q.updatedAt))),
     !rows.length && !budgets.length && el('div', { class: 'quota-unavailable' }, el('strong', {}, L('Quota not supplied', '未提供額度')), el('p', {}, known ? L('Google returned no usage values.', 'Google 沒有回傳用量數值。') : L('No provider quota snapshot. Local activity is shown separately.', '尚無供應商配額資料。本地活動會分開顯示。')), !refills.length && el('span', { class: 'quota-time' }, L('Refill / reset time not supplied', '未提供補充／重置時間')))),
     el('div', { class: 'quota-feedback', 'data-quota-feedback': '', 'data-state': pending ? 'pending' : failed ? 'error' : 'snapshot', id: `quota-feedback-${a.id}`, tabindex: '-1', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
       el('p', {}, feedback), commonObservation && stamp(L('Display observed: ', '顯示值觀察時間：'), observedAt(rows[0]), { 'data-quota-observed': '' })),
@@ -275,7 +297,7 @@ function accountQuotaView(a) {
       el('p', {}, L('Missing values stay unknown. Refresh only queries this account; no model response is generated.', '未提供的數值會保持未知。更新只查詢此帳戶，不會生成模型回應。')),
       stamp(L('Last attempt: ', '上次查詢：'), q.lastAttemptAt), el('span', { class: 'quota-time' }, L('Source: ', '來源：') + (q.source || 'unknown')),
       !refills.length && !budgets.some(b => b.refillAt) && !rows.some(r => r.providerTimestamp) && el('p', {}, L('Refill / reset time not supplied', '未提供補充／重置時間')),
-      refills.map(r => el('div', {}, stamp(L('Next refill: ', '下次補充：'), r.refillAt), (r.action != null || r.featureMode != null) && mono(`action ${r.action ?? '—'} · feature ${r.featureMode ?? '—'}`))),
+      refills.map(r => el('div', {}, stamp(L('Next refill: ', '下次補充：'), r.refillAt, {}, { countdown: true }), (r.action != null || r.featureMode != null) && mono(`action ${r.action ?? '—'} · feature ${r.featureMode ?? '—'}`))),
       rows.filter(r => r.helpItems?.length).map(r => el('div', {}, el('strong', {}, r.helpTitle || r.label), r.helpItems.map(h => el('p', {}, el('strong', {}, h.label + ': '), h.description)))))));
 }
 async function refreshAccountQuota(account) {
@@ -349,6 +371,8 @@ async function testAccountModel(a, model) {
     modelTests.set(key, { status: 'ok', at: Date.now() });
   } catch (error) { if (epoch !== S.epoch || !S.authenticated) return; modelTests.set(key, { status: 'fail', at: Date.now(), error: /^[A-Z0-9_]{1,64}$/.test(error?.code || '') ? error.code : 'REQUEST_FAILED' }); }
   hooks.updateContent();
+  if (!DEMO) await hooks.refresh();
+  if (epoch !== S.epoch || !S.authenticated) return;
   if (returnFocus && epoch === S.epoch && S.authenticated && S.route === 'accounts' && !$('action-dialog')?.open && (!document.activeElement || document.activeElement === document.body || (inDrawer && document.activeElement === $('account-drawer')) || (document.activeElement?.dataset?.action === 'test-model' && document.activeElement?.dataset?.id === a.id && document.activeElement?.dataset?.model === model))) {
     const drawer = $('account-drawer');
     const target = [...document.querySelectorAll(`[data-action="test-model"][data-id="${CSS.escape(a.id)}"][data-model="${CSS.escape(model)}"]`)].find(n => inDrawer ? Boolean(drawer?.contains(n)) : !drawer?.contains(n));
@@ -444,7 +468,7 @@ function accountDisplayPlan(all = S.accounts || []) {
     : filtered.map(a => `flat:${a.id}`);
   return { filtered, groups, signature };
 }
-function reconcileAccountList({ updateQuotas = false, jobResults = null } = {}) {
+function reconcileAccountList({ updateQuotas = false, jobResults = null, updateStatus = false, targetId = null } = {}) {
   const planFilters = $('account-plan-filters');
   if (planFilters) planFilters.replaceWith(planFilterPills());
   const resultsHost = $('accounts-results');
@@ -462,34 +486,18 @@ function reconcileAccountList({ updateQuotas = false, jobResults = null } = {}) 
       const account = S.accounts?.find(a => a.id === result.accountId);
       const target = document.querySelector(`[data-daily-quota="${CSS.escape(result.accountId)}"]`);
       if (account && target) target.replaceWith(dailyQuota(account));
+      if (account) syncAccountCardVisuals(account);
+    }
+  }
+  if (updateStatus) {
+    for (const account of S.accounts || []) {
+      if (targetId && account.id !== targetId) continue;
+      syncAccountCardVisuals(account);
     }
   }
   syncGroupSummaryMetrics();
 }
 
-// Label identity, never row position, group number or sourcePath, determines the slots.
-function quotaRowIdentity(row) {
-  const label = typeof row?.label === 'string' ? row.label.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/g, ' ') : '';
-  return label === 'current usage' ? 'current' : label === 'weekly limit' ? 'weekly' : null;
-}
-function dailyQuota(a) {
-  const q = a.quota || {}, rows = q.usageRows || [], dataAt = q.usageUpdatedAt || (rows.length ? q.updatedAt : null);
-  return el('div', { class: 'daily-quota', 'data-daily-quota': a.id }, ['current', 'weekly'].map(identity => {
-    const matches = rows.filter(row => quotaRowIdentity(row) === identity), row = matches.length === 1 ? matches[0] : null;
-    const used = row && q.source === 'official' && q.provider === 'google-robin' && row.percentMeaning === 'used';
-    const pct = row && used && finite(row.providerPercent) ? Math.max(0, Math.min(100, row.providerPercent)) : null;
-    const barTone = pct === null ? '' : pct >= 92 ? 'rose' : pct >= 75 ? 'amber' : '';
-    return el('section', { class: 'daily-slot', 'data-slot': identity }, el('h3', {}, identity === 'current' ? L('Current usage', '目前用量') : L('Weekly limit', '每週限額')),
-      el('strong', { class: 'daily-value number' }, pct !== null ? `${num(row.providerPercent)}%` : t('unknown'), el('small', {}, pct !== null ? L(' used', ' 已用') : '')),
-      pct !== null && el('div', { class: 'daily-bar', 'aria-hidden': true }, el('span', { class: barTone || null, style: `width:${pct}%` })),
-      row?.providerTimestamp && row.timestampMeaning === 'window_refresh' && el('small', { class: 'daily-window' }, L('Updates ', '額度更新 '), el('time', { datetime: row.providerTimestamp, title: L('Update time does not guarantee a full refill.', '額度更新時間不代表一定補滿。') }, new Intl.DateTimeFormat(S.lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(row.providerTimestamp)))));
-  }), el('small', { class: 'daily-data-time', 'data-usage-observed-at': dataAt || '' }, (isQuotaRefreshError(a.id) || q.status === 'error') ? rows.length ? L('Update failed · showing saved data', '更新失敗 · 顯示已儲存資料') : L('Update failed · no saved usage', '更新失敗 · 尚未有已儲存用量') : q.status === 'missing' && rows.length ? L('No newer usage · showing saved data', '未有新用量 · 顯示已儲存資料') : dataAt ? L('Data ', '資料 ') + date(dataAt) : L('No usage data yet', '尚未有用量資料')));
-}
-
-function accountInitials(a) {
-  const parts = String(a.label || a.id || '?').trim().split(/[\s._-]+/).filter(Boolean);
-  return (parts.length >= 2 ? parts[0][0] + parts[1][0] : (parts[0] || '?').slice(0, 2)).toUpperCase();
-}
 function accountModelChips(a) {
   const models = S.overview?.models || ['gemini-helium', 'gemini-neon', 'gemini-carbon', 'gemini-auto'];
   const states = a.modelStates || {};
@@ -721,7 +729,7 @@ function renderAccountDrawer() {
         [L('Provider mode', '供應商模式', 'Provider 模式'), badge(a.providerMode === 'robin' ? 'Robin' : a.providerMode === 'web-agent' ? 'Web Agent' : 'Auto', a.providerMode === 'robin' ? 'teal' : 'violet')],
         [t('status'), accountStatus(a)],
         [L('Request routing', '請求路由'), routingLabel],
-        [L('Requests / failures / in flight', '請求／失敗／執行中'), `${a.requests ?? '—'} / ${a.failures ?? '—'} / ${a.inFlight ?? '—'}`],
+        [L('Success / fail / in flight', '成功／失敗／執行中', '成功／失败／执行中'), `${accountOkCount(a) ?? '—'} / ${a.failures ?? '—'} / ${a.inFlight ?? '—'}`],
         [L('Last used', '上次使用'), date(a.lastUsedAt)],
       ]),
       el('div', { id: `drawer-raw-paths-${a.id}` }, accountRawRowIdentities(a))),
@@ -746,7 +754,7 @@ function renderAccountDrawer() {
     el('div', { class: 'drawer-head' },
       el('div', {},
         el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, el('h2', { id: 'drawer-title', style: 'margin:0;font-size:15.5px' }, accountDisplayName(a)), plan && el('span', { class: 'plan-pill', 'data-plan-tier': accountSubscriptionKey(a) }, plan), accountStatus(a)),
-        el('div', { class: 'mono muted', style: 'font-size:11px;margin-top:4px' }, L(`${a.id} · ${a.requests ?? '—'} reqs · ${a.failures ?? '—'} errors · ${a.inFlight ?? '—'} in flight`, `${a.id} · ${a.requests ?? '—'} 請求 · ${a.failures ?? '—'} 錯誤 · ${a.inFlight ?? '—'} 執行中`))),
+        el('div', { class: 'mono muted', style: 'font-size:11px;margin-top:4px' }, L(`${a.id} · ✓ ${accountOkCount(a) ?? '—'} · ✕ ${a.failures ?? '—'} · ${a.inFlight ?? '—'} active`, `${a.id} · ✓ ${accountOkCount(a) ?? '—'} · ✕ ${a.failures ?? '—'} · ${a.inFlight ?? '—'} 執行中`, `${a.id} · ✓ ${accountOkCount(a) ?? '—'} · ✕ ${a.failures ?? '—'} · ${a.inFlight ?? '—'} 执行中`))),
       btn(`✕ ${t('close')}`, () => closeAccountDrawer(true), { id: 'drawer-close', class: 'compact' })),
     drawerBody,
     el('div', { class: 'drawer-foot' },
@@ -1079,38 +1087,9 @@ function accountsPage() {
       el('div', { class: 'command-subbar' },
         el('div', { class: 'command-plan-row' },
           planFilterPills(),
-          btn(L('Group by plan', '按訂閱分組', '按订阅分组'), () => { S.accountGroupByPlan = !S.accountGroupByPlan; savePref('gemini_account_group_plan', String(S.accountGroupByPlan)); hooks.updateContent(); }, { id: 'account-group-toggle', class: `compact group-toggle${S.accountGroupByPlan ? ' active' : ''}`, 'aria-pressed': String(S.accountGroupByPlan) })),
-        el('label', { class: 'command-test-group', for: 'account-test-model' }, L('Model for Test', '測試模型'), select('account-test-model', models.map(m => [m, m]), S.testModel, value => { S.testModel = value; $('accounts-results').replaceChildren(accountResults()); })))),
+          btn(L('Group by plan', '按訂閱分組', '按订阅分组'), () => { S.accountGroupByPlan = !S.accountGroupByPlan; savePref('gemini_account_group_plan', String(S.accountGroupByPlan)); hooks.updateContent(); }, { id: 'account-group-toggle', class: `compact group-toggle${S.accountGroupByPlan ? ' active' : ''}`, 'aria-pressed': String(S.accountGroupByPlan) })))),
     el('div', { id: 'accounts-results' }, accountResults()),
     hooks.bottomDeck()];
-}
-
-function accountCard(a, i) {
-  const model = S.testModel, result = modelTests.get(`${a.id}:${model}`), blocked = a.routingAllowed === false || a.authenticationStatus !== 'signed_in';
-  return el('article', { class: `account-card panel daily-account${S.selectedAccountId === a.id ? ' is-selected' : ''}`, id: `account-card-${a.id}`, tabindex: '-1', 'data-account-card': a.id, style: `--account-stagger:${Math.min(i, 5) * 24}ms`, 'aria-label': accountDisplayName(a) },
-    el('div', { class: 'daily-account-main' },
-      el('div', { class: 'daily-identity' },
-        el('div', { class: 'identity-row' },
-          el('span', { class: 'avatar', 'aria-hidden': true }, accountInitials(a)),
-          el('div', { class: 'identity-copy' },
-            el('button', { type: 'button', class: 'identity-title-btn', 'data-action': 'open-drawer-title', 'data-id': a.id, onClick: () => openAccountDrawer(a.id) }, el('h2', {}, accountDisplayName(a))),
-            el('div', { class: 'daily-identity-meta' }, Number.isSafeInteger(a.routingPriority) && badge(L('Priority #', '順位 #', '优先级 #') + a.routingPriority, 'teal', false, { 'data-order-priority': a.routingPriority }), accountStatusStrip(a), accountNeedsSignIn(a) && el('small', { class: 'identity-flag amber' }, L('Sign-in needed', '需要重新登入')), a.routingAllowed === false && el('small', { class: 'identity-flag muted', 'data-routing-excluded': '' }, L('Not used for requests', '不會用於請求')), accountModelChips(a))))),
-      btn(t(a.enabled ? 'disable' : 'enable'), () => toggleAccount(a), { class: 'enabled-switch', role: 'switch', 'aria-checked': String(a.enabled), 'data-action': 'toggle-account', 'data-id': a.id, 'aria-label': `${t(a.enabled ? 'disable' : 'enable')} ${accountDisplayName(a)}` }),
-      dailyQuota(a),
-      el('div', { class: 'daily-test' },
-        btn(result?.status === 'busy' ? L('Testing…', '測試中…') : 'Test', () => testAccountModel(a, model), { class: 'compact', 'data-action': 'test-model', 'data-id': a.id, 'data-model': model, disabled: blocked || !model || result?.status === 'busy', title: blocked ? L('Sign in to test. Routing exclusions still apply.', '請登入以測試，路由排除仍然適用。') : L('Sends one model request; may use quota.', '發送一次模型請求，可能消耗配額。') }),
-        el('small', { role: 'status', 'data-model-test-result': '', title: result?.error || '' }, result?.status === 'ok' ? 'OK' : result?.status === 'fail' ? L('Failed', '失敗') : L('Uses quota', '消耗配額')))),
-    accountReconnectView(a),
-    accountTermsView(a),
-    btn([el('span', {}, L('More / details', '更多／詳細資料')), el('span', { class: 'drawer-trigger-arrow', 'aria-hidden': 'true' }, '›')], () => openAccountDrawer(a.id), {
-      class: 'account-drawer-trigger',
-      'data-action': 'open-drawer',
-      'data-id': a.id,
-      'aria-haspopup': 'dialog',
-      'aria-controls': 'account-drawer',
-      'aria-expanded': String(S.selectedAccountId === a.id),
-      'aria-label': L('More / details for ', '更多／詳細資料：') + accountDisplayName(a),
-    }));
 }
 
 function accountResults() {
@@ -1155,7 +1134,7 @@ function accountResults() {
               el('span', { class: 'plan-group-avg', hidden: avg === null }, avg !== null ? `${L('Avg', '平均', '平均')} ${num(avg)}%` : ''))),
           el('div', { class: 'plan-group-items' }, items.map(a => accountCard(a, idx++))));
       })
-      : filtered.map((a, i) => accountCard(a, i))));
+      : el('div', { class: 'account-grid' }, filtered.map((a, i) => accountCard(a, i)))));
 }
 
 function toggleAccount(a) {
@@ -1169,15 +1148,6 @@ function toggleAccount(a) {
 function renameAccount(a) { labelDialog(L('Rename account', '重新命名帳戶'), L('The verified email is used automatically. You can set a local display name instead; do not enter secrets.', '預設自動使用已驗證電郵，你亦可改用本地顯示名稱，請勿輸入秘密。'), a.label || '', L('Save label', '儲存標籤'), async label => { await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'PATCH', data: { enabled: Boolean(a.enabled), label } }); await mutationDone(); }); }
 function removeAccount(a) {
   confirmDialog(L('Remove local account secrets?', '移除本機帳戶秘密？'), L('This permanently removes this account from the local gateway. It does NOT revoke access at Google. To revoke provider access, manage your Google account personally. This cannot be undone here.', '這會永久從本機閘道移除此帳戶，但不會撤銷 Google 端存取權。如需撤銷供應商存取權，請自行管理 Google 帳戶。此操作無法在此還原。'), `${accountDisplayName(a)} · ${a.id}`, async () => { await api(`/accounts/${encodeURIComponent(a.id)}`, { method: 'DELETE' }); await mutationDone(L('Local account removed.', '已移除本機帳戶。')); }, L('Remove local account', '移除本機帳戶'), true);
-}
-function accountReconnectView(a) {
-  if (!accountNeedsSignIn(a)) return null;
-  const { addAccount } = hooks;
-  return el('div', { class: 'account-reconnect', 'data-account-reconnect': a.id },
-    el('span', { class: 'account-reconnect-copy' },
-      badge(L('Sign-in needed', '需要重新登入', '需要重新登录'), 'amber'),
-      el('span', {}, L('Google authorization expired or was revoked. Reconnect this account to resume routing.', 'Google 授權已失效或被撤銷，請重新登入此帳戶以恢復路由。', 'Google 授权已失效或被撤销，请重新登录此账号以恢复路由。'))),
-    btn(L('Sign in again', '重新登入', '重新登录'), addAccount, { class: 'compact reconnect-btn', 'data-action': 'reconnect-account', 'data-id': a.id, disabled: Boolean(OAuth.attempt), 'aria-label': `${L('Sign in again', '重新登入', '重新登录')} ${accountDisplayName(a)}` }));
 }
 function accountTermsView(a) {
   const status = a.terms?.status, accepted = status === 'accepted';
@@ -1197,7 +1167,10 @@ function acceptAccountTerms(a) {
 hooks.renderAccountDrawer = renderAccountDrawer;
 hooks.accountModelChips = accountModelChips;
 hooks.poolPulseGrid = poolPulseGrid;
-hooks.reconcileAccountList = () => reconcileAccountList();
+hooks.reconcileAccountList = opts => reconcileAccountList(opts);
+hooks.openAccountDrawer = openAccountDrawer;
+hooks.toggleAccount = toggleAccount;
+hooks.isQuotaRefreshError = isQuotaRefreshError;
 
 export {
   loadOrder, setAccountProviderMode,

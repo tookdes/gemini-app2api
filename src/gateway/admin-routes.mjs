@@ -3,6 +3,7 @@ import { fixedThinkingLevelFor } from "../openai-contract.mjs";
 import { normalizeAdminAccountOrder } from "./routing-policy.mjs";
 import { fault } from "./state.mjs";
 import { json, readJson, only } from "./http-utils.mjs";
+import { buildSanitizedDiagnosticsSnapshot } from "./diagnostics-bundle.mjs";
 
 const sensitiveMethods = new Set(["POST", "PATCH", "DELETE", "PUT"]);
 
@@ -27,6 +28,7 @@ export function createAdminRouteHandler({
   accountOrderView, configuredOrder, routingCapabilities,
   overview,
   execute,
+  liveValidationLocked = false,
   state,
 }) {
   const prefixCacheAdminSnapshot = () => {
@@ -400,7 +402,9 @@ export function createAdminRouteHandler({
       accounts.remove(acc[1]);
       provider.invalidateAccount?.(acc[1]);
       pool.forgetAccount(acc[1]);
+      continuationCache.evictByAccount(acc[1]);
       invalidateProviderSessions();
+      admission.pump();
       auditEvent("account.removed", acc[1]);
       return json(res, { ok: true });
     }
@@ -409,8 +413,8 @@ export function createAdminRouteHandler({
     if (p === "/admin/api/keys" && req.method === "POST") {
       const b = await readJson(req, 4096);
       if (req.aborted || res.destroyed) return;
-      only(b, ["label"]);
-      const key = store.createKey(b.label);
+      only(b, ["label", "allowedAccountIds"]);
+      const key = store.createKey(b.label, { allowedAccountIds: b.allowedAccountIds });
       auditEvent("key.created", key.id);
       return json(res, key, 201);
     }
@@ -424,9 +428,32 @@ export function createAdminRouteHandler({
       return json(res, revealed);
     }
     const key = p.match(/^\/admin\/api\/keys\/([a-zA-Z0-9_-]+)$/);
+    if (key && req.method === "PATCH") {
+      const b = await readJson(req, 4096);
+      if (req.aborted || res.destroyed) return;
+      only(b, ["label", "allowedAccountIds"]);
+      const prevAllowed = store.allowedAccountIdsForOwner(key[1]);
+      const updated = store.updateKey(key[1], b);
+      if (b.allowedAccountIds !== undefined) {
+        const nextAllowed = updated.allowedAccountIds;
+        const narrowed =
+          nextAllowed !== null &&
+          (prevAllowed === null || prevAllowed.some((id) => !nextAllowed.includes(id)));
+        if (narrowed) {
+          continuationCache.evictByOwner(updated.id, (entry) => !pool.accountAllowed(entry.accountId, updated.id));
+          pool.evictDisallowedSessions(updated.id);
+        }
+        admission.pump();
+      }
+      auditEvent("key.updated", updated.id);
+      return json(res, updated);
+    }
     if (key && req.method === "DELETE") {
       store.revokeKey(key[1]);
+      continuationCache.evictByOwner(key[1]);
+      pool.evictDisallowedSessions(key[1]);
       provider.sessions?.clear();
+      admission.pump();
       auditEvent("key.revoked", key[1]);
       return json(res, { ok: true });
     }
@@ -462,6 +489,16 @@ export function createAdminRouteHandler({
     if (p === "/admin/api/settings" && req.method === "PATCH") {
       const body = await readJson(req, 4096);
       if (req.aborted || res.destroyed) return;
+      if (
+        liveValidationLocked &&
+        body &&
+        typeof body === "object" &&
+        (body.quotaFailoverEnabled === true ||
+          body.emptyResponseFailoverEnabled === true ||
+          body.automaticRecoveryEnabled === true)
+      ) {
+        throw fault("LIVE_VALIDATION_LOCKED", 409);
+      }
       const value = store.updateSettings(body);
       syncOutboundUserAgent?.(value.outboundUserAgent);
       admission.reconfigure();
@@ -472,26 +509,7 @@ export function createAdminRouteHandler({
       return json(res, effectiveSettings());
     }
     if (p === "/admin/api/diagnostics" && req.method === "GET") {
-      const o = overview();
-      return json(res, {
-        version: o.version,
-        mode: o.mode,
-        toolProtocol: o.toolProtocol,
-        routingCapabilities,
-        ready: o.ready,
-        uptimeSeconds: o.uptimeSeconds,
-        metrics: o.metrics,
-        prefixCache: o.prefixCache,
-        modelTelemetry: o.modelTelemetry,
-        counts: {
-          accounts: o.accounts.length,
-          sessions: o.sessions.length,
-          keys: o.keyCount,
-          failovers: o.failovers.length,
-        },
-        settings: o.settings,
-        liveVerification: "not_implied_by_health",
-      });
+      return json(res, { ...buildSanitizedDiagnosticsSnapshot(overview()), routingCapabilities });
     }
     if (p === "/admin/api/playground" && req.method === "POST") {
       const b = await readJson(req, store.settings().maxBodyBytes, { budget: bodyBudget });

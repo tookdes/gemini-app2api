@@ -4,15 +4,14 @@
  * rejected. Safe Codex metadata is inert; tools use caller-owned protocol.
  * `native_search` is a documented Gemini-native opt-in, not OpenAI web_search.
  */
-import crypto from 'node:crypto';
 import { TOOL_LIMITS } from '../native-wire/consumer-tool-codec.mjs';
 import { plainObject, protocolError, parseBoundedJson, compileToolPolicy, isCompiledToolPolicy, getCompiledSerializedTools, validateToolCall, flattenMessages, buildToolInstruction } from './tool-protocol.mjs';
-import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits, stripSchemaAnnotations } from './prompt-tool-schema.mjs';
+import { PROMPT_TOOL_LIMITS, MAX_TOOL_CALL_ID_BYTES, normalizeToolCallId, resolvePromptToolLimits, stripSchemaAnnotations } from './prompt-tool-schema.mjs';
 import { normalizeChatResponseFormat, normalizeResponsesText, buildStructuredOutputInstruction } from './gateway/structured-output.mjs';
 import { isSafeWebUrl } from './image-url.mjs';
 import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, normalizeDocumentFile, resolveMaxImages, collectImageInputs } from './image-input.mjs';
-import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools, responsesCallFields } from './responses-tool-namespaces.mjs';
-import { toResponsesUsage } from './openai-usage.mjs';
+import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools } from './responses-tool-namespaces.mjs';
+export { toChatAnnotations, writeChatResponse, writeResponsesResponse } from './openai-response-writers.mjs';
 
 export const CANONICAL_BUILT = Symbol('canonicalBuilt');
 const fail = (code, status = 400, param = null) => { throw protocolError(code, status, param); };
@@ -153,8 +152,28 @@ export function freeTierEffectiveModel(model) {
 // 4=medium (verified across Helium/Neon/Carbon), 2=high (normal-turn default).
 // Robin does not currently expose a synchronous xhigh level (tested values 5-7
 // silently downgrade to 1/low upstream), so xhigh stays on the highest synchronous level (2).
+export const DEFAULT_THINKING_LEVEL = 2;
 export const REASONING_EFFORT_LEVELS = Object.freeze({ none: 0, minimal: 0, low: 1, medium: 4, high: 2, xhigh: 2 });
-function thinkingSettings(body) {
+export function resolveDefaultThinkingLevel(value = process.env.GEMINI_DEFAULT_REASONING_EFFORT, { fallback = DEFAULT_THINKING_LEVEL } = {}) {
+  const safeFallback = isSynchronousThinkingLevel(fallback) ? fallback : DEFAULT_THINKING_LEVEL;
+  if (value === undefined || value === null) return safeFallback;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (!normalized) return safeFallback;
+    if (normalized === 'off') return 0;
+    if (Object.hasOwn(REASONING_EFFORT_LEVELS, normalized)) return REASONING_EFFORT_LEVELS[normalized];
+  }
+  return safeFallback;
+}
+export function resolveDefaultThinkingLevelEnv(env = process.env, explicit = undefined) {
+  if (isSynchronousThinkingLevel(explicit)) return explicit;
+  if (typeof explicit === 'string' && explicit.trim()) {
+    const parsedExplicit = resolveDefaultThinkingLevel(explicit, { fallback: -1 });
+    if (isSynchronousThinkingLevel(parsedExplicit)) return parsedExplicit;
+  }
+  return resolveDefaultThinkingLevel(env?.GEMINI_DEFAULT_REASONING_EFFORT);
+}
+function thinkingSettings(body, { defaultThinkingLevel } = {}) {
   const controls = [];
   for (const effort of [body.reasoning_effort, body.reasoning?.effort]) {
     if (effort === undefined) continue;
@@ -166,7 +185,10 @@ function thinkingSettings(body) {
     controls.push(body.thinking_level);
   }
   if (controls.some(level => level !== controls[0])) fail('CONFLICTING_THINKING_SETTINGS');
-  const level = controls[0] ?? 2;
+  const fallbackLevel = isSynchronousThinkingLevel(defaultThinkingLevel)
+    ? defaultThinkingLevel
+    : resolveDefaultThinkingLevel();
+  const level = controls[0] ?? fallbackLevel;
   if (level === 3) fail('NATIVE_DEEP_THINK_UNSUPPORTED', 422);
   return level;
 }
@@ -338,9 +360,8 @@ function strippedText(value, param = null) {
   if (!value.isWellFormed()) fail('INVALID_TEXT', 400, param);
   return value;
 }
-function id(value) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,256}$/.test(value)) fail('INVALID_TOOL_CALL_ID');
-  return value;
+function id(value, param = null) {
+  return normalizeToolCallId(value, param);
 }
 const MAX_ANNOTATIONS = 64;
 function validateUrlCitation(citation) {
@@ -441,14 +462,19 @@ function requestedModel(body) {
     alias: typeof model === 'string' ? canonicalModel(model) : model,
   };
 }
-function settings(body, { allowAutoModel: _allowAutoModel = false } = {}) {
+function settings(body, { allowAutoModel: _allowAutoModel = false, defaultThinkingLevel } = {}) {
   const { nativeTool, model, alias } = requestedModel(body);
   if (typeof model !== 'string') fail('UNSUPPORTED_MODEL', 400, 'model');
   if (!NATIVE_MODELS.includes(alias)) fail('UNSUPPORTED_MODEL', 400, 'model');
   // A fixed-level model (or Auto smart selection) carries a fixed/absent wire level, so caller
-  // thinking hints are ignored rather than rejected. Native tool modes keep strict validation.
+  // thinking hints are ignored rather than rejected. Native tool modes keep strict validation,
+  // and native_youtube keeps its safe default (high/2) unless the caller specifies a level.
   const fixedLevel = fixedThinkingLevelFor(alias);
-  const thinking = fixedLevel ?? (ignoresThinkingInput(alias, { nativeTool }) ? null : thinkingSettings(body));
+  const thinking = fixedLevel ?? (ignoresThinkingInput(alias, { nativeTool })
+    ? null
+    : thinkingSettings(body, {
+        defaultThinkingLevel: body.native_youtube === true ? DEFAULT_THINKING_LEVEL : defaultThinkingLevel,
+      }));
   if (body.stream !== undefined && typeof body.stream !== 'boolean') fail('INVALID_STREAM', 400, 'stream');
   if (body.native_search !== undefined && typeof body.native_search !== 'boolean' && body.native_search !== 'auto') fail('INVALID_NATIVE_SEARCH', 400, 'native_search');
   if (body.native_youtube !== undefined && typeof body.native_youtube !== 'boolean') fail('INVALID_NATIVE_YOUTUBE', 400, 'native_youtube');
@@ -634,7 +660,7 @@ function validateToolCallExtraContent(extraContent) {
   strippedText(sig, 'messages.tool_calls.extra_content.google.thought_signature');
 }
 
-export function normalizeChatRequest(payload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits = undefined, _imageCache } = {}) {
+export function normalizeChatRequest(payload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits = undefined, defaultThinkingLevel, _imageCache } = {}) {
   const imageLimit = resolveMaxImages(maxImages);
   const resolvedToolLimits = toolLimits === undefined ? undefined : resolvePromptToolLimits(toolLimits);
   const imageCache = _imageCache ?? createValidatedImageCache();
@@ -644,7 +670,7 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   const requested = requestedModel(payload);
   const ignoreEffort = typeof requested.alias === 'string' && ignoresThinkingInput(requested.alias, { nativeTool: requested.nativeTool });
   const compat = compatibility(payload, false, { ignoreEffort });
-  const resolved = settings(payload, { allowAutoModel });
+  const resolved = settings(payload, { allowAutoModel, defaultThinkingLevel });
   const response_format = normalizeChatResponseFormat(payload.response_format);
   if (resolved.native_search && resolved.native_youtube) fail('NATIVE_TOOL_CONFLICT');
   if (resolved.native_search || resolved.native_youtube) {
@@ -732,7 +758,7 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
     }
   }
   const built = buildCanonicalPrompt(body, undefined, imageCache, policy, imageLimit, nativeSearchMaxPromptBytes, resolvedToolLimits); // Validate budgets BEFORE any account reservation.
-  body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum, m) => sum + (typeof m?.content === 'string' ? m.content.length : 0), 0);
+  body[CANONICAL_PROMPT_CHARS] = built.messages.reduce((sum, m) => sum + (typeof m?.content === 'string' ? Buffer.byteLength(m.content, 'utf8') : 0), 0);
   body[CANONICAL_IMAGE_COUNT] = built.images.filter(item => !item.kind || item.kind === 'image').length;
   Object.defineProperty(body, CANONICAL_BUILT, {
     value: Object.freeze({
@@ -754,14 +780,14 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
 // Keeps inert wire metadata consistent across message, reasoning, tool calls, and tool outputs.
 const MAX_REASONING_PARTS = 256;
 const TOOL_IDENTIFIER_RE = /^[A-Za-z0-9_-]{1,64}$/;
-function validateReplayItemId(value) {
+function validateReplayItemId(value, maxBytes = 256) {
   if (value === undefined || value === null) return;
-  if (!validBoundedChars(value, 256, 256) || /[\u0000-\u001f\u007f]/.test(value)) {
+  if (!validBoundedChars(value, maxBytes, maxBytes) || /[\u0000-\u001f\u007f]/.test(value)) {
     fail('INVALID_INPUT_ITEM', 400, 'input.id');
   }
 }
-function validateReplayItemMeta(item, { allowCaller = false, allowAsync = false } = {}) {
-  validateReplayItemId(item.id);
+function validateReplayItemMeta(item, { allowCaller = false, allowAsync = false, maxIdBytes = 256 } = {}) {
+  validateReplayItemId(item.id, maxIdBytes);
   if (item.status !== undefined && item.status !== null && item.status !== 'completed') {
     fail('INVALID_INPUT_STATUS', 400, 'input.status');
   }
@@ -798,7 +824,7 @@ function validateReasoningItem(item) {
   }
 }
 
-export function normalizeResponsesRequest(payload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits = undefined, includePrompts = true } = {}) {
+export function normalizeResponsesRequest(payload, { allowAutoModel = false, maxImages = MAX_IMAGES, nativeSearchMaxPromptBytes, toolLimits = undefined, defaultThinkingLevel, includePrompts = true } = {}) {
   const imageLimit = resolveMaxImages(maxImages);
   const resolvedToolLimits = toolLimits === undefined ? undefined : resolvePromptToolLimits(toolLimits);
   const imageCache = createValidatedImageCache();
@@ -808,7 +834,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
   const requested = requestedModel(payload);
   const ignoreEffort = typeof requested.alias === 'string' && ignoresThinkingInput(requested.alias, { nativeTool: requested.nativeTool });
   const compat = compatibility(payload, true, { ignoreEffort });
-  const resolved = settings(payload, { allowAutoModel });
+  const resolved = settings(payload, { allowAutoModel, defaultThinkingLevel });
   const response_format = normalizeResponsesText(payload.text);
   const messages = [];
   if (payload.instructions !== undefined && payload.instructions !== null) messages.push({ role: 'system', content: text(payload.instructions) });
@@ -861,7 +887,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
       if (item.type === 'function_call') {
         keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'arguments', 'parsed_arguments', 'caller', 'async'], 'input');
         if (item.parsed_arguments !== undefined && item.parsed_arguments !== null) fail('UNSUPPORTED_PARAMETER', 400, 'input.parsed_arguments');
-        validateReplayItemMeta(item, { allowCaller: true, allowAsync: true });
+        validateReplayItemMeta(item, { allowCaller: true, allowAsync: true, maxIdBytes: MAX_TOOL_CALL_ID_BYTES });
         const callId = id(item.call_id);
         if (seenCalls.has(callId)) fail('INVALID_TOOL_CALL');
         const resolvedName = callName(item.name, item.namespace);
@@ -870,7 +896,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
         call = { id: callId, type: 'function', function: { name: resolvedName, arguments: item.arguments } };
       } else {
         keys(item, ['type', 'id', 'status', 'call_id', 'namespace', 'name', 'input', 'caller', 'async'], 'input');
-        validateReplayItemMeta(item, { allowCaller: true, allowAsync: true });
+        validateReplayItemMeta(item, { allowCaller: true, allowAsync: true, maxIdBytes: MAX_TOOL_CALL_ID_BYTES });
         const callId = id(item.call_id);
         if (seenCalls.has(callId)) fail('INVALID_TOOL_CALL');
         const rawInput = text(item.input);
@@ -895,7 +921,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
           : ['type', 'id', 'status', 'call_id', 'output', 'caller'],
         'input',
       );
-      validateReplayItemMeta(item, { allowCaller: true });
+      validateReplayItemMeta(item, { allowCaller: true, maxIdBytes: MAX_TOOL_CALL_ID_BYTES });
       if (isFunctionOutput) {
         if (item.name !== undefined && item.name !== null && (typeof item.name !== 'string' || !TOOL_IDENTIFIER_RE.test(item.name))) {
           fail('INVALID_TOOL_RESULT', 400, 'input.name');
@@ -962,7 +988,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
   if (!hasNormalizedInput) fail('INPUT_REQUIRED', 400, 'input');
   if (messages.length > MAX_MESSAGES) fail('REQUEST_TOO_LARGE', 413, 'input');
   const { include: _include, ...inertCompat } = compat;
-  const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, maxImages: imageLimit, nativeSearchMaxPromptBytes, toolLimits: resolvedToolLimits, _imageCache: imageCache });
+  const body = normalizeChatRequest({ ...resolved, ...inertCompat, ...(response_format ? { response_format } : {}), messages, tools, tool_choice: choice, [RESPONSE_TOOL_IDENTITIES]: identities }, { allowAutoModel, maxImages: imageLimit, nativeSearchMaxPromptBytes, toolLimits: resolvedToolLimits, defaultThinkingLevel, _imageCache: imageCache });
   if (!includePrompts) return { body };
   const projected = collectImageInputs(body.messages, undefined, imageCache, imageLimit).messages;
   return {
@@ -970,84 +996,4 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
     systemPrompt: projected.filter(m => ['system', 'developer'].includes(m.role)).map(m => m.content).join('\n'),
     userPrompt: projected.filter(m => m.role === 'user').map(m => m.content).join('\n'),
   };
-}
-
-const thinkingHeaders = result => ({
-  'X-Thinking-Level': String(result.thinkingLevel ?? ''),
-  ...(result.requestedThinkingLevel === undefined || result.requestedThinkingLevel === null ? {} : {'X-Requested-Thinking-Level': String(result.requestedThinkingLevel)}),
-  ...(result.requestedReasoningEffort === undefined ? {} : {'X-Reasoning-Effort': result.requestedReasoningEffort}),
-  ...(result.ignoredTokenParameters?.length ? { 'X-Gemini-Token-Limit': 'not-enforced', 'X-Gemini-Ignored-Parameters': result.ignoredTokenParameters.join(', ') } : {}),
-});
-const jsonHeaders = result => ({ 'Content-Type': 'application/json', ...thinkingHeaders(result), ...(result.incomplete ? { 'X-Gemini-Incomplete': 'true' } : {}) });
-const streamHeaders = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' };
-const created = result => result.created ?? Math.floor(Date.now() / 1000);
-const unique = prefix => prefix + crypto.randomBytes(12).toString('hex');
-
-export const toChatAnnotations = (annotations = []) => annotations.map(a => ({
-  type: 'url_citation',
-  url_citation: { url: a.url, title: a.title, start_index: a.start_index, end_index: a.end_index },
-}));
-
-/** Completed or explicitly incomplete results; never label partial output completed. */
-export function writeChatResponse(res, result, { stream = false, includeUsage = false } = {}) {
-  const base = { id: result.id, object: stream ? 'chat.completion.chunk' : 'chat.completion', created: created(result), model: result.model, ...(result.requestedReasoningEffort === undefined ? {} : {reasoning_effort:result.requestedReasoningEffort}) };
-  const finish = result.incomplete ? null : result.calls.length ? 'tool_calls' : 'stop';
-  const chatAnnotations = !result.incomplete && Array.isArray(result.annotations) && result.annotations.length ? toChatAnnotations(result.annotations) : null;
-  if (!stream) {
-    const message = { role: 'assistant', content: result.calls.length && !result.content.length ? null : result.content };
-    if (typeof result.reasoning_content === 'string' && result.reasoning_content.length) message.reasoning_content = result.reasoning_content;
-    if (result.calls.length) message.tool_calls = result.calls;
-    if (chatAnnotations) message.annotations = chatAnnotations;
-    res.writeHead(200, jsonHeaders(result));
-    res.end(JSON.stringify({ ...base, ...(result.nativeSearch ? {native_search: result.nativeSearch} : {}), ...(result.nativeYoutube ? {native_youtube: result.nativeYoutube} : {}), ...(result.incomplete ? { status: 'incomplete', incomplete_details: result.incompleteDetails, error: result.outputError } : {}), choices: [{ index: 0, message, finish_reason: finish }], usage: result.usage ?? null }));
-    return;
-  }
-  res.writeHead(200, { ...streamHeaders, ...thinkingHeaders(result) });
-  const send = (delta, finish_reason = null) => res.write('data: ' + JSON.stringify({ ...base, ...(finish_reason && result.nativeSearch ? {native_search: result.nativeSearch} : {}), ...(finish_reason && result.nativeYoutube ? {native_youtube: result.nativeYoutube} : {}), choices: [{ index: 0, delta, finish_reason }], ...(includeUsage ? { usage: null } : {}) }) + '\n\n');
-  send({ role: 'assistant' });
-  if (typeof result.reasoning_content === 'string' && result.reasoning_content.length) send({ reasoning_content: result.reasoning_content });
-  if (result.content) send({ content: result.content });
-  result.calls.forEach((call, index) => send({ tool_calls: [{ index, ...call }] }));
-  if (result.incomplete) { res.end('data: ' + JSON.stringify({ error: result.outputError, incomplete: true }) + '\n\n'); return; }
-  send(chatAnnotations ? { annotations: chatAnnotations } : {}, finish);
-  // Usage is a labelled local estimate when the provider reported none; the caller
-  // request size and the delivered output are the only observables on this path.
-  if (includeUsage) res.write('data: ' + JSON.stringify({ ...base, choices: [], usage: result.usage ?? null }) + '\n\n');
-  res.end('data: [DONE]\n\n');
-}
-
-export function writeResponsesResponse(res, result, { stream = false } = {}) {
-  const output = [];
-  const itemStatus = result.incomplete ? 'incomplete' : 'completed';
-  const annotations = !result.incomplete && Array.isArray(result.annotations) ? result.annotations.map(a => ({ ...a })) : [];
-  if (result.content.length) output.push({ id: unique('msg_'), type: 'message', status: itemStatus, role: 'assistant', content: [{ type: 'output_text', text: result.content, annotations, logprobs: [] }] });
-  for (const call of result.calls) output.push({ id: unique('fc_'), type: 'function_call', status: itemStatus, ...responsesCallFields(call, result) });
-  const response = { id: result.id.startsWith('resp_') ? result.id : 'resp_' + result.id.replace(/^chatcmpl-/, ''), object: 'response', created_at: created(result), status: itemStatus, error: result.outputError ?? null, incomplete_details: result.incompleteDetails ?? null, model: result.model, output, usage: toResponsesUsage(result.usage), parallel_tool_calls: result.parallelToolCalls ?? true, ...(result.nativeSearch ? {native_search: result.nativeSearch} : {}), ...(result.nativeYoutube ? {native_youtube: result.nativeYoutube} : {}), ...(result.requestedReasoningEffort === undefined ? {} : {reasoning:{effort:result.requestedReasoningEffort}}) };
-  if (!stream) { res.writeHead(200, jsonHeaders(result)); res.end(JSON.stringify(response)); return; }
-  res.writeHead(200, { ...streamHeaders, ...thinkingHeaders(result) });
-  let sequence = 0;
-  const send = (type, data) => res.write('event: ' + type + '\ndata: ' + JSON.stringify({ type, sequence_number: sequence++, ...data }) + '\n\n');
-  const initial = { ...response, status: 'in_progress', output: [] };
-  send('response.created', { response: initial });
-  send('response.in_progress', { response: initial });
-  output.forEach((item, output_index) => {
-    const locator = { item_id: item.id, output_index };
-    send('response.output_item.added', { output_index, item: item.type === 'message' ? { ...item, status: 'in_progress', content: [] } : { ...item, status: 'in_progress', arguments: '' } });
-    if (item.type === 'message') {
-      const part = item.content[0], position = { ...locator, content_index: 0 };
-      send('response.content_part.added', { ...position, part: { ...part, text: '', annotations: [] } });
-      send('response.output_text.delta', { ...position, delta: part.text, logprobs: [] });
-      if (!result.incomplete) {
-        part.annotations.forEach((annotation, annotation_index) => send('response.output_text.annotation.added', { ...position, annotation_index, annotation }));
-        send('response.output_text.done', { ...position, text: part.text, logprobs: [] });
-        send('response.content_part.done', { ...position, part });
-      }
-    } else {
-      send('response.function_call_arguments.delta', { ...locator, delta: item.arguments });
-      if (!result.incomplete) send('response.function_call_arguments.done', { ...locator, name: item.name, arguments: item.arguments });
-    }
-    if (!result.incomplete) send('response.output_item.done', { output_index, item });
-  });
-  send(result.incomplete ? 'response.incomplete' : 'response.completed', { response });
-  res.end();
 }

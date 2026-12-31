@@ -10,6 +10,9 @@
 !src/tool-protocol.mjs
 !src/prompt-tool-schema.mjs
 !src/openai-contract.mjs
+!src/openai-response-writers.mjs
+!src/anthropic-contract.mjs
+!src/gemini-api-contract.mjs
 !src/openai-usage.mjs
 !src/responses-tool-namespaces.mjs
 !src/image-input.mjs
@@ -22,7 +25,9 @@
 !src/admin-v2/state.js
 !src/admin-v2/demo.js
 !src/admin-v2/account-privacy.js
+!src/admin-v2/account-cards.js
 !src/admin-v2/accounts.js
+!src/admin-v2/requests.js
 !src/admin-v2/views.js
 !src/admin-v2/app.js
 !src/admin-v2/styles.css

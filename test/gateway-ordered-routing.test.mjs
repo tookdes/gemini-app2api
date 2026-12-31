@@ -642,3 +642,24 @@ test("high-resolution image routing respects confirmed tier under strict order",
   assert.equal((await pool.run(mediaReq, chosen)).accountId, B);
   await assert.rejects(pool.run({ ...mediaReq, preferredAccountId: A }, chosen), { code: "SESSION_ACCOUNT_UNAVAILABLE" });
 });
+
+test("Anthropic and Gemini REST admissions obey strict order and stop on an unavailable primary", async t => {
+  for (const [path, body] of [
+    ["/v1/messages", { model, max_tokens: 256, messages: [{ role: "user", content: "Fixture" }] }],
+    ["/v1beta/models/gemini-neon:generateContent", { contents: [{ role: "user", parts: [{ text: "Fixture" }] }] }],
+  ]) {
+    const f = await fixture({ accountCount: 3, accountOrder: order, queueWaitMs: 0, turns: ["first", "second"] });
+    t.after(f.close);
+    const selected = [];
+    const run = f.app.provider.runTurn.bind(f.app.provider);
+    f.app.provider.runTurn = (account, ...rest) => { selected.push(account); return run(account, ...rest); };
+    const send = () => f.api(path, { method: "POST", body });
+    assert.equal((await send()).status, 200, path);
+    assert.equal((await send()).status, 200, path);
+    assert.deepEqual(selected, [A, A], path);
+    f.store.data.accounts.find(x => x.id === A).status = "auth_error";
+    const rejected = await send();
+    assert.equal(rejected.status, 503, path);
+    assert.deepEqual(selected, [A, A], path);
+  }
+});

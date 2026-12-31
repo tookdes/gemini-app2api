@@ -139,10 +139,10 @@ export class AdmissionQueue {
     return { reservation, queueWaitMs, release };
   }
 
-  #tryDispatch(model, preferredAccountId, accountOnly) {
+  #tryDispatch(model, preferredAccountId, accountOnly, owner) {
     if (this.#closed) return null;
     if (!accountOnly && this.getActive() >= this.getMaxConcurrent()) return null;
-    const reservation = this.tryReserveAccount(model, preferredAccountId);
+    const reservation = this.tryReserveAccount(model, preferredAccountId, owner);
     if (!reservation) return null;
     if (!accountOnly) this.incActive();
     return reservation;
@@ -153,6 +153,7 @@ export class AdmissionQueue {
    * Only called when queueing is enabled (`this.enabled() === true`).
    */
   acquire({
+    owner = undefined,
     model,
     selectionHint = null,
     rawBytes = 0,
@@ -177,12 +178,12 @@ export class AdmissionQueue {
     if (canAttachFollower?.()) {
       return Promise.resolve({ attachedFollower: true, reservation: null, queueWaitMs: 0, release: () => {} });
     }
-    const unavailable = this.getUnavailableError(model, selectionHint);
+    const unavailable = this.getUnavailableError(model, selectionHint, owner);
     if (unavailable) return Promise.reject(unavailable);
     // Drain any already-dispatchable waiters first so newcomers cannot jump ahead
     // of an earlier waiter competing for the exact same freed slot.
     this.pump();
-    const immediate = this.#tryDispatch(model, selectionHint, accountOnly);
+    const immediate = this.#tryDispatch(model, selectionHint, accountOnly, owner);
     if (immediate) {
       return Promise.resolve(this.#createGrant(immediate, 0, accountOnly));
     }
@@ -205,6 +206,7 @@ export class AdmissionQueue {
 
     return new Promise((resolve, reject) => {
       const waiter = {
+        owner,
         model,
         selectionHint,
         accountOnly,
@@ -284,14 +286,14 @@ export class AdmissionQueue {
         waiter.settleReject(fault("REQUEST_CANCELLED", 499), true, false);
         continue;
       }
-      const unavailable = this.getUnavailableError(waiter.model, waiter.selectionHint);
+      const unavailable = this.getUnavailableError(waiter.model, waiter.selectionHint, waiter.owner);
       if (unavailable) {
         waiter.settleReject(unavailable, false, false);
         continue;
       }
       // Continue scanning even when global slots are full: an account-only
       // waiter already owns one and must not deadlock behind a new request.
-      const reservation = this.#tryDispatch(waiter.model, waiter.selectionHint, waiter.accountOnly);
+      const reservation = this.#tryDispatch(waiter.model, waiter.selectionHint, waiter.accountOnly, waiter.owner);
       if (!reservation) {
         // Model-aware non-HoL scan: skip a waiter whose model's accounts are full/paced
         // so a later waiter targeting an idle model can still dispatch immediately.

@@ -4,13 +4,20 @@ import crypto from "node:crypto";
 import * as protocol from "../native-provider.mjs";
 import {
   resolveNativeSearchMaxPromptBytes,
+  resolveDefaultThinkingLevelEnv,
   MODEL_MODES,
   temporaryChatForMode,
 } from "../openai-contract.mjs";
-import { resolvePromptToolLimits } from "../prompt-tool-schema.mjs";
+import { PROMPT_TOOL_LIMITS, resolvePromptToolLimits } from "../prompt-tool-schema.mjs";
 import { Security } from "./security.mjs";
 import { createUpdateChecker } from "./update-check.mjs";
-import { openDirectTurn } from "./native-transport.mjs";
+import {
+  openDirectTurn,
+  DEFAULT_HTTP2_PING_INTERVAL_MS,
+  HTTP2_PING_INTERVAL_ENV,
+  parseHttp2PingIntervalEnv,
+} from "./native-transport.mjs";
+import { resolveMaxRecoveryRetriesEnv } from "./automatic-recovery.mjs";
 import {
   clearRuntimeOutboundUserAgent,
   resolveOutboundUserAgent,
@@ -52,11 +59,17 @@ import {
   applySecurityHeaders,
   validateRequestTarget,
   writeErrorResponse,
+  isAnthropicMessagesPath,
+  writeAnthropicErrorResponse,
+  isGeminiApiPath,
+  writeGeminiErrorResponse,
 } from "./http-utils.mjs";
 import { createChatExecutor } from "./chat-execution.mjs";
 import { createMediaExecutor } from "./media-execution.mjs";
 import { createAdminRouteHandler } from "./admin-routes.mjs";
 import { createOpenAiRouteHandler } from "./openai-routes.mjs";
+import { createAnthropicRouteHandler } from "./anthropic-routes.mjs";
+import { createGeminiRouteHandler } from "./gemini-api-routes.mjs";
 import { createMcpHttpHandler } from "./mcp-http.mjs";
 
 export { parseChatStreamThoughtsEnv, parseProbeHosts, errorPayload };
@@ -82,7 +95,9 @@ const assets = new Map([
   ["/admin/state.js", "state.js"],
   ["/admin/demo.js", "demo.js"],
   ["/admin/account-privacy.js", "account-privacy.js"],
+  ["/admin/account-cards.js", "account-cards.js"],
   ["/admin/accounts.js", "accounts.js"],
+  ["/admin/requests.js", "requests.js"],
   ["/admin/views.js", "views.js"],
   ["/admin/app.js", "app.js"],
   ["/admin/styles.css", "styles.css"],
@@ -104,9 +119,11 @@ export function createGateway({
   pollVideoTurn = defaultPollVideoTurn,
   videoPollIntervalMs,
   allowFailover = true,
-  allowQuotaFailover = false,
-  allowEmptyResponseFailover = false,
-  allowAutomaticRecovery = false,
+  allowQuotaFailover = undefined,
+  allowEmptyResponseFailover = undefined,
+  allowAutomaticRecovery = undefined,
+  defaultReasoningEffort = undefined,
+  maxRecoveryRetries = undefined,
   routingAccountIds = null,
   accountOrder = null,
   probeHosts = null,
@@ -128,12 +145,12 @@ export function createGateway({
   downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
   downgradeBackoffJitter = 0.15,
   nativeSearchMaxPromptBytes = undefined,
-  chatStreamThoughts = false,
+  chatStreamThoughts = undefined,
   prefixCacheLimits = undefined,
   toolLimits = undefined,
 } = {}) {
   if (!store) throw new TypeError("store required");
-  if (typeof chatStreamThoughts !== "boolean") {
+  if (chatStreamThoughts !== undefined && typeof chatStreamThoughts !== "boolean") {
     throw fault("INVALID_CHAT_STREAM_THOUGHTS", 400);
   }
   const effectiveNativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(
@@ -150,6 +167,14 @@ export function createGateway({
     throw fault("INVALID_DOWNGRADE_BACKOFF_RETRIES");
   }
   const hasStoredSetting = (key) => Object.hasOwn(store.data?.settings || {}, key);
+  const startupQuotaFailover = allowQuotaFailover ?? store.quotaFailoverDefault;
+  const startupEmptyResponseFailover = allowEmptyResponseFailover ?? store.emptyResponseFailoverDefault;
+  const startupAutomaticRecovery = allowAutomaticRecovery ?? store.automaticRecoveryDefault;
+  const liveValidationLocked =
+    allowFailover === false &&
+    startupQuotaFailover !== true &&
+    startupEmptyResponseFailover !== true &&
+    startupAutomaticRecovery !== true;
   const configuredOrder = () => {
     const saved = store.data.accountOrder;
     if (saved === undefined) return accountOrder;
@@ -161,6 +186,72 @@ export function createGateway({
   };
   const liveQueueMaxPending = () => (queueMaxPending !== undefined && !hasStoredSetting("queueMaxPending") ? queueMaxPending : store.settings().queueMaxPending);
   const liveDowngradeBackoffRetries = () => (downgradeBackoffRetries !== undefined && !hasStoredSetting("downgradeBackoffRetries") ? downgradeBackoffRetries : store.settings().downgradeBackoffRetries);
+  const liveChatStreamThoughts = () =>
+    hasStoredSetting("chatStreamThoughts")
+      ? store.settings().chatStreamThoughts === true
+      : chatStreamThoughts !== undefined
+        ? chatStreamThoughts === true
+        : store.settings().chatStreamThoughts === true;
+  const liveQuotaFailover = () =>
+    liveValidationLocked
+      ? false
+      : hasStoredSetting("quotaFailoverEnabled")
+        ? store.settings().quotaFailoverEnabled === true
+        : startupQuotaFailover !== undefined
+          ? startupQuotaFailover === true
+          : store.settings().quotaFailoverEnabled === true;
+  const liveEmptyResponseFailover = () =>
+    liveValidationLocked
+      ? false
+      : hasStoredSetting("emptyResponseFailoverEnabled")
+        ? store.settings().emptyResponseFailoverEnabled === true
+        : startupEmptyResponseFailover !== undefined
+          ? startupEmptyResponseFailover === true
+          : store.settings().emptyResponseFailoverEnabled === true;
+  const liveAutomaticRecovery = () =>
+    liveValidationLocked
+      ? false
+      : hasStoredSetting("automaticRecoveryEnabled")
+        ? store.settings().automaticRecoveryEnabled === true
+        : startupAutomaticRecovery !== undefined
+          ? startupAutomaticRecovery === true
+          : store.settings().automaticRecoveryEnabled === true;
+  const liveDefaultThinkingLevel = () => {
+    const storedEffort = hasStoredSetting("defaultReasoningEffort")
+      ? String(store.settings().defaultReasoningEffort || "").trim().toLowerCase()
+      : "";
+    if (storedEffort) return resolveDefaultThinkingLevelEnv(process.env, storedEffort);
+    return resolveDefaultThinkingLevelEnv(process.env, defaultReasoningEffort);
+  };
+  const THINKING_LEVEL_LABELS = Object.freeze({ 0: "none", 1: "low", 2: "high", 4: "medium" });
+  const VALID_EFFORT_LABELS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
+  const liveEffectiveDefaultReasoningEffort = () => {
+    for (const candidate of [
+      hasStoredSetting("defaultReasoningEffort") ? store.settings().defaultReasoningEffort : "",
+      defaultReasoningEffort,
+      process.env.GEMINI_DEFAULT_REASONING_EFFORT,
+    ]) {
+      if (typeof candidate === "string") {
+        const trimmed = candidate.trim().toLowerCase();
+        if (VALID_EFFORT_LABELS.has(trimmed)) return trimmed;
+        if (trimmed === "off") return "none";
+      }
+    }
+    return THINKING_LEVEL_LABELS[liveDefaultThinkingLevel()] || "high";
+  };
+  const liveMaxRecoveryRetries = () => {
+    if (hasStoredSetting("maxRecoveryRetries") && store.settings().maxRecoveryRetries !== null) {
+      return store.settings().maxRecoveryRetries;
+    }
+    return resolveMaxRecoveryRetriesEnv(process.env, maxRecoveryRetries);
+  };
+  const resolvedHttp2PingIntervalMs = (() => {
+    try {
+      return parseHttp2PingIntervalEnv(process.env[HTTP2_PING_INTERVAL_ENV]) ?? DEFAULT_HTTP2_PING_INTERVAL_MS;
+    } catch {
+      return DEFAULT_HTTP2_PING_INTERVAL_MS;
+    }
+  })();
   const normalizedProbeHosts = parseProbeHosts(probeHosts);
   const startedAt = Date.now(),
     requests = [],
@@ -254,9 +345,14 @@ export function createGateway({
   const pool = new AccountPool(accounts, {
     settings: () => store.settings(),
     allowFailover,
-    allowQuotaFailover,
-    allowEmptyResponseFailover,
-    allowAutomaticRecovery,
+    allowQuotaFailover: liveQuotaFailover(),
+    allowEmptyResponseFailover: liveEmptyResponseFailover(),
+    allowAutomaticRecovery: liveAutomaticRecovery(),
+    getAllowQuotaFailover: liveQuotaFailover,
+    getAllowEmptyResponseFailover: liveEmptyResponseFailover,
+    getAllowAutomaticRecovery: liveAutomaticRecovery,
+    maxRecoveryRetries: liveMaxRecoveryRetries(),
+    getMaxRecoveryRetries: liveMaxRecoveryRetries,
     downgradeBackoffRetries: liveDowngradeBackoffRetries(),
     getDowngradeBackoffRetries: liveDowngradeBackoffRetries,
     downgradeBackoffScheduleMs,
@@ -264,6 +360,7 @@ export function createGateway({
     routingAccountIds,
     accountOrder: configuredOrder(),
     isAccountClearing: (id) => activeClearAccounts.has(id),
+    getOwnerAllowedAccountIds: (owner) => store.allowedAccountIdsForOwner(owner),
     onFailover: () => auditEvent("request.failover"),
     onCapacityChange: () => admission?.pump(),
   });
@@ -304,15 +401,18 @@ export function createGateway({
     incActive: acquireTurnSlot,
     decActive: () => releaseTurnSlot({ pump: false }),
     getMaxConcurrent: () => store.settings().maxConcurrent,
-    getUnavailableError: (model, hint) => pool.unavailableError(model, { ...hint, publishedModel: model }),
-    tryReserveAccount: (model, selectionHint) => pool.reserveSlot(model, selectionHint, { publishedModel: model, excludeClearing: protocol.canonicalModel(model) !== "gemini-auto" }),
+    getUnavailableError: (model, hint, owner) => pool.unavailableError(model, { ...hint, owner, publishedModel: model }),
+    tryReserveAccount: (model, selectionHint, owner) => pool.reserveSlot(model, selectionHint, { owner, publishedModel: model, excludeClearing: protocol.canonicalModel(model) !== "gemini-auto" }),
   });
   const quotaRefreshJobs = new QuotaRefreshJobs(accounts, {
     onComplete: job => auditEvent('quota.batch.' + job.status, job.id),
   });
   const configuredAdminOrigin = adminOrigin ? new URL(adminOrigin) : null;
   const security = new Security(store, { secureCookies });
-  const resumption = new RequestResumption({ maxEntries: Math.min(64, store.settings().maxSessions) });
+  const resumption = new RequestResumption({
+    maxEntries: Math.min(64, store.settings().maxSessions),
+    ownerScope: (owner) => [owner, store.allowedAccountIdsForOwner(owner)],
+  });
   const nativeDiagnostic = new NativeDiagnostic(store.directory);
   const uaOwner = Symbol("gateway-ua");
   const syncOutboundUserAgent = (ua) => {
@@ -323,23 +423,47 @@ export function createGateway({
   if (store.settings().outboundUserAgent) {
     syncOutboundUserAgent(store.settings().outboundUserAgent);
   }
-  const effectiveSettings = () => ({
-    ...store.settings(),
-    effectiveOutboundUserAgent: resolveOutboundUserAgent(),
-    queueWaitMs: liveQueueWaitMs(),
-    queueMaxPending: liveQueueMaxPending(),
-    downgradeBackoffRetries: liveDowngradeBackoffRetries(),
-    ...(server.listening
-      ? { port: server.address().port, host: server.address().address }
-      : {}),
-  });
-  const ready = () =>
+  const effectiveSettings = () => {
+    const pcSnap = continuationCache.snapshot({ enabled: store.settings().prefixCacheEnabled === true });
+    const activeToolLimits = effectiveToolLimits ?? PROMPT_TOOL_LIMITS;
+    const rp = pool.routingPolicy();
+    return {
+      ...store.settings(),
+      effectiveOutboundUserAgent: resolveOutboundUserAgent(),
+      effectiveDefaultReasoningEffort: liveEffectiveDefaultReasoningEffort(),
+      effectiveMaxRecoveryRetries: liveMaxRecoveryRetries(),
+      chatStreamThoughts: liveChatStreamThoughts(),
+      quotaFailoverEnabled: liveQuotaFailover(),
+      emptyResponseFailoverEnabled: liveEmptyResponseFailover(),
+      automaticRecoveryEnabled: liveAutomaticRecovery(),
+      liveValidationLocked,
+      queueWaitMs: liveQueueWaitMs(),
+      queueMaxPending: liveQueueMaxPending(),
+      downgradeBackoffRetries: liveDowngradeBackoffRetries(),
+      runtimeFacts: {
+        prefixCacheMaxEntries: pcSnap.maxEntries,
+        prefixCacheMaxPerOwner: pcSnap.maxEntriesPerOwner,
+        prefixCacheIdleTtlMinutes: Math.round((pcSnap.idleTtlMs ?? 3600000) / 60000),
+        prefixCacheMaxAgeMinutes: Math.round((pcSnap.maxAgeMs ?? 10800000) / 60000),
+        maxTools: activeToolLimits.tools,
+        maxToolDeclarationBytes: activeToolLimits.declarationBytes,
+        nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
+        http2PingIntervalMs: resolvedHttp2PingIntervalMs,
+        routingPolicyMode: rp.mode,
+        configuredAccountCount: rp.configuredAccountCount,
+      },
+      ...(server.listening
+        ? { port: server.address().port, host: server.address().address }
+        : {}),
+    };
+  };
+  const ready = (owner) =>
     !closing &&
     !!store.data.profile &&
-    (pool.available().length > 0 ||
-      (admission.enabled() && admission.canAcceptMore(0) && pool.hasEligibleAccount("gemini-neon")));
-  const availability = () => {
-    const eligible = pool.available("gemini-neon");
+    (pool.available("gemini-neon", { owner }).length > 0 ||
+      (admission.enabled() && admission.canAcceptMore(0) && pool.hasEligibleAccount("gemini-neon", { owner })));
+  const availability = (owner) => {
+    const eligible = pool.available("gemini-neon", { owner });
     const verified = eligible.filter(
       (a) => a.modelStates?.["gemini-neon"]?.state === "verified",
     ).length;
@@ -389,7 +513,7 @@ export function createGateway({
       toolProtocol: "prompt",
       routingCapabilities,
       ...recoveryFlags(),
-      requestResumption: { enabled: allowAutomaticRecovery, ...resumption.snapshot() },
+      requestResumption: { enabled: pool.allowAutomaticRecovery, ...resumption.snapshot() },
       trafficShaping: {
         queueEnabled: admission.enabled(),
         downgradeBackoffRetries: pool.downgradeBackoffRetries,
@@ -431,7 +555,8 @@ export function createGateway({
   };
   const { execute, normalizeGatewayBody, assertPromptByteLimit } = createChatExecutor({
     ...sharedCtx, nativeDiagnostic, effectiveNativeSearchMaxPromptBytes,
-    effectiveToolLimits, chatStreamThoughts, keepaliveHeadersDelayMs, liveQueueWaitMs,
+    effectiveToolLimits, getDefaultThinkingLevel: liveDefaultThinkingLevel,
+    getChatStreamThoughts: liveChatStreamThoughts, keepaliveHeadersDelayMs, liveQueueWaitMs,
   });
   const { executeImageGeneration, executeMusicGeneration, executeVideoGeneration } = createMediaExecutor({
     ...sharedCtx, openTurn, uploadImages, downloadGeneratedImage, downloadGeneratedMusic,
@@ -441,14 +566,25 @@ export function createGateway({
   const handleAdminRoute = createAdminRouteHandler({
     ...sharedCtx, quotaRefreshJobs, checkUpdates, listAllConversations, clearAllConversations,
     auditEvent, invalidateProviderSessions, syncOutboundUserAgent, effectiveSettings, overview, execute, accountOrderView, configuredOrder, routingCapabilities,
+    liveValidationLocked,
   });
   const handleOpenAiRoute = createOpenAiRouteHandler({
-    ...sharedCtx, resumption, allowAutomaticRecovery, assertPromptByteLimit,
+    ...sharedCtx, resumption, getAllowAutomaticRecovery: liveAutomaticRecovery, assertPromptByteLimit,
     normalizeGatewayBody, execute, executeImageGeneration, executeMusicGeneration,
     executeVideoGeneration,
   });
+  const handleAnthropicRoute = createAnthropicRouteHandler({
+    ...sharedCtx, resumption, getAllowAutomaticRecovery: liveAutomaticRecovery, assertPromptByteLimit,
+    normalizeGatewayBody, execute,
+  });
+  const handleGeminiRoute = createGeminiRouteHandler({
+    ...sharedCtx, resumption, getAllowAutomaticRecovery: liveAutomaticRecovery, assertPromptByteLimit,
+    normalizeGatewayBody, execute,
+  });
   const handleMcpHttp = createMcpHttpHandler({
-    ...sharedCtx, overview, packageVersion: PACKAGE_VERSION, execute,
+    ...sharedCtx, overview,
+    quotaSummaryContext: (owner) => ({ version: PACKAGE_VERSION, ready: ready(owner), availability: availability(owner) }),
+    packageVersion: PACKAGE_VERSION, execute,
     executeImageGeneration, executeMusicGeneration, executeVideoGeneration,
   });
   const server = http.createServer(async (req, res) => {
@@ -522,6 +658,12 @@ export function createGateway({
       if (p.startsWith("/admin/api/")) {
         return await handleAdminRoute(req, res, { p, adminAllowedOrigins, isAdminHost, bodyBudget });
       }
+      if (p === "/v1beta/models" || p.startsWith("/v1beta/models/")) {
+        return await handleGeminiRoute(req, res, { p, url, bodyBudget });
+      }
+      if (p === "/v1/messages" || p.startsWith("/v1/messages/")) {
+        return await handleAnthropicRoute(req, res, { p, url, bodyBudget });
+      }
       if (p.startsWith("/v1/")) {
         return await handleOpenAiRoute(req, res, { p, url, bodyBudget });
       }
@@ -530,7 +672,9 @@ export function createGateway({
       }
       throw fault("ENDPOINT_NOT_FOUND", 404);
     } catch (error) {
-      writeErrorResponse(res, error);
+      if (isGeminiApiPath(req.url)) writeGeminiErrorResponse(res, error);
+      else if (isAnthropicMessagesPath(req.url)) writeAnthropicErrorResponse(res, error);
+      else writeErrorResponse(res, error);
     } finally {
       bodyBudget.release();
     }

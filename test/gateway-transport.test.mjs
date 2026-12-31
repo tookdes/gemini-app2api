@@ -434,11 +434,14 @@ test("native HTTP/2 transport sends periodic PING keepalive frames during silent
   server.on("stream", (stream) => {
     stream.resume();
     stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
-    setTimeout(() => {
+    const waitForPings = () => {
+      if (stream.destroyed) return;
+      if (pingsReceived < 2) return setTimeout(waitForPings, 10);
       stream.write(frameGrpcMessage(m(1003, m(1, Buffer.concat([m(1, m(2, m(1, Buffer.from("Alive")))), v(9, 1), m(30, Buffer.from("Used 4 Neon High model")), v(41, 3), v(42, 2)])))));
       stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
       stream.end();
-    }, 95);
+    };
+    setTimeout(waitForPings, 60);
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => new Promise((r) => server.close(r)));

@@ -7,7 +7,7 @@ import { createGeminiStreamHandler, resolvePiPrefixCache, resolvePiStreamThought
 import { FREE_TIER_MODELS, MODEL_SPECS } from '../../src/openai-contract.mjs';
 import { fetchGoogleUsageInfo as defaultFetchGoogleUsageInfo } from '../../src/gateway/quota-transport.mjs';
 import { fetchGoogleHistory as dfltHistoryRead, fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
-import { decodeUsageInfo as defaultDecodeUsageInfo, sortQuotaUsageRows } from '../../src/gateway/quota.mjs';
+import { decodeUsageInfo as defaultDecodeUsageInfo, formatQuotaAuthRejectedGuidance, formatQuotaResetDisplay, sortQuotaUsageRows } from '../../src/gateway/quota.mjs';
 import { decodeSubscription as defaultDecodeSubscription, isModelExcludedForTier } from '../../src/gateway/subscription.mjs';
 import {
   clearAllNativeConversations as defaultClearAllNativeConversations,
@@ -89,7 +89,14 @@ const deliverNotice = (ctx, msg, level = 'info', { stderr } = {}) => {
   try { stderr.write(msg + '\n'); return true; } catch { return false; }
 };
 
-export function formatQuotaDisplay(usageInfo, subscriptionInfo) {
+export function formatQuotaLookupError(err, loginCommand = '/login gemini-app') {
+  if (err?.code === 'QUOTA_AUTH_REJECTED') {
+    return formatQuotaAuthRejectedGuidance(loginCommand);
+  }
+  return `Failed to fetch Gemini quota: ${err instanceof Error ? err.message : String(err)}`;
+}
+
+export function formatQuotaDisplay(usageInfo, subscriptionInfo, { nowMs = Date.now() } = {}) {
   const tier = subscriptionInfo?.tier;
   const label = tier && tier !== 'unknown' ? SUBSCRIPTION_LABELS[tier] || tier : null;
   const header = label
@@ -102,13 +109,12 @@ export function formatQuotaDisplay(usageInfo, subscriptionInfo) {
     return header ? `${header}\n${emptyMsg}` : emptyMsg;
   }
   const lines = sortQuotaUsageRows(usageInfo.usageRows).map((row) => {
+    const reset = formatQuotaResetDisplay(row.providerTimestamp, nowMs);
     if (row.providerPercent === null || !Number.isFinite(row.providerPercent)) {
-      const reset = row.providerTimestamp ? ` (resets: ${row.providerTimestamp})` : '';
       return `• ${row.label || 'Usage'}: N/A${reset}`;
     }
     const used = Math.round(row.providerPercent);
     const remaining = Math.max(0, Math.min(100, 100 - used));
-    const reset = row.providerTimestamp ? ` (resets: ${row.providerTimestamp})` : '';
     return `• ${row.label || 'Usage'}: ${remaining}% remaining (${used}% used)${reset}`;
   });
   const body = `Gemini Quota:\n${lines.join('\n')}`;
@@ -404,7 +410,7 @@ export function registerGeminiAppExtension(pi, dependencies = {}) {
         const formatted = formatQuotaDisplay(decoded, subscription);
         ctx.ui?.notify?.(formatted, 'info');
       } catch (err) {
-        ctx.ui?.notify?.(`Failed to fetch Gemini quota: ${err.message}`, 'error');
+        ctx.ui?.notify?.(formatQuotaLookupError(err, '/login gemini-app'), 'error');
       }
     },
   });

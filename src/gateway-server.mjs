@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /** Product entry. Does not import the legacy server, IPC bridge or account store. */
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   StateStore,
   validateSettings,
@@ -10,6 +12,9 @@ import {
   parseQueueWaitMsEnv,
   parseQueueMaxPendingEnv,
   parseDowngradeBackoffRetriesEnv,
+  parseQuotaFailoverEnv,
+  parseEmptyResponseFailoverEnv,
+  parseAutomaticRecoveryEnv,
   fault,
 } from "./gateway/state.mjs";
 import { createGateway, parseProbeHosts, parseChatStreamThoughtsEnv } from "./gateway/app.mjs";
@@ -18,7 +23,7 @@ import { resolvePromptToolLimitsEnv } from "./prompt-tool-schema.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
 import { parseRoutingAccountIds, parseAccountOrder } from './gateway/routing-policy.mjs';
 import { HTTP2_PING_INTERVAL_ENV, parseHttp2PingIntervalEnv } from './gateway/native-transport.mjs';
-import { resolvePrefixCacheLimitsEnv } from './gateway/continuation-cache.mjs';
+import { resolvePrefixCacheLimitsEnv, resolvePrefixCacheTtlEnv } from './gateway/continuation-cache.mjs';
 
 async function closeBounded(instance, timeoutMs = 7000) {
   if (!instance) return { ok: true, timedOut: false };
@@ -44,9 +49,10 @@ async function closeBounded(instance, timeoutMs = 7000) {
   }
 }
 
+export async function startGatewayServer({ allowCwdDotenv = true } = {}) {
 let store, app;
 try {
-  loadLocalEnvironment();
+  loadLocalEnvironment({ allowCwdDotenv });
   const nativeYoutubeDefault = parseNativeYoutubeEnv(process.env.GATEWAY_NATIVE_YOUTUBE);
   const prefixCacheDefault = parsePrefixCacheEnv(process.env.GATEWAY_PREFIX_CACHE);
   const accountOrder = parseAccountOrder(process.env.GATEWAY_ACCOUNT_ORDER);
@@ -54,6 +60,10 @@ try {
   const queueWaitMsDefault = parseQueueWaitMsEnv(process.env.GATEWAY_QUEUE_WAIT_MS);
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
+  const quotaFailoverDefault = parseQuotaFailoverEnv(process.env.GATEWAY_QUOTA_FAILOVER);
+  const emptyResponseFailoverDefault = parseEmptyResponseFailoverEnv(process.env.GATEWAY_EMPTY_RESPONSE_FAILOVER);
+  const automaticRecoveryDefault = parseAutomaticRecoveryEnv(process.env.GATEWAY_AUTOMATIC_RECOVERY);
+  const chatStreamThoughtsDefault = parseChatStreamThoughtsEnv(process.env.GATEWAY_CHAT_STREAM_THOUGHTS);
   const nativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES);
   const toolLimits = resolvePromptToolLimitsEnv(process.env);
   store = new StateStore({
@@ -63,6 +73,10 @@ try {
     queueWaitMsDefault,
     queueMaxPendingDefault,
     downgradeBackoffRetriesDefault,
+    chatStreamThoughtsDefault,
+    quotaFailoverDefault,
+    emptyResponseFailoverDefault,
+    automaticRecoveryDefault,
     createIfMissing: false,
   });
   store.lock();
@@ -123,16 +137,12 @@ try {
     throw fault("EXPLICIT_REMOTE_CONFIGURATION_REQUIRED");
   const routingAccountIds = parseRoutingAccountIds(process.env.GATEWAY_ROUTING_ACCOUNT_IDS);
   const probeHosts = parseProbeHosts(process.env.GATEWAY_ALLOWED_PROBE_HOSTS);
-  const quotaFailover = process.env.GATEWAY_QUOTA_FAILOVER;
-  if (quotaFailover !== undefined && !["0", "1"].includes(quotaFailover)) throw fault("INVALID_QUOTA_FAILOVER");
-  const emptyFailover = process.env.GATEWAY_EMPTY_RESPONSE_FAILOVER;
-  if (emptyFailover !== undefined && !["0", "1"].includes(emptyFailover)) throw fault("INVALID_EMPTY_RESPONSE_FAILOVER");
-  const automaticRecovery = process.env.GATEWAY_AUTOMATIC_RECOVERY;
-  if (automaticRecovery !== undefined && !['0', '1'].includes(automaticRecovery)) throw fault('INVALID_AUTOMATIC_RECOVERY');
-  const chatStreamThoughts = parseChatStreamThoughtsEnv(process.env.GATEWAY_CHAT_STREAM_THOUGHTS);
   // Fail fast on invalid HTTP/2 keepalive or prefix-cache capacity overrides.
   parseHttp2PingIntervalEnv(process.env[HTTP2_PING_INTERVAL_ENV]);
-  const prefixCacheLimits = resolvePrefixCacheLimitsEnv(process.env);
+  const prefixCacheLimits = {
+    ...resolvePrefixCacheLimitsEnv(process.env),
+    ...resolvePrefixCacheTtlEnv(process.env),
+  };
   store.ensureInitialized();
   app = createGateway({
     store,
@@ -140,16 +150,16 @@ try {
     adminOrigin: adminOrigin?.origin,
     secureCookies: (adminOrigin?.origin ?? publicOrigin)?.startsWith("https:") ?? false,
     allowFailover: process.env.GATEWAY_LIVE_VALIDATION !== "1",
-    allowQuotaFailover: quotaFailover === "1",
-    allowEmptyResponseFailover: emptyFailover === "1",
-    allowAutomaticRecovery: automaticRecovery === '1',
+    allowQuotaFailover: quotaFailoverDefault,
+    allowEmptyResponseFailover: emptyResponseFailoverDefault,
+    allowAutomaticRecovery: automaticRecoveryDefault,
     routingAccountIds,
     accountOrder,
     probeHosts,
     callbackPort,
     callbackHost,
     nativeSearchMaxPromptBytes,
-    chatStreamThoughts,
+    chatStreamThoughts: chatStreamThoughtsDefault,
     prefixCacheLimits,
     toolLimits,
   });
@@ -233,4 +243,19 @@ try {
     );
   } catch {}
   process.exit(1);
+}
+}
+
+const isDirectEntry =
+  Boolean(process.argv[1]) &&
+  (() => {
+    try {
+      return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    } catch {
+      return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+    }
+  })();
+
+if (isDirectEntry) {
+  await startGatewayServer({ allowCwdDotenv: true });
 }

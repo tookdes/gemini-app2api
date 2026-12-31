@@ -3,12 +3,11 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { isValidOutboundUserAgent } from "./outbound-proxy.mjs";
 
 // Default desktop OAuth 2.0 loopback client configuration for out-of-the-box sign-in.
 // Fill in clientId, clientSecret, and scopes below before publishing.
 import { DEFAULT_OAUTH_PROFILE, fault } from './oauth-client-defaults.mjs';
-import { normalizeAdminAccountOrder } from './routing-policy.mjs';
+import { normalizeAdminAccountOrder, normalizeRoutingAccountIds } from './routing-policy.mjs';
 export { DEFAULT_OAUTH_PROFILE, fault };
 function normalizeOAuthProfile(input) {
   const p = (Array.isArray(input) ? input : [input]).find(
@@ -56,139 +55,34 @@ function resolveDefaultOAuthProfile(candidate = DEFAULT_OAUTH_PROFILE) {
 }
 // Retired compaction fields may remain in an existing state file, but are never
 // exposed or applied. Do not rewrite operator state merely to upgrade runtime.
-const LEGACY_DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
-function currentStoredSettings(input) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw fault('INVALID_SETTINGS');
-  const { contextCompaction: _retiredEnabled, compactionThresholdBytes: _retiredThreshold, ...current } = input;
-  if (current.maxBodyBytes === LEGACY_DEFAULT_MAX_BODY_BYTES) current.maxBodyBytes = defaults.maxBodyBytes;
-  return current;
-}
-export const defaults = Object.freeze({
-  host: "127.0.0.1",
-  port: 18989,
-  timeoutMs: 180000,
-  maxConcurrent: 8,
-  maxBodyBytes: 128 * 1024 * 1024,
-  maxPromptBytes: 0,
-  maxRequestImages: 24,
-  continuation: false,
-  allowRemoteImages: false,
-  mcpEnabled: true,
-  nativeYoutubeEnabled: false,
-  prefixCacheEnabled: false,
-  autoDeleteConversations: false,
-  queueWaitMs: 0,
-  queueMaxPending: 16,
-  downgradeBackoffRetries: 0,
-  sessionTtlMs: 3600000,
-  maxSessions: 256,
-  outboundUserAgent: "",
-});
-export function parseNativeYoutubeEnv(raw) {
-  if (raw === undefined || raw === "") return undefined;
-  if (raw === "1") return true;
-  if (raw === "0") return false;
-  throw fault("INVALID_NATIVE_YOUTUBE");
-}
-export function parsePrefixCacheEnv(raw) {
-  if (raw === undefined || raw === "") return undefined;
-  if (raw === "1") return true;
-  if (raw === "0") return false;
-  throw fault("INVALID_PREFIX_CACHE");
-}
-export function parseAutoDeleteConversationsEnv(raw) {
-  if (raw === undefined || raw === "") return undefined;
-  const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (normalized === "1" || normalized === "true") return true;
-  if (normalized === "0" || normalized === "false") return false;
-  throw fault("INVALID_AUTO_DELETE_CONVERSATIONS");
-}
-function parseStrictIntEnv(raw, code) {
-  if (raw === undefined || raw === "") return undefined;
-  if (!/^\d+$/.test(raw)) throw fault(code);
-  const n = Number(raw);
-  if (!Number.isSafeInteger(n)) throw fault(code);
-  return n;
-}
-export function parseQueueWaitMsEnv(raw) {
-  const n = parseStrictIntEnv(raw, "INVALID_QUEUE_WAIT_MS");
-  if (n === undefined) return undefined;
-  if (n !== 0 && (n < 100 || n > 90000)) throw fault("INVALID_QUEUE_WAIT_MS");
-  return n;
-}
-export function parseQueueMaxPendingEnv(raw) {
-  const n = parseStrictIntEnv(raw, "INVALID_QUEUE_MAX_PENDING");
-  if (n === undefined) return undefined;
-  if (n < 1 || n > 32) throw fault("INVALID_QUEUE_MAX_PENDING");
-  return n;
-}
-export function parseDowngradeBackoffRetriesEnv(raw) {
-  const n = parseStrictIntEnv(raw, "INVALID_DOWNGRADE_BACKOFF_RETRIES");
-  if (n === undefined) return undefined;
-  if (n < 0 || n > 2) throw fault("INVALID_DOWNGRADE_BACKOFF_RETRIES");
-  return n;
-}
-export function validateSettings(input, { partial = false } = {}) {
-  if (!input || typeof input !== "object" || Array.isArray(input))
-    throw fault("INVALID_SETTINGS");
-  const allowed = partial
-    ? [
-        "timeoutMs",
-        "maxConcurrent",
-        "continuation",
-        "allowRemoteImages",
-        "mcpEnabled",
-        "nativeYoutubeEnabled",
-        "prefixCacheEnabled",
-        "autoDeleteConversations",
-        "queueWaitMs",
-        "queueMaxPending",
-        "downgradeBackoffRetries",
-        "sessionTtlMs",
-        "maxSessions",
-        "maxPromptBytes",
-        "maxRequestImages",
-        "outboundUserAgent",
-      ]
-    : Object.keys(defaults);
-  if (Object.keys(input).some((k) => !allowed.includes(k)))
-    throw fault("UNSUPPORTED_SETTING");
-  const ranges = {
-    port: [0, 65535],
-    timeoutMs: [1000, 600000],
-    maxConcurrent: [1, 64],
-    maxBodyBytes: [1024, 256 * 1024 * 1024],
-    maxPromptBytes: [0, 16 * 1024 * 1024],
-    maxRequestImages: [0, 256],
-    queueMaxPending: [1, 32],
-    downgradeBackoffRetries: [0, 2],
-    sessionTtlMs: [1000, 86400000],
-    maxSessions: [1, 4096],
-  };
-  for (const [k, v] of Object.entries(input)) {
-    if (k === "host") {
-      if (
-        typeof v !== "string" ||
-        !["127.0.0.1", "0.0.0.0", "::1", "::"].includes(v)
-      )
-        throw fault("INVALID_BIND_HOST");
-    } else if (k === "continuation") {
-      if (typeof v !== "boolean") throw fault("INVALID_SETTINGS");
-      if (v) throw fault("UNSUPPORTED_CONTINUATION");
-    } else if (k === "allowRemoteImages" || k === "mcpEnabled" || k === "nativeYoutubeEnabled" || k === "prefixCacheEnabled" || k === "autoDeleteConversations") {
-      if (typeof v !== "boolean") throw fault("INVALID_SETTINGS");
-    } else if (k === "queueWaitMs") {
-      if (!Number.isSafeInteger(v) || (v !== 0 && (v < 100 || v > 90000)))
-        throw fault("INVALID_SETTINGS");
-    } else if (k === "outboundUserAgent") {
-      if (typeof v !== "string") throw fault("INVALID_SETTINGS");
-      const trimmed = v.trim();
-      if (trimmed && !isValidOutboundUserAgent(trimmed)) throw fault("INVALID_SETTINGS");
-    } else if (!Number.isSafeInteger(v) || v < ranges[k][0] || v > ranges[k][1])
-      throw fault("INVALID_SETTINGS");
-  }
-  return input;
-}
+import {
+  defaults,
+  RUNTIME_SETTING_DEFAULTS,
+  currentStoredSettings,
+  parseNativeYoutubeEnv,
+  parsePrefixCacheEnv,
+  parseAutoDeleteConversationsEnv,
+  parseQuotaFailoverEnv,
+  parseEmptyResponseFailoverEnv,
+  parseAutomaticRecoveryEnv,
+  parseQueueWaitMsEnv,
+  parseQueueMaxPendingEnv,
+  parseDowngradeBackoffRetriesEnv,
+  validateSettings,
+} from "./settings-schema.mjs";
+export {
+  defaults,
+  parseNativeYoutubeEnv,
+  parsePrefixCacheEnv,
+  parseAutoDeleteConversationsEnv,
+  parseQuotaFailoverEnv,
+  parseEmptyResponseFailoverEnv,
+  parseAutomaticRecoveryEnv,
+  parseQueueWaitMsEnv,
+  parseQueueMaxPendingEnv,
+  parseDowngradeBackoffRetriesEnv,
+  validateSettings,
+};
 function passwordRecord(password) {
   if (
     typeof password !== "string" ||
@@ -200,6 +94,21 @@ function passwordRecord(password) {
   return { salt, hash: crypto.scryptSync(password, salt, 64).toString("hex") };
 }
 const digest = (s) => crypto.createHash("sha256").update(s).digest("hex");
+const SCOPED_KEY_HASH_PREFIX = "scoped:";
+const stripScopedKeyHash = (h) =>
+  typeof h === "string" && h.startsWith(SCOPED_KEY_HASH_PREFIX)
+    ? h.slice(SCOPED_KEY_HASH_PREFIX.length)
+    : h;
+const storedKeyHash = (rawHash, allowedAccountIds) => {
+  const base = stripScopedKeyHash(rawHash);
+  return allowedAccountIds !== null ? SCOPED_KEY_HASH_PREFIX + base : base;
+};
+const normalizeKeyLabel = (label) => {
+  if (typeof label !== "string" || !label.trim() || label.length > 80)
+    throw fault("INVALID_KEY_LABEL");
+  return label.trim();
+};
+const canonicalAccountIds = (ids) => (ids === null ? null : [...ids].sort());
 const equal = (a, b) =>
   typeof a === "string" &&
   typeof b === "string" &&
@@ -412,7 +321,7 @@ function isLiveLegacyPidOwner(pid, stat, file) {
       return cmdline
         .split("\0")
         .filter(Boolean)
-        .some((arg) => /(?:^|\/)gemini-gateway$|gateway-server\.mjs/.test(arg));
+        .some((arg) => /(?:^|\/)(?:gemini-gateway|gemini-app2api)$|gateway-server\.mjs/.test(arg));
     } catch (error) {
       if (error?.code === "ENOENT" || error?.code === "ESRCH") return false;
       return true;
@@ -451,7 +360,7 @@ function isLiveLegacyPidOwner(pid, stat, file) {
     ) {
       return false;
     }
-    return /(?:^|\/)gemini-gateway\b|gateway-server\.mjs/.test(command);
+    return /(?:^|[\s/])(?:gemini-gateway|gemini-app2api)(?:\s|$)|gateway-server\.mjs/.test(command);
   }
   return true;
 }
@@ -511,6 +420,10 @@ export class StateStore {
     queueWaitMsDefault = undefined,
     queueMaxPendingDefault = undefined,
     downgradeBackoffRetriesDefault = undefined,
+    chatStreamThoughtsDefault = undefined,
+    quotaFailoverDefault = undefined,
+    emptyResponseFailoverDefault = undefined,
+    automaticRecoveryDefault = undefined,
     createIfMissing = true,
     flockHelper = null,
   } = {}) {
@@ -532,12 +445,28 @@ export class StateStore {
     if (downgradeBackoffRetriesDefault !== undefined && (!Number.isSafeInteger(downgradeBackoffRetriesDefault) || downgradeBackoffRetriesDefault < 0 || downgradeBackoffRetriesDefault > 2)) {
       throw fault("INVALID_DOWNGRADE_BACKOFF_RETRIES");
     }
+    if (chatStreamThoughtsDefault !== undefined && typeof chatStreamThoughtsDefault !== "boolean") {
+      throw fault("INVALID_CHAT_STREAM_THOUGHTS");
+    }
+    if (quotaFailoverDefault !== undefined && typeof quotaFailoverDefault !== "boolean") {
+      throw fault("INVALID_QUOTA_FAILOVER");
+    }
+    if (emptyResponseFailoverDefault !== undefined && typeof emptyResponseFailoverDefault !== "boolean") {
+      throw fault("INVALID_EMPTY_RESPONSE_FAILOVER");
+    }
+    if (automaticRecoveryDefault !== undefined && typeof automaticRecoveryDefault !== "boolean") {
+      throw fault("INVALID_AUTOMATIC_RECOVERY");
+    }
     this.nativeYoutubeDefault = nativeYoutubeDefault;
     this.prefixCacheDefault = prefixCacheDefault;
     this.autoDeleteConversationsDefault = autoDeleteConversationsDefault;
     this.queueWaitMsDefault = queueWaitMsDefault;
     this.queueMaxPendingDefault = queueMaxPendingDefault;
     this.downgradeBackoffRetriesDefault = downgradeBackoffRetriesDefault;
+    this.chatStreamThoughtsDefault = chatStreamThoughtsDefault;
+    this.quotaFailoverDefault = quotaFailoverDefault;
+    this.emptyResponseFailoverDefault = emptyResponseFailoverDefault;
+    this.automaticRecoveryDefault = automaticRecoveryDefault;
     const fallbackProfile = resolveDefaultOAuthProfile(defaultProfile);
     this._fallbackProfile = fallbackProfile;
     this.directory = path.resolve(directory);
@@ -627,6 +556,15 @@ export class StateStore {
       (loaded.admin !== null && (!loaded.admin?.hash || !loaded.admin?.salt))
     )
       throw fault("INVALID_STATE", 503);
+    try {
+      for (const k of loaded.keys) {
+        const ids = normalizeRoutingAccountIds(k?.allowedAccountIds);
+        if (ids !== null) k.allowedAccountIds = canonicalAccountIds(ids);
+        if (typeof k?.hash === "string") k.hash = storedKeyHash(k.hash, ids);
+      }
+    } catch {
+      throw fault("INVALID_STATE", 503);
+    }
     validateSettings(currentStoredSettings(loaded.settings));
     if (Object.hasOwn(loaded, "accountOrder"))
       loaded.accountOrder = normalizeAdminAccountOrder(loaded.accountOrder);
@@ -904,12 +842,17 @@ export class StateStore {
   settings() {
     const mergedDefaults = {
       ...defaults,
+      ...RUNTIME_SETTING_DEFAULTS,
       ...(this.nativeYoutubeDefault !== undefined ? { nativeYoutubeEnabled: this.nativeYoutubeDefault } : {}),
       ...(this.prefixCacheDefault !== undefined ? { prefixCacheEnabled: this.prefixCacheDefault } : {}),
       ...(this.autoDeleteConversationsDefault !== undefined ? { autoDeleteConversations: this.autoDeleteConversationsDefault } : {}),
       ...(this.queueWaitMsDefault !== undefined ? { queueWaitMs: this.queueWaitMsDefault } : {}),
       ...(this.queueMaxPendingDefault !== undefined ? { queueMaxPending: this.queueMaxPendingDefault } : {}),
       ...(this.downgradeBackoffRetriesDefault !== undefined ? { downgradeBackoffRetries: this.downgradeBackoffRetriesDefault } : {}),
+      ...(this.chatStreamThoughtsDefault !== undefined ? { chatStreamThoughts: this.chatStreamThoughtsDefault } : {}),
+      ...(this.quotaFailoverDefault !== undefined ? { quotaFailoverEnabled: this.quotaFailoverDefault } : {}),
+      ...(this.emptyResponseFailoverDefault !== undefined ? { emptyResponseFailoverEnabled: this.emptyResponseFailoverDefault } : {}),
+      ...(this.automaticRecoveryDefault !== undefined ? { automaticRecoveryEnabled: this.automaticRecoveryDefault } : {}),
     };
     return { ...mergedDefaults, ...currentStoredSettings(this.data.settings) };
   }
@@ -953,6 +896,9 @@ export class StateStore {
     if (Object.hasOwn(normalized, "outboundUserAgent")) {
       normalized.outboundUserAgent = normalized.outboundUserAgent.trim();
     }
+    if (Object.hasOwn(normalized, "defaultReasoningEffort")) {
+      normalized.defaultReasoningEffort = normalized.defaultReasoningEffort.trim().toLowerCase();
+    }
     const prev = { ...this.data.settings };
     this.data.settings = { ...this.data.settings, ...normalized };
     try {
@@ -963,16 +909,23 @@ export class StateStore {
     }
     return this.settings();
   }
-  createKey(label) {
-    if (typeof label !== "string" || !label.trim() || label.length > 80)
-      throw fault("INVALID_KEY_LABEL");
+  _storedAccountIds(value) {
+    const ids = normalizeRoutingAccountIds(value);
+    if (ids?.some((id) => !this.data.accounts.some((a) => a.id === id)))
+      throw fault("UNKNOWN_ACCOUNT_IDS");
+    return canonicalAccountIds(ids);
+  }
+  createKey(label, { allowedAccountIds = null } = {}) {
+    const cleanLabel = normalizeKeyLabel(label);
+    const accountIds = this._storedAccountIds(allowedAccountIds);
     if (this.data.keys.length >= 256) throw fault("KEY_LIMIT", 409);
     const key = "gsk_" + crypto.randomBytes(32).toString("base64url");
     const record = {
       id: "key_" + crypto.randomBytes(10).toString("hex"),
-      label: label.trim(),
+      label: cleanLabel,
+      allowedAccountIds: accountIds,
       key,
-      hash: digest(key),
+      hash: storedKeyHash(digest(key), accountIds),
       createdAt: Date.now(),
       lastUsedAt: null,
       revokedAt: null,
@@ -985,13 +938,44 @@ export class StateStore {
       key,
       preview: maskKey(key),
       copyable: true,
+      allowedAccountIds: accountIds,
     };
+  }
+  updateKey(id, { label, allowedAccountIds } = {}) {
+    if (label === undefined && allowedAccountIds === undefined)
+      throw fault("INVALID_KEY_UPDATE");
+    const index = this.data.keys.findIndex((k) => k.id === id && !k.revokedAt);
+    if (index < 0) throw fault("KEY_NOT_FOUND", 404);
+    const prev = this.data.keys[index];
+    const nextIds = allowedAccountIds !== undefined
+      ? this._storedAccountIds(allowedAccountIds)
+      : (prev.allowedAccountIds ?? null);
+    this.data.keys[index] = {
+      ...prev,
+      ...(label !== undefined ? { label: normalizeKeyLabel(label) } : {}),
+      allowedAccountIds: nextIds,
+      hash: storedKeyHash(prev.hash, nextIds),
+    };
+    try {
+      this.save();
+    } catch (err) {
+      if (!err?.stateCommitted) this.data.keys[index] = prev;
+      throw err;
+    }
+    return this.listKeys().find((k) => k.id === id);
+  }
+  // null = every account; [] = none. Revoked or unknown key_* owners fail closed.
+  allowedAccountIdsForOwner(owner) {
+    const record = this.data.keys.find((k) => k.id === owner);
+    if (record) return record.revokedAt ? [] : (record.allowedAccountIds ?? null);
+    return typeof owner === "string" && owner.startsWith("key_") ? [] : null;
   }
   listKeys() {
     return this.data.keys
       .filter((entry) => !entry.revokedAt)
       .map(({ hash: _hash, key: secret, ...rest }) => ({
         ...rest,
+        allowedAccountIds: rest.allowedAccountIds ?? null,
         copyable: typeof secret === "string" && secret.length > 0,
         preview: maskKey(secret),
       }));
@@ -1006,7 +990,7 @@ export class StateStore {
   authenticate(key) {
     if (typeof key !== "string" || key.length > 256) return null;
     const hash = digest(key),
-      record = this.data.keys.find((v) => !v.revokedAt && equal(hash, v.hash));
+      record = this.data.keys.find((v) => !v.revokedAt && equal(hash, stripScopedKeyHash(v.hash)));
     if (!record) return null;
     record.lastUsedAt = Date.now();
     return { id: record.id };

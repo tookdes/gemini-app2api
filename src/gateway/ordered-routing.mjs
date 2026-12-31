@@ -139,11 +139,11 @@ export class OrderedRouting {
 
   // Resolve the intended account BEFORE capacity filtering. Empty capacity
   // means "wait for this account", never "find the next idle account".
-  target(accounts, model, autoRoute, { boundAccountId, preferredAccountId, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, publishedModel = null } = {}) {
+  target(accounts, model, autoRoute, { boundAccountId, preferredAccountId, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, publishedModel = null, accountAllowed = () => true } = {}) {
     const byId = new Map(accounts.map(a => [a.id, a]));
     const exhausted = a => this.hold(a.id, model, isRobin(a, autoRoute) ? 'robin' : 'web-agent');
     const heldError = entry => fault(entry.reason === 'quota_usage' ? 'ORDERED_USAGE_LIMIT' : 'NATIVE_QUOTA_EXHAUSTED', 429);
-    const eligible = a => a?.enabled && a.status === 'ready' && modelRoutingAllowed(a, model, autoRoute) && (!publishedModel || publishedModelRoutingAllowed(a, publishedModel, autoRoute)) && (!excludeConfirmedFree || !isConfirmedFreeSubscription(a)) && (!requireConfirmedHighResImageTier || isConfirmedHighResImageSubscription(a));
+    const eligible = a => a?.enabled && accountAllowed(a.id) && a.status === 'ready' && modelRoutingAllowed(a, model, autoRoute) && (!publishedModel || publishedModelRoutingAllowed(a, publishedModel, autoRoute)) && (!excludeConfirmedFree || !isConfirmedFreeSubscription(a)) && (!requireConfirmedHighResImageTier || isConfirmedHighResImageSubscription(a));
     if (boundAccountId) {
       const bound = byId.get(boundAccountId);
       if (!this.ids.includes(boundAccountId) || !eligible(bound)) return { error: fault('SESSION_ACCOUNT_UNAVAILABLE', 503) };
@@ -155,6 +155,7 @@ export class OrderedRouting {
     if (this.ids.includes(preferredAccountId) && eligible(preferred) && !exhausted(preferred)) return { account: preferred };
     let held = null;
     for (const id of this.ids) {
+      if (!accountAllowed(id)) continue;
       const account = byId.get(id);
       // Typos, a deleted account, or broken login must not silently authorize
       // spending a later account's quota. Operators may explicitly disable it.

@@ -38,6 +38,7 @@ export const ALLOWED_MCP_RUNTIME_FILES = Object.freeze([
   'extensions/mcp/auth-login.js',
   'extensions/mcp/direct-bridge-config.js',
   'extensions/mcp/direct-bridge.js',
+  'extensions/mcp/direct-bridge-quota.js',
   'extensions/mcp/direct-bridge-supervisor.js',
   'extensions/mcp/antigravity-routing.js',
   'extensions/mcp/antigravity-routing-io.js',
@@ -68,6 +69,7 @@ export const ALLOWED_MCP_RUNTIME_FILES = Object.freeze([
   'native-wire/robin-video.mjs',
   'src/native-provider.mjs',
   'src/openai-contract.mjs',
+  'src/openai-response-writers.mjs',
   'src/openai-usage.mjs',
   'src/prompt-tool-schema.mjs',
   'src/responses-tool-namespaces.mjs',
@@ -234,6 +236,7 @@ export function buildMcpPackage({
   });
   const manifest = {
     name: meta.name,
+    ...(meta.mcpName ? { mcpName: meta.mcpName } : {}),
     version: meta.version,
     description: meta.description,
     type: 'module',

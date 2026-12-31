@@ -5,6 +5,9 @@
 # gemini-app-cli
 
 [![npm](https://img.shields.io/npm/v/gemini-app-cli?logo=npm&label=gemini-app-cli)](https://www.npmjs.com/package/gemini-app-cli)
+[![GitHub Stars](https://img.shields.io/github/stars/ShawTim/gemini-app2api?style=social)](https://github.com/ShawTim/gemini-app2api)
+
+> Part of **[gemini-app2api](https://github.com/ShawTim/gemini-app2api)** — need multi-account pooling, automatic failover, an OpenAI-compatible Gateway, or MCP/coding-agent plugins? Star & see the [main repository](https://github.com/ShawTim/gemini-app2api).
 
 Zero-dependency **non-interactive Unix CLI & read-only analysis harness** for Google Gemini over native HTTP/2 — no MCP server process, no interactive REPL, no shell execution, no file mutation, and zero external npm dependencies.
 
@@ -104,9 +107,9 @@ Use `gemini-app check-update` or `gemini-app check-update --json` to compare the
 |---|---|
 | `gemini-app ask [options] [prompt...]` | Ask Gemini with optional stdin, `-f`/`--file`, `-i`/`--image`, `--schema`, `--tools`, `--cwd`, `--max-turns`, `--verbose`, `-m`/`--model`, `-s`/`--system`, `--system-file`, `-t`/`--thinking`, `-o`/`--output`, `--stream`/`--no-stream`, `--json`, `--timeout`. |
 | `gemini-app search [options] [query...]` | Run a Google Search-grounded query via Gemini Auto (`native_search`, temporary chat) with optional `-s`/`--system`, `--system-file`, `--no-sources`, `-o`/`--output`, `--json`, `--timeout`. |
-| `gemini-app image [options] [prompt...]` | Generate or edit an image via Gemini Nano Banana with optional `-r`/`--reference` (up to 4), `-a`/`--aspect-ratio`, `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout`. |
+| `gemini-app image [options] [prompt...]` | Generate or edit an image via Gemini Nano Banana with optional `-r`/`--reference` (up to 10), `-a`/`--aspect-ratio`, `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout`. |
 | `gemini-app music [options] [prompt...]` | Generate a full original music track via Gemini Lyria 3.5 with optional `--format <mp3\|mp4>` (default `mp3`), `--cover <path>` (1024×1024 album art), `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout`. |
-| `gemini-app video [options] [prompt...]` | Generate an original MP4 video or animated GIF via Gemini Veo (AI Plus / Pro / Ultra; `veo` / `veo-3` alias the same Auto routing policy) with optional `--format <mp4\|gif>`, `-r`/`--reference <path\|url>` (up to 3 images for I2V/R2V), `-a`/`--aspect-ratio <16:9\|9:16>`, `--thumbnail <path>`, `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout` (default `300s`; non-temporary chat with best-effort `DeleteConversation` cleanup). |
+| `gemini-app video [options] [prompt...]` | Generate an original MP4 video or animated GIF via Gemini Veo / Omni 1.2 (AI Plus / Pro / Ultra; `veo` / `veo-3` / `omni` / `omni-1.2` alias the same Auto routing policy) with optional `--format <mp4\|gif>`, `-r`/`--reference <path\|url>` (up to 5 images), `--reference-video <path\|url>` (up to 1 MP4/WebM/MOV/MPEG video), `-a`/`--aspect-ratio <16:9\|9:16>`, `--thumbnail <path>`, `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout` (default `300s`; non-temporary chat with best-effort `DeleteConversation` cleanup). |
 | `gemini-app quota [--json] [--timeout <sec>]` | Print subscription tier (`Free`, `AI Plus`, `AI Pro`, `AI Ultra`) and remaining quota windows. |
 | `gemini-app history [status] [--json] [--timeout <sec>]` | Read-only check of this account's Gemini Apps Activity (History) setting (`ON`, `OFF`, or `Unknown`). |
 | `gemini-app models [--json]` | List available models, context windows, and capabilities. |

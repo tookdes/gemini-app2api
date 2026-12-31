@@ -1678,6 +1678,7 @@ test("Issue #41: native_search: 'auto' supports searched 200, cleanly unsearched
         provider: "gemini",
         mode: "auto",
         evidence: "google_final_invocation_not_reported",
+        grounding_verified: false,
         googleToolReported: false,
         googleToolStatusCount: 0,
         googleFinalInvocationCount: 0,

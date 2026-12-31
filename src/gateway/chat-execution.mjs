@@ -9,6 +9,11 @@ import {
   temporaryChatForAccountModel,
 } from "../openai-contract.mjs";
 import { RESPONSE_TOOL_IDENTITIES } from "../responses-tool-namespaces.mjs";
+import { normalizeAnthropicMessagesRequest } from "../anthropic-contract.mjs";
+import {
+  GEMINI_REQUEST_META,
+  normalizeGeminiGenerateContentRequest,
+} from "../gemini-api-contract.mjs";
 import {
   GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES,
 } from "./continuation-turn.mjs";
@@ -19,6 +24,8 @@ import { safeNativeEvidence } from "./native-evidence.mjs";
 import { observeNative } from "./native-diagnostic.mjs";
 import { createRequestTimings } from "./request-timings.mjs";
 import { createResponseDelivery } from "./response-delivery.mjs";
+import { createAnthropicDelivery } from "./anthropic-delivery.mjs";
+import { createGeminiDelivery } from "./gemini-api-delivery.mjs";
 import { NO_OUTPUT_FAILURES, errorPayload, effectiveMaxImages } from "./http-utils.mjs";
 
 export function createChatExecutor({
@@ -34,7 +41,10 @@ export function createChatExecutor({
   getAccountAccessToken,
   effectiveNativeSearchMaxPromptBytes,
   effectiveToolLimits,
-  chatStreamThoughts,
+  effectiveDefaultThinkingLevel,
+  getDefaultThinkingLevel = null,
+  chatStreamThoughts = false,
+  getChatStreamThoughts = null,
   keepaliveHeadersDelayMs,
   slotControls,
   state,
@@ -55,11 +65,33 @@ export function createChatExecutor({
 
   const normalizeGatewayBody = (route, body, settings) => {
     const maxImages = effectiveMaxImages(settings);
+    const defaultThinkingLevel =
+      typeof getDefaultThinkingLevel === "function"
+        ? getDefaultThinkingLevel()
+        : effectiveDefaultThinkingLevel;
     const shared = {
       maxImages,
       nativeSearchMaxPromptBytes: effectiveNativeSearchMaxPromptBytes,
       ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
+      ...(defaultThinkingLevel !== undefined ? { defaultThinkingLevel } : {}),
     };
+    if (route === "anthropic" || route === "anthropic_count_tokens") {
+      return normalizeAnthropicMessagesRequest(body, {
+        ...shared,
+        allowRemoteImages: settings?.allowRemoteImages === true,
+        countTokensOnly: route === "anthropic_count_tokens",
+      });
+    }
+    if (route === "gemini" || route === "gemini_count_tokens") {
+      const meta = body?.[GEMINI_REQUEST_META];
+      return normalizeGeminiGenerateContentRequest(body, {
+        ...shared,
+        pathModel: meta?.pathModel,
+        stream: route === "gemini" && (meta?.stream === true || body?.stream === true),
+        allowRemoteImages: settings?.allowRemoteImages === true,
+        countTokensOnly: route === "gemini_count_tokens",
+      });
+    }
     return route === "responses"
       ? protocol.normalizeResponsesRequest(body, { ...shared, includePrompts: false }).body
       : protocol.normalizeChatRequest(body, shared);
@@ -127,16 +159,42 @@ export function createChatExecutor({
     timer.unref();
     state.controllers.add(controller);
     const requestTimings = createRequestTimings();
-    const delivery = createResponseDelivery(res, { route, stream: outputStreaming, model: canonical.model,
-      thinkingLevel: canonical.thinking_level, reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
+    const commonDeliveryOptions = {
+      stream: outputStreaming,
+      model: canonical.model,
+      thinkingLevel: canonical.thinking_level,
+      reasoningEffort: canonical.reasoning_effort ?? canonical.reasoning?.effort,
       ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => canonical[key] !== undefined),
-      includeUsage: body.stream_options?.include_usage === true, parallelToolCalls: canonical.parallel_tool_calls ?? true,
-      responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
-      promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0, imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
+      promptChars: canonical[CANONICAL_PROMPT_CHARS] ?? 0,
+      imageCount: canonical[CANONICAL_IMAGE_COUNT] ?? 0,
       deferEmptyStart: !playground && !accountTestId && !canonical.native_search && !canonical.native_youtube,
-      signal: controller.signal, writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
-      keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0,
-      onFirstPublishedText: () => observeNative(requestTimings, 'markFirstPublishedText') });
+      signal: controller.signal,
+      writeTimeoutMs: Math.min(settings.timeoutMs, 30000),
+      onFirstPublishedText: () => observeNative(requestTimings, 'markFirstPublishedText'),
+    };
+    const delivery = route === 'anthropic'
+      ? createAnthropicDelivery(res, {
+          ...commonDeliveryOptions,
+          responseModel: canonical.responseModel ?? canonical.model,
+          includeAnthropicThinking: Boolean(canonical.includeAnthropicThinking),
+          keepaliveHeadersDelayMs,
+        })
+      : route === 'gemini'
+        ? createGeminiDelivery(res, {
+            ...commonDeliveryOptions,
+            streamFormat: body?.[GEMINI_REQUEST_META]?.streamFormat ?? 'json',
+            responseModel: canonical.responseModel ?? canonical.model,
+            includeGeminiThoughts: Boolean(canonical.includeGeminiThoughts),
+            keepaliveHeadersDelayMs,
+          })
+        : createResponseDelivery(res, {
+            ...commonDeliveryOptions,
+            route,
+            includeUsage: body.stream_options?.include_usage === true,
+            parallelToolCalls: canonical.parallel_tool_calls ?? true,
+            responseToolIdentities: canonical[RESPONSE_TOOL_IDENTITIES],
+            keepaliveHeadersDelayMs: route === 'chat' ? keepaliveHeadersDelayMs : 0,
+          });
     let resolveInFlight;
     const inFlightPromise = new Promise((r) => { resolveInFlight = r; });
     state.inFlightTasks.add(inFlightPromise);
@@ -232,8 +290,8 @@ export function createChatExecutor({
           prefixCacheBypassReason = continuationPlan?.bypassReason ?? null;
         } else if (continuationPlan.canHit) {
           const availableAccountIds = grant?.reservation?.accountId
-            ? new Set([grant.reservation.accountId])
-            : new Set(pool.available(canonical.model, autoRoute, { boundAccountId, routing, publishedModel: canonical.model, excludeClearing: isNonTemporaryTurn }).map((a) => a.id));
+            ? new Set(pool.accountAllowed(grant.reservation.accountId, owner, routing) ? [grant.reservation.accountId] : [])
+            : new Set(pool.available(canonical.model, autoRoute, { owner, boundAccountId, routing, publishedModel: canonical.model, excludeClearing: isNonTemporaryTurn }).map((a) => a.id));
           lease = continuationCache.acquireLease({
             owner,
             partition: cachePartition,
@@ -288,9 +346,14 @@ export function createChatExecutor({
         }
         let attemptTiming = null;
         try { attemptTiming = requestTimings.startAttempt(); } catch {}
+        const streamThoughtsActive =
+          typeof getChatStreamThoughts === "function"
+            ? getChatStreamThoughts() === true
+            : Boolean(chatStreamThoughts);
         const includeThoughts = Boolean(
-          chatStreamThoughts &&
-          route === "chat" &&
+          ((route === "chat" && streamThoughtsActive) ||
+            (route === "anthropic" && (streamThoughtsActive || Boolean(canonical.includeAnthropicThinking))) ||
+            (route === "gemini" && (streamThoughtsActive || Boolean(canonical.includeGeminiThoughts)))) &&
           !playground &&
           !mcp &&
           !accountTestId &&
@@ -331,6 +394,7 @@ export function createChatExecutor({
         );
         try {
           const dispatch = async (wireOptions) => {
+            if (!accountTestId && !pool.accountAllowed(acc, owner, routing)) throw fault("NO_AVAILABLE_ACCOUNTS", 503);
             const ordinary = Boolean(isNonTemporaryTurn && !canonical.native_search &&
               (canonical.native_youtube || !temporaryChatForAccountModel(accounts.record?.(acc), canonical.model)));
             const needsClearGuard = isNonTemporaryTurn || trace.providerMode === "web-agent";
@@ -459,6 +523,7 @@ export function createChatExecutor({
               const remaining = deadlineAt - Date.now();
               if (remaining <= 0) throw fault("REQUEST_DEADLINE", 504);
               const next = await admission.acquire({
+                owner,
                 model: canonical.model, selectionHint, accountOnly: true, waitMs,
                 rawBytes: body.__promptBytes ?? 0, signal: controller.signal, maxWaitMs: remaining,
               });
@@ -489,13 +554,16 @@ export function createChatExecutor({
         if (typeof result.providerMode === "string" && /^[a-z0-9-]{1,32}$/.test(result.providerMode)) res.setHeader("X-Gemini-Provider-Mode", result.providerMode);
         if (Number.isSafeInteger(result.resolvedModeCategory)) res.setHeader("X-Native-Mode", String(result.resolvedModeCategory));
         if (result.thinkingLevel !== null && result.thinkingLevel !== undefined) res.setHeader("X-Thinking-Level", String(result.thinkingLevel));
+        if (typeof result.nativeSearch?.grounding_verified === "boolean") {
+          res.setHeader("X-Gemini-Grounding-Verified", String(result.nativeSearch.grounding_verified));
+        }
       }
       await delivery.complete(result);
       if (lease && !leaseSettled && robinCacheStatus() === null) {
         lease.releaseWithoutCommit();
         leaseSettled = true;
       }
-      if (prefixCacheActive && robinCacheStatus() !== null && continuationPlan?.eligible && !controller.signal.aborted && !outputIncomplete) {
+      if ((accountTestId || pool.accountAllowed(accountId, owner)) && prefixCacheActive && robinCacheStatus() !== null && continuationPlan?.eligible && !controller.signal.aborted && !outputIncomplete) {
         const rejectCommit = (reason) => {
           prefixCacheCommitRejection = reason;
           continuationCache.recordCommitRejection(reason);
@@ -635,6 +703,8 @@ export function createChatExecutor({
         path: accountTestId ? "/admin/api/accounts/test" : playground
           ? "/admin/api/playground"
           : mcp ? "/mcp"
+          : route === "anthropic" ? "/v1/messages"
+          : route === "gemini" ? (outputStreaming ? "/v1beta/models:streamGenerateContent" : "/v1beta/models:generateContent")
           : `/v1/${route === "responses" ? "responses" : "chat/completions"}`,
         model: canonical.model ?? "gemini-neon",
         accountId,

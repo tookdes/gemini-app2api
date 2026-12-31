@@ -6,8 +6,8 @@
  */
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { MAX_NATIVE_TOOL_STATUS_REPORTS } from '../native-wire/robin-current.mjs';
-import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
+import { MAX_NATIVE_TOOL_STATUS_REPORTS, attachmentKindForMime } from '../native-wire/robin-current.mjs';
+import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, extractLiteralSelfLinks, validateToolCompletion } from './tool-protocol.mjs';
 import { resolvePromptToolLimits } from './prompt-tool-schema.mjs';
 import { temporaryChatForAccountModel, MODEL_ALIASES, MODEL_ATTRIBUTION, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, ATTRIBUTION_TESTS, PROMPT_MAX_BYTES, CANONICAL_BUILT, requiresAttribution, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse, temporaryChatForMode } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
@@ -152,6 +152,7 @@ export class NativeDirectProvider {
             allowAutoModel: this.allowAutoModel,
             ...(context.nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes } : {}),
             ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
+            ...(context.defaultThinkingLevel !== undefined ? { defaultThinkingLevel: context.defaultThinkingLevel } : {}),
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
@@ -216,6 +217,10 @@ export class NativeDirectProvider {
       typeof context.deltaWire === 'object' &&
       Array.isArray(context.deltaWire.messages) &&
       context.deltaWire.messages.length === 1;
+    // Compute from full canonical conversation attachments before delta-wire narrowing so
+    // Turn 2+ follow-ups on a cached .xlsx conversation keep read-only data_analysis_tool allowed.
+    const allowDataAnalysis = !body.native_search && !body.native_youtube &&
+      images.some(img => (img?.kind ?? attachmentKindForMime(img?.mimeType)) === 'document');
     if (hasDeltaWire) {
       const deltaImages = Array.isArray(context.deltaWire.images) ? context.deltaWire.images : [];
       if (deltaImages.some(image => image?.url)) fail('UNSUPPORTED_CONTINUATION_MEDIA', 400);
@@ -297,7 +302,8 @@ export class NativeDirectProvider {
       [RESPONSE_TOOL_IDENTITIES]: body[RESPONSE_TOOL_IDENTITIES],
       requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined),
       ...((body.reasoning_effort ?? body.reasoning?.effort) === undefined ? {} : { requestedReasoningEffort: body.reasoning_effort ?? body.reasoning?.effort }) };
-    const makeSplitter = () => createToolCallSplitter({ policy, stripGroundingSpans: context.stripGroundingSpans === true && !body.response_format });
+    const preserveSelfLinks = policy.enabled ? extractLiteralSelfLinks(body) : null;
+    const makeSplitter = () => createToolCallSplitter({ policy, stripGroundingSpans: context.stripGroundingSpans === true && !body.response_format, preserveSelfLinks });
     let validatedIdleOutput = null, readExit = 'none', sinkFailed = false;
     const deliver = async event => {
       try { await onDelta(event); }
@@ -316,6 +322,9 @@ export class NativeDirectProvider {
     const liveStream = createLiveStreamBuffer({
       incremental,
       deferToolCalls: context.deferToolCalls === true,
+      rejectParallelCallSalvage: context.rejectParallelCallSalvage === true,
+      holdSoftErrorPrefix: incremental && context.holdSoftErrorPrefix === true,
+      isSoftErrorText: (text, callCount) => !outputShape.nativeStructuredOutputPresent && Boolean(softErrorReason(text, body, callCount)),
       parallelToolCalls: body.parallel_tool_calls,
       postToolIdleMs,
       outputMode: context.outputMode,
@@ -532,6 +541,7 @@ export class NativeDirectProvider {
             includeThoughts,
             preferWrappedThought: thoughtBuffer.preferWrappedThought,
             nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true,
+            allowDataAnalysis,
             toolStatusRemaining: MAX_NATIVE_TOOL_STATUS_REPORTS - toolStatusCount,
           });
           if (info?.toolStatusCount) toolStatusCount += info.toolStatusCount;
@@ -566,6 +576,11 @@ export class NativeDirectProvider {
             if (info.outputShape.nativeCompletenessState !== undefined) outputShape.nativeCompletenessState = info.outputShape.nativeCompletenessState;
           }
           if (!info) continue;
+          if (info.quotaObservation) {
+            quotaFrames++;
+            if (quotaFrames > 16) quotaObservation = null;
+            else if (info.quotaObservation.source === 'official') quotaObservation = mergeQuotaObservation(quotaObservation, info.quotaObservation);
+          }
           observedFallback = info.fallback ?? observedFallback;
           downgradeReason = info.downgradeReason ?? downgradeReason;
           const frameMode = info.resolvedModeCategory;
@@ -724,11 +739,6 @@ export class NativeDirectProvider {
               break;
             }
           }
-          if (info.quotaObservation) {
-            quotaFrames++;
-            if (quotaFrames > 16) quotaObservation = null;
-            else if (info.quotaObservation.source === 'official') quotaObservation = mergeQuotaObservation(quotaObservation, info.quotaObservation);
-          }
         } else if (event.type === 'end') {
           phase = 'end'; readExit = 'wire_end'; ended = true; grpc = event.grpcStatus; httpStatus = event.httpStatus;
           if (event.httpStatus === 429 || grpc === 8) fail('NATIVE_RATE_LIMITED', 429);
@@ -868,6 +878,9 @@ export class NativeDirectProvider {
         ...(implicitGoogleReports > 0 ? { implicitGoogleReports } : {}),
         nativeResponseRevisions: revisionCount, nativeResponseIdentityVerified: snapshotId !== null });
       phase = 'output';
+      if (incremental) {
+        await liveStream.publish([], { final: true, releaseSoftErrorHold: true });
+      }
       if (!incremental && includeThoughts && reasoningContent && context.incrementalOutput === true) {
         await deliver({ reasoning_content: reasoningContent, response: { ...identity, thinkingLevel: observedThinking } });
       }
@@ -880,22 +893,27 @@ export class NativeDirectProvider {
       // Only an accepted snapshot may authorize releasing held tool calls; a rejected
       // frame (wrong identity or failed rebase) must never promote old draft calls.
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);
+      const isSoftError = error?.code === 'NATIVE_SOFT_ERROR_RESPONSE';
       const releaseHeld = snapshotAccepted && (error?.postToolIdleStall === true || modelComplete || error?.code === 'NATIVE_TURN_TIMEOUT');
-      if (incremental && !liveStream.toolError && modeVerified && !sinkFailed) {
-        try { await liveStream.flush({ interrupted: true, final: releaseHeld }); }
+      const releaseSoftErrorMode = releaseHeld && !isSoftError ? 'if_not_soft_error' : false;
+      if (incremental && !isSoftError && !liveStream.toolError && modeVerified && !sinkFailed) {
+        try { await liveStream.flush({ interrupted: true, final: releaseHeld, releaseSoftErrorHold: releaseSoftErrorMode }); }
         catch (flushError) {
-          if (sinkFailed) error = flushError;
+          if (sinkFailed || flushError?.code === 'PARALLEL_TOOL_CALLS_DISABLED' || flushError?.code === 'TOOL_CALL_LIMIT') error = flushError;
           else if (releaseHeld && liveStream.deferCalls) {
-            try { await liveStream.publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+            try { await liveStream.publish([], { final: true, releaseSoftErrorHold: releaseSoftErrorMode }); } catch (releaseError) { if (sinkFailed || releaseError?.code === 'PARALLEL_TOOL_CALLS_DISABLED' || releaseError?.code === 'TOOL_CALL_LIMIT') error = releaseError; }
           }
           /* Otherwise (e.g. TRUNCATED_TOOL_CALL / parse error): retain already-published text without releasing an invalid/incomplete tool body. */
         }
       }
       // Deferred tool-protocol errors (or transport reset/timeout after a bad tail) leave
-      // earlier validated calls from the same accepted snapshot eligible for salvage.
+      // earlier validated calls from the same accepted snapshot eligible for salvage,
+      // except turn-level batch cardinality violations (TOOL_CALL_LIMIT / PARALLEL_TOOL_CALLS_DISABLED).
+      const isBatchViolation = (c) => c === 'TOOL_CALL_LIMIT' || c === 'PARALLEL_TOOL_CALLS_DISABLED';
+      const noBatchSalvage = isBatchViolation(error?.code) || isBatchViolation(liveStream.toolError?.code);
       if (liveStream.deferCalls && modeVerified && !sinkFailed && snapshotAccepted && liveStream.publishedCalls < liveStream.calls.length &&
-          (TOOL_ERRORS.has(error?.code) || releaseHeld)) {
-        try { await liveStream.publish([], { final: true }); } catch (releaseError) { if (sinkFailed) error = releaseError; }
+          !noBatchSalvage && (TOOL_ERRORS.has(error?.code) || releaseHeld)) {
+        try { await liveStream.publish([], { final: true }); } catch (releaseError) { if (sinkFailed || isBatchViolation(releaseError?.code)) error = releaseError; }
       }
       if (incremental && error?.postToolIdleStall && liveStream.publishedCalls === 0) delete error.postToolIdleStall;
       if (incremental && error?.postOutputIdleStall && !liveStream.publishedContent.trim().length) delete error.postOutputIdleStall;
@@ -949,6 +967,9 @@ export class NativeDirectProvider {
         thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
       else if (nonIncrementalDelivered) safe.partialResult = { ...identity, content: nonIncrementalDelivered.content, calls: nonIncrementalDelivered.calls,
         thinkingLevel: observedThinking, resolvedModeCategory: observedMode, ...(observedAttribution !== null ? { attribution: observedAttribution } : {}), nativeEvidence: safe.nativeEvidence };
+      if (quotaObservation && (safe.code === 'NATIVE_QUOTA_EXHAUSTED' || safe.code === 'NATIVE_QUOTA_INSUFFICIENT')) {
+        safe.quotaObservation = { ...quotaObservation, observedModel: body.model };
+      }
       if (!convIdConflict && observedConversationId) {
         Object.defineProperty(safe, 'conversationId', { value: observedConversationId, enumerable: false, configurable: true });
       }

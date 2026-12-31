@@ -5,6 +5,9 @@
 # mcp-gemini-app
 
 [![npm](https://img.shields.io/npm/v/mcp-gemini-app?logo=npm&label=mcp-gemini-app)](https://www.npmjs.com/package/mcp-gemini-app)
+[![GitHub Stars](https://img.shields.io/github/stars/ShawTim/gemini-app2api?style=social)](https://github.com/ShawTim/gemini-app2api)
+
+> Part of **[gemini-app2api](https://github.com/ShawTim/gemini-app2api)** — need multi-account pooling, automatic failover, or a trilingual Admin Console? Star & see the [main repository](https://github.com/ShawTim/gemini-app2api).
 
 Zero-dependency local **MCP (Model Context Protocol)** server for Google Gemini over direct HTTP/2 (`stdio` transport — no public domain, no local server port, no Docker, and zero external npm dependencies).
 
@@ -16,9 +19,9 @@ Give **Claude Code**, **Cursor**, **Codex**, **OpenCode**, **Antigravity**, or a
 |---|---|
 | `ask_gemini` | Ask Gemini (`gemini-neon`, `gemini-carbon` (eligible Google AI Pro / Ultra accounts), `gemini-helium`, or `gemini-auto` (legacy `gemini-helium-low` and `gemini-flash-lite` alias here)) with optional `system` instructions, `thinking_level` (`0`, `1`, `2`, `4` or `off`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`; `4` = `medium`, `2` = `high`/`xhigh`; ignored by `gemini-auto`), and up to 16 PNG/JPEG/WebP/GIF images (`path` or `data:` URL; GIFs pass through unchanged with upstream first-frame handling). When `model` is omitted, uses the configured Worker Default Model (or automatic plan-aware default). |
 | `gemini_search` | Run a Google Search-grounded query via Gemini Auto (`native_search`, temporary chat) and return the answer with a verified Markdown `Sources` list. |
-| `gemini_generate_image` | Generate or edit images natively via Google Nano Banana (`aspect_ratio`, optional `quality`: `"auto"` / `"high"` / `"hd"` / `"standard"` for account tier routing, not a resolution guarantee, up to 4 reference `images`, and optional create-only `output_path`). |
+| `gemini_generate_image` | Generate or edit images natively via Google Nano Banana (`aspect_ratio`, optional `quality`: `"auto"` / `"high"` / `"hd"` / `"standard"` for account tier routing, not a resolution guarantee, up to 10 reference `images`, and optional create-only `output_path`). |
 | `gemini_generate_music` | Generate full original music tracks natively via Google Lyria 3.5 (`format`: `mp3` or `mp4` with album art, optional `include_cover`, and create-only `output_path` / `cover_output_path`). |
-| `gemini_generate_video` | Generate original MP4 videos or animated GIFs natively via Google Veo (`format`: `mp4` default or `gif`; `aspect_ratio`: `16:9` or `9:16`; optional up to `3` reference `images` for I2V/R2V, `include_thumbnail`, and create-only `output_path` / `thumbnail_output_path`; requires AI Plus / Pro / Ultra; non-temporary chat with best-effort `DeleteConversation` cleanup). |
+| `gemini_generate_video` | Generate original MP4 videos or animated GIFs natively via Google Veo / Omni 1.2 (`format`: `mp4` default or `gif`; `aspect_ratio`: `16:9` or `9:16`; optional up to `5` reference `images` + `1` reference `videos` for I2V/V2V conditioning, `include_thumbnail`, and create-only `output_path` / `thumbnail_output_path`; requires AI Plus / Pro / Ultra; non-temporary chat with best-effort `DeleteConversation` cleanup). |
 | `gemini_youtube` *(opt-in)* | Watch and analyze a public YouTube video via Google native `youtube_tool` with best-effort post-turn `DeleteConversation` cleanup. **Off by default** — enable with `GEMINI_MCP_NATIVE_YOUTUBE=1`, `--enable-youtube`, or the interactive settings panel. |
 | `gemini_quota` | Check your Google Gemini subscription tier (`Free`, `AI Plus`, `AI Pro`, `AI Ultra`) and remaining quota windows. |
 | `gemini_account` | Open the interactive MCP App Account & Settings panel (Google OAuth sign-in/out, signed-in account email, Gemini Terms acceptance, profile-scoped Tool Routing switches, Worker Default Model selector, live quota windows, and the chat-privacy reminder with Gemini History status) or check/manage account state. |

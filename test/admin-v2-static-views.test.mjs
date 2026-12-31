@@ -538,6 +538,17 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   assert.equal((cline.match(/gemini-carbon/g) || []).length, 1);
   assert.match(f.presetSnippetText('codex'), /^model = "gemini-neon"/);
   assert.doesNotMatch(f.presetSnippetText('curl'), /carbon/);
+  for (const [lang, needle] of [['en', /appends \/v1\/messages/], ['zh-HK', /切勿加上 \/v1/], ['zh-CN', /自动附加 \/v1\/messages/]]) {
+    f.S.lang = lang; f.S.snippet = 'claude'; f.S.clientModel = '';
+    for (const s of [f.presetSnippetText('claude'), f.snippet()]) {
+      assert.match(s, needle); assert.match(s, /ANTHROPIC_BASE_URL="http:\/\/fixture\.invalid"\n[\s\S]*<YOUR_GATEWAY_API_KEY>[\s\S]*ANTHROPIC_MODEL="gemini-neon"/);
+      assert.match(s, /claude-opus-\*.*claude-sonnet-\*.*claude-haiku-\*/); assert.doesNotMatch(s, /\/v1\/v1|fixture\.invalid\/v1/);
+    }
+  }
+  const vals = n => [n?.value, ...(n?.children || []).flatMap(vals)].filter(v => typeof v === 'string' && v.startsWith('http://'));
+  for (const [tab, exp] of [['curl', 'http://fixture.invalid/v1'], ['claude', 'http://fixture.invalid']]) {
+    f.S.authenticated = true; f.S.route = 'models'; f.S.snippet = tab; f.S.starPromptDismissed = false; f.dismissStarPrompt(); assert.deepEqual(vals(f.nodesById.get('app')), [exp, 'http://fixture.invalid/mcp']);
+  }
   // Five telemetry cards never leave an orphan: 2 columns by default with an spanning last card,
   // one row of five on very wide windows.
   assert.match(css, /\.telemetry-grid \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
@@ -593,4 +604,96 @@ test('subscription tier classifier, plan AND-filtering, plan search aliases, sor
   assert.match(css, /--sticky-offset:\s*124px/);
   assert.match(css, /text-wrap:\s*balance/);
   assert.match(css, /content-visibility:\s*auto/);
+});
+
+test('request explorer filters (endpoint, prefixCache, 429/4xx/5xx, sort, label search), redacted bug reports, and reset countdown', () => {
+  const f = fixture();
+  f.S.accounts = [
+    { id: 'acc_alpha', label: 'Alpha Work' },
+    { id: 'acc_beta', label: 'Beta Personal' },
+  ];
+  f.S.overview = {
+    version: '1.20.1',
+    models: ['gemini-neon', 'gemini-helium'],
+    requests: [
+      { id: 'r1', at: '2026-12-23T01:00:00Z', path: '/v1/chat/completions', model: 'gemini-neon', accountId: 'acc_alpha', status: 200, durationMs: 400, continued: true, prefixCacheStatus: 'hit' },
+      { id: 'r2', at: '2026-12-23T01:05:00Z', path: '/v1/responses', model: 'gemini-helium', accountId: 'acc_beta', status: 429, durationMs: 1200, errorCode: 'RATE_LIMITED', continued: false, prefixCacheStatus: 'bypass', prefixCacheBypassReason: 'media' },
+      { id: 'r3', at: '2026-12-23T01:02:00Z', path: '/v1/images/generations', model: 'gemini-auto', accountId: 'acc_alpha', status: 502, durationMs: 2500, errorCode: 'UPSTREAM_UNAVAILABLE', continued: false },
+      { id: 'r4', at: '2026-12-23T01:03:00Z', path: '/mcp', model: 'gemini-neon', accountId: 'acc_beta', status: 400, durationMs: 120, errorCode: 'INVALID_REQUEST', continued: false, prefixCacheStatus: 'seed' },
+      { id: 'r5', at: '2026-12-23T01:04:00Z', path: '/v1/chat/completions', model: 'gemini-neon', accountId: 'acc_alpha', status: 200, durationMs: 900, errorCode: 'NATIVE_STREAM_RESET', outputIncomplete: true },
+    ],
+  };
+  // Default newest sort orders by request start time `at` desc (even when completion order differs)
+  assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r2', 'r5', 'r4', 'r3', 'r1']);
+  // Account-label search
+  f.S.filters.query = 'Alpha Work';
+  assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r5', 'r3', 'r1']);
+  f.S.filters.query = '';
+  // Granular status: HTTP 200 + outputIncomplete is treated as error/incomplete, not success
+  f.S.filters.status = 'success';
+  assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r1']);
+  f.S.filters.status = 'errors';
+  assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r2', 'r5', 'r4', 'r3']);
+  f.S.filters.status = '429';
+  assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r2']);
+  f.S.filters.status = '4xx';
+  assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r2', 'r4']);
+  f.S.filters.status = '5xx';
+  assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r3']);
+  f.S.filters.status = '';
+  // Endpoint & prefix cache filters + slowest/fastest sort
+  f.S.filters.endpoint = '/mcp'; assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r4']);
+  f.S.filters.endpoint = '';
+  f.S.filters.prefixCache = 'hit'; assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r1']);
+  f.S.filters.prefixCache = 'bypass'; assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r2']);
+  f.S.filters.prefixCache = '';
+  f.S.filters.sort = 'slowest'; assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r3', 'r2', 'r5', 'r1', 'r4']);
+  f.S.filters.sort = 'fastest'; assert.deepEqual(plain(f.filteredRequests().map(r => r.id)), ['r4', 'r1', 'r5', 'r2', 'r3']);
+  f.S.filters.sort = 'newest'; f.S.filters.endpoint = 'messages';
+  f.S.overview.requests.push({ id: 'r6', at: '2026-12-23T01:06:00Z', path: '/v1/messages?beta=1', status: 200 }, { id: 'r7', at: '2026-12-23T01:07:00Z', path: '/v1/messages/count_tokens', status: 200 });
+  assert.deepEqual(plain(f.filteredRequests().map(r => [r.id, r.path])), [['r7', '/v1/messages/count_tokens'], ['r6', '/v1/messages']]);
+  assert.equal(f.isNormalRequest({ path: '/v1/messages?beta=1' }), true); assert.equal(f.isNormalRequest({ path: '/v1/messages/count_tokens' }), false);
+  assert.ok(f.makeDemo().requests.some(r => r.path === '/v1/messages'));
+
+  // Redacted bug report strips secrets, Google OAuth tokens, raw UA canary, prefixCache.accounts & account IDs
+  const md = f.formatRedactedBugReport({
+    version: '1.20.1', mode: 'native-direct', toolProtocol: 'prompt', uptimeSeconds: 90,
+    runtime: { nodeVersion: 'v22.0.0', platform: 'darwin', arch: 'arm64' },
+    accountSummary: { total: 2, enabled: 2, routable: 2, byTier: { pro: 2 } },
+    prefixCache: { enabled: true, hits: 3, accounts: [{ accountId: 'acct_private', entries: 1 }] },
+    settings: { outboundUserAgent: 'Internal/2.0 (PRIVATE_CANARY)', effectiveOutboundUserAgent: 'Internal/2.0 (PRIVATE_CANARY)' },
+    metrics: { requests: 10, errors: 1, p50Ms: 500, p95Ms: 1200 },
+    email: 'secret@example.com', token: 'gsk_secret', note: 'ya29.abc 1//ref GOCSPX-xyz',
+  }, '2026-12-23T01:05:00Z');
+  assert.match(md, /### Gateway Diagnostics \(Redacted\)/);
+  assert.match(md, /Node `v22\.0\.0`/);
+  assert.doesNotMatch(md, /secret@example\.com|gsk_secret|acct_private|PRIVATE_CANARY|ya29\.|1\/\/|GOCSPX-/);
+
+  // expireSession clears diagnosticsAt, sessionQuery, and request filters
+  f.S.diagnosticsAt = '2026-12-23T01:05:00Z';
+  f.S.sessionQuery = 'sess_1';
+  f.S.filters.query = 'Alpha'; f.S.filters.endpoint = '/mcp'; f.S.filters.sort = 'slowest';
+  f.expireSession();
+  assert.equal(f.S.diagnosticsAt, null);
+  assert.equal(f.S.sessionQuery, '');
+  assert.equal(f.S.filters.query, '');
+  assert.equal(f.S.filters.endpoint, '');
+  assert.equal(f.S.filters.sort, 'newest');
+
+  const singleMd = f.formatSingleRequestBugReport(
+    { id: 'req_private', accountId: 'acc_alpha', path: '/v1/responses', model: 'gemini-neon', status: 502, errorCode: 'MODEL_DOWNGRADE_REJECTED', durationMs: 850 },
+    { nativeEvidence: { observedMode: 6, downgradeReason: 6, rawUrl: 'https://private.invalid/x' } },
+  );
+  assert.match(singleMd, /### Single Request Diagnostics \(Redacted\)/);
+  assert.doesNotMatch(singleMd, /req_private|acc_alpha|private\.invalid/);
+
+  // Quota reset countdown formatting
+  const now = Date.parse('2026-12-23T00:00:00Z');
+  f.S.lang = 'en';
+  assert.match(f.formatResetCountdown('2026-12-23T02:15:00Z', now), /^in /);
+  assert.equal(f.formatResetCountdown('2026-12-23T00:00:30Z', now), 'resetting soon');
+  assert.equal(f.formatResetCountdown('2026-12-22T23:59:00Z', now), 'reset time passed');
+  f.S.lang = 'zh-HK';
+  assert.equal(f.formatResetCountdown('2026-12-23T00:00:30Z', now), '即將重置');
+  assert.equal(f.formatResetCountdown('2026-12-22T23:59:00Z', now), '已過重置時間');
 });

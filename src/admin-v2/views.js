@@ -37,6 +37,7 @@ import {
   metric,
   latencyChart,
   versionTag,
+  gatewayOrigin,
   gatewayBaseUrl,
   gatewayMcpUrl,
   mcpEndpointEnabled,
@@ -47,11 +48,15 @@ import {
   restoreFocus,
   telemetryErrorChips,
   accountName,
+  accountDisplayName,
   accountRoutingEligible,
   accountStatus,
   accountIdentity,
-  KNOWN_REQUEST_PATHS,
   isNormalRequest,
+  playgroundThinkingLevel,
+  presetSnippetText,
+  snippet,
+  clientSnippetHelp,
   modelEvidence,
   modelEvidenceLabel,
   localRoutingState,
@@ -65,8 +70,18 @@ import {
 import {
   quotaView,
   accountAttentionReasons,
-  upstreamErrorView,
 } from './accounts.js';
+import {
+  isSafeCommitRejectionEntry,
+  sanitizeDiagnostics,
+  formatRedactedBugReport,
+  requestMetadata,
+  filteredRequests,
+  requestsTable,
+  requestsPage,
+  exportRequests,
+  inspectRequest,
+} from './requests.js';
 
 function setupJourney() {
   const accounts = S.accounts || S.overview.accounts || [], signedIn = accounts.some(a => a.enabled && (a.authenticationStatus === 'signed_in' || a.status === 'ready'));
@@ -134,7 +149,7 @@ function overviewPage() {
   const attention = (label, category, tone) => btn([el('span', {}, label), el('strong', { class: 'number' }, num(count(category)))], () => { S.accountCategory = category; S.accountAttention = category === 'action'; S.accountStatus = ''; S.accountQuickFilter = ''; S.accountPlan = ''; hooks.goto('accounts'); }, { class: `attention-tile ${tone}`, 'data-overview-category': category });
   const setupNeeded = !accounts.some(a => a.enabled && (a.authenticationStatus === 'signed_in' || a.status === 'ready')) || !o.keyCount;
   return [
-    panel(L('Gateway', '閘道'), null, body(el('div', { class: 'overview-status', id: 'overview-status' }, badge(routing.label, routing.ready ? 'teal' : 'amber'), el('span', {}, L(`${accounts.filter(accountRoutingEligible).length} routable accounts`, `${accounts.filter(accountRoutingEligible).length} 個可路由帳戶`)), el('span', {}, L(`${m.requests} requests · ${m.errors} errors since restart`, `重啟後 ${m.requests} 個請求 · ${m.errors} 個錯誤`))), el('div', { class: 'actions overview-shortcuts' }, link('playground', [icon('playground'), L('Test request', '測試請求')], { id: 'open-test-request', class: 'button primary' }), link('models', L('Client setup', '客戶端設定'), { class: 'button' }))), null, { id: 'overview-quickstart' }),
+    panel(L('Gateway', '閘道'), null, body(el('div', { class: 'overview-status', id: 'overview-status' }, badge(routing.label, routing.ready ? 'teal' : 'amber'), el('span', {}, L(`${accounts.filter(accountRoutingEligible).length} routable accounts`, `${accounts.filter(accountRoutingEligible).length} 個可路由帳戶`)), el('span', {}, L(`${m.requests} requests · ${m.errors} errors since restart`, `重啟後 ${m.requests} 個請求 · ${m.errors} 個錯誤`))), el('div', { class: 'actions', id: 'overview-protocols', style: 'margin-top:10px' }, badge('OpenAI /v1'), badge('Anthropic /v1/messages'), badge('Gemini /v1beta'), badge(mcpEndpointEnabled() ? 'MCP /mcp' : L('MCP /mcp (disabled)', 'MCP /mcp（已停用）', 'MCP /mcp（已停用）'))), el('div', { class: 'actions overview-shortcuts' }, link('playground', [icon('playground'), L('Test request', '測試請求')], { id: 'open-test-request', class: 'button primary' }), link('models', L('Client setup', '客戶端設定'), { class: 'button' }))), null, { id: 'overview-quickstart' }),
     overviewModelTelemetry(),
     setupNeeded ? setupJourney() : fold('overview-setup', L('Client connection guide', '客戶端接入指引'), setupJourney(), false, { class: 'panel section-fold' }),
     panel(L('Recent requests', '最近請求'), null, o.requests.length ? requestsTable(o.requests.slice(0, 5)) : empty(L('No requests yet', '尚未有請求'), L('Send a test request to check the gateway.', '發送測試請求以檢查閘道。')), link('requests', L('All requests →', '全部請求 →'), { class: 'button quiet' })),
@@ -143,31 +158,6 @@ function overviewPage() {
       el('div', { class: 'evidence-grid', id: 'overview-evidence' }, panel(L('Local routing', '本機路由'), null, body(el('p', { class: 'help' }, routing.detail))), panel(L('Observed model evidence', '已觀察模型證據'), L('Historical observations, not a live Google check.', '歷史觀察，並非即時 Google 檢查。'), body(badge(modelEvidenceLabel(evidence), evidence.verified ? 'teal' : evidence.rejected ? 'rose' : ''), el('p', { class: 'help' }, evidence.latestVerifiedAt ? L('Last verified: ', '上次成功驗證：') + date(evidence.latestVerifiedAt) : L('No successful model evidence supplied.', '未提供成功模型證據。'))))),
       el('div', { class: 'attention-grid' }, attention(L('Action needed', '需要行動'), 'action', 'rose'), attention(L('Routing paused', '路由暫停'), 'pause', 'amber'), attention(L('Data freshness', '資料新鮮度'), 'freshness', 'neutral')),
       fold('overview-monitoring', L('Process metrics, latency & audit', '程序數據、延遲與稽核'), el('div', { class: 'stack' }, el('div', { class: 'metrics', id: 'overview-metrics' }, metric(t('requestsCount'), num(m.requests), L('Since process start', '自程序啟動起'), 'requests'), metric(L('Success rate', '成功率'), m.requests > 0 && finite(m.successRate) ? num(m.successRate) : L('No samples', '未有樣本'), L(`${num(m.errors)} recorded errors`, `已記錄 ${num(m.errors)} 個錯誤`), 'check', m.requests > 0 && finite(m.successRate) ? '%' : ''), metric(L('P50 latency', 'P50 延遲'), samples && finite(m.p50Ms) ? num(m.p50Ms) : L('No samples', '未有樣本'), samples ? L(`P95 ${duration(m.p95Ms)}`, `P95 ${duration(m.p95Ms)}`) : L('Measured request durations only', '只使用已量度請求耗時'), 'clock', samples && finite(m.p50Ms) ? 'ms' : ''), metric(L('Active requests', '執行中請求'), num(m.active), L('Reported by this process', '由此程序回報'), 'sessions')), panel(L('Request latency', '請求延遲'), null, latencyChart(o.requests)), panel(L('Audit trail', '稽核紀錄'), null, body((o.audit || []).length ? o.audit.slice(0, 5).map(a => el('div', { class: 'audit-item' }, mono(a.action), el('p', {}, a.target || '—'), el('time', { datetime: a.at }, date(a.at)))) : empty()))), false, { class: 'panel section-fold' })), false, { class: 'panel section-fold' })];
-}
-
-function presetSnippetText(preset = S.preset) {
-  const base = gatewayBaseUrl();
-  if (preset === 'cline') {
-    return `// Plan / Daily Flagship: gemini-neon (256k Pro · ~1.6-2x quota; gemini-argon aliases here)\n// Fast / High-Volume:    gemini-helium (256k · ~2x faster)\n// Google AI Pro / Ultra: gemini-carbon\n{\n  "apiProvider": "openai",\n  "openAiBaseUrl": ${JSON.stringify(base)},\n  "openAiModelId": "gemini-neon"\n}`;
-  }
-  if (preset === 'mcp') {
-    const mcpUrl = gatewayMcpUrl();
-    return JSON.stringify({
-      mcpServers: {
-        'gemini-app': {
-          type: 'http',
-          url: mcpUrl,
-          headers: {
-            Authorization: 'Bearer ${GEMINI_GATEWAY_KEY}',
-          },
-        },
-      },
-    }, null, 2);
-  }
-  if (preset === 'curl') {
-    return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gemini-neon","messages":[{"role":"user","content":"Hi"}]}'`;
-  }
-  return `model = "gemini-neon" # 256k Pro (~1.6-2x quota vs gemini-helium)\nmodel_provider = "gemini_app2api"\n[model_providers.gemini_app2api]\nbase_url = ${JSON.stringify(base)}\nenv_key = "GEMINI_GATEWAY_KEY"\nwire_api = "responses"`;
 }
 
 function bottomDeck() {
@@ -208,7 +198,7 @@ function bottomDeck() {
         el('div', { class: 'row' },
           el('span', { class: 'muted', style: 'font-size:11.5px;font-weight:560' }, L('Recommended Dual-Model Preset:', '推薦雙模型配置預設：', '推荐双模型配置预设：')),
           el('div', { class: 'preset-tabs', role: 'group', 'aria-label': L('Client preset', '客戶端預設', '客户端预设') },
-            [['codex', 'Codex CLI'], ['cline', 'Cline / Roo'], ['mcp', 'MCP'], ['curl', 'cURL']].map(([key, label]) => btn(label, () => { S.preset = key; hooks.updateContent(); }, { class: 'preset-tab', 'data-preset': key, 'aria-pressed': String(S.preset === key) })))),
+            [['codex', 'Codex CLI'], ['claude', 'Claude Code'], ['gemini', 'Gemini CLI'], ['cline', 'Cline / Roo'], ['mcp', 'MCP'], ['curl', 'cURL']].map(([key, label]) => btn(label, () => { S.preset = key; hooks.updateContent(); }, { id: `preset-${key}`, class: 'preset-tab', 'data-preset': key, 'aria-pressed': String(S.preset === key) })))),
         S.preset === 'mcp' && !mcpEndpointEnabled() && el('p', { class: 'help' }, badge(L('MCP disabled', 'MCP 已停用'), 'amber'), ' ', L('Enable POST /mcp in ', '請先於設定啟用 POST /mcp：'), link('settings', L('Settings →', '設定 →'))),
         el('pre', { class: 'deck-snippet', tabindex: '0', 'aria-label': L('Quick connect configuration', '快速接入設定') }, presetSnippetText()),
         el('div', { class: 'row' },
@@ -236,177 +226,15 @@ function sessionResults() {
     panel(L('Failover history', '故障轉移紀錄'), L('Recorded account changes, not a claim that interrupted output was replayed.', '已記錄的帳戶變更，不代表已重播中斷的輸出。'), failoversBody, badge(num(failovers.length), failovers.length ? 'amber' : '')));
 }
 
-function requestMetadata(r) {
-  const result = {}; // Explicit allowlist: never include messages, URLs, payloads or arbitrary error text.
-  for (const key of ['id', 'at', 'path', 'model', 'accountId', 'status', 'durationMs', 'errorCode', 'toolCalls', 'continued', 'prefixCacheCommitRejection']) {
-    const value = r[key];
-    if (['number', 'boolean'].includes(typeof value) || value === null) result[key] = value;
-    else if (typeof value === 'string') {
-      if (key === 'path') {
-        const cleanPath = value.split(/[?#]/, 1)[0];
-        result[key] = KNOWN_REQUEST_PATHS.includes(cleanPath) ? cleanPath : '[other endpoint]';
-      }
-      else if (key === 'errorCode') result[key] = /^[A-Z0-9_]{1,64}$/.test(value) ? value : '[redacted]';
-      else if (key === 'prefixCacheStatus') result[key] = ['hit', 'miss', 'seed', 'bypass', 'fallback', 'disabled'].includes(value) ? value : '[redacted]';
-      else if (key === 'prefixCacheBypassReason' || key === 'prefixCacheCommitRejection') result[key] = /^[a-z_]{1,40}$/.test(value) && value !== '__proto__' && value !== 'prototype' && value !== 'constructor' ? value : '[redacted]';
-      else result[key] = /https?:|@|Bearer\s|sk-|gsk_/i.test(value) ? '[redacted]' : value.slice(0, 160);
-    }
-  }
-  if (['web-agent', 'robin', 'robin-task'].includes(r.providerMode)) result.providerMode = r.providerMode;
-  if (['start', 'resume', 'writing', 'queued', 'handoff', 'finish', 'fallback'].includes(r.taskPhase)) result.taskPhase = r.taskPhase;
-  if (typeof r.taskResumeAttempted === 'boolean') result.taskResumeAttempted = r.taskResumeAttempted;
-  if (typeof r.taskResultQueued === 'boolean') result.taskResultQueued = r.taskResultQueued;
-  // Don't copy nativeEvidence wholesale: it may contain an upstream message.
-  const e = r.nativeEvidence;
-  if (result.providerMode === 'robin-task' && e) {
-    const evidence = {};
-    if (['read', 'end', 'validate', 'output'].includes(e.phase)) evidence.phase = e.phase;
-    if (Number.isInteger(e.upstreamHttpStatus) && e.upstreamHttpStatus >= 100 && e.upstreamHttpStatus <= 599) evidence.upstreamHttpStatus = e.upstreamHttpStatus;
-    if (Number.isInteger(e.grpcStatus) && e.grpcStatus >= 0 && e.grpcStatus <= 16) evidence.grpcStatus = e.grpcStatus;
-    if (typeof e.wireEnded === 'boolean') evidence.wireEnded = e.wireEnded;
-    if (typeof e.modelCompleted === 'boolean') evidence.modelCompleted = e.modelCompleted;
-    if (Object.keys(evidence).length) result.nativeEvidence = evidence;
-  }
-  if (['hit', 'miss', 'fallback', 'seed', 'bypass', 'disabled'].includes(r.prefixCacheStatus)) result.prefixCacheStatus = r.prefixCacheStatus;
-  if (result.prefixCacheStatus === 'bypass' && ['invalid_request', 'native_search', 'native_youtube', 'response_format', 'unsupported_model', 'media', 'tool_id_collision', 'trailing_assistant'].includes(r.prefixCacheBypassReason)) {
-    result.prefixCacheBypassReason = r.prefixCacheBypassReason;
-  }
-  return result;
-}
-function continuationLabel(r) {
-  if (r.providerMode === 'robin-task' && r.continued) return L('Task resumed', '任務已續接', '任务已续接');
-  if (r.prefixCacheStatus === 'hit' && r.continued) return L('Prefix hit', '前綴命中', '前缀命中');
-  return L('Continued', '已續接', '已续接');
-}
-function filteredRequests() {
-  const f = S.filters, q = f.query.trim().toLowerCase();
-  return (S.overview?.requests || []).map(requestMetadata).filter(r => (!q || `${r.id} ${r.path} ${r.model} ${r.accountId} ${r.errorCode || ''}`.toLowerCase().includes(q)) && (!f.status || (f.status === 'errors' ? Number(r.status) >= 400 : Number(r.status) >= 200 && Number(r.status) < 400)) && (!f.model || r.model === f.model) && (!f.account || r.accountId === f.account));
-}
-function requestsTable(requests) {
-  return table([L('Request / time', '請求／時間'), t('model'), t('account'), t('status'), t('latency'), L('Details', '詳細資料')], requests.map(raw => { const r = requestMetadata(raw); return [el('div', {}, mono(r.id), el('span', { class: 'subline' }, date(r.at, true))), el('div', {}, mono(r.model), el('span', { class: 'subline mono' }, r.path)), accountName(r.accountId), el('div', {}, badge(r.status ?? '—', Number(r.status) >= 400 ? 'rose' : Number(r.status) >= 200 && Number(r.status) < 400 ? 'teal' : ''), r.continued === true && el('span', { class: 'subline' }, badge(continuationLabel(r), 'teal')), r.errorCode && el('span', { class: 'subline mono request-error-code' }, r.errorCode)), mono(duration(r.durationMs)), btn(L('Inspect', '檢視'), () => inspectRequest(r), { class: 'compact quiet', 'data-request-id': r.id, 'aria-label': `${L('Inspect', '檢視', '查看')} ${r.id || ''}`.trim() })]; }), L('Request metadata', '請求中繼資料'));
-}
-let requestCountTimer = null;
-function announceRequestCount(text) {
-  clearTimeout(requestCountTimer);
-  const live = $('request-count-live');
-  if (!live) return;
-  requestCountTimer = setTimeout(() => { if ($('request-count-live')) $('request-count-live').textContent = text; }, 250);
-}
-function requestsPage() {
-  const f = S.filters, o = S.overview;
-  const changed = (key, value) => { f[key] = value; f.page = 1; $('request-results').replaceChildren(requestResults()); };
-  return [panel(L('Request explorer', '請求檢視器'), L('Latest returned sample only. Export includes all matching rows, not just this page.', '只顯示最近回傳的樣本。匯出包含所有符合的紀錄，並非只有此頁。'), [el('search', { class: 'filterbar' },
-    el('label', { for: 'request-search', class: 'search' }, L('Search metadata', '搜尋中繼資料'), el('input', { type: 'search', id: 'request-search', autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', value: f.query, placeholder: L('Request ID, path, error…', '請求識別碼、路徑、錯誤…'), onInput: e => changed('query', e.target.value) })),
-    el('label', { for: 'request-status' }, t('status'), select('request-status', [['', L('All outcomes', '所有結果')], ['errors', L('Errors (4xx / 5xx)', '錯誤 (4xx／5xx)')], ['success', L('Success (2xx / 3xx)', '成功 (2xx／3xx)')]], f.status, value => changed('status', value))),
-    el('label', { for: 'request-model' }, t('model'), select('request-model', [['', L('All models', '所有模型')], ...[...new Set([...(o.models || []), ...o.requests.map(r => r.model).filter(Boolean)])].map(m => [m, m])], f.model, value => changed('model', value))),
-    el('label', { for: 'request-account' }, t('account'), select('request-account', [['', L('All accounts', '所有帳戶')], ...(S.accounts || []).map(a => [a.id, a.label || a.id])], f.account, value => changed('account', value)))),
-    el('span', { id: 'request-count-live', class: 'sr-only', role: 'status', 'aria-live': 'polite' }),
-    el('div', { id: 'request-results', tabindex: '-1' }, requestResults())]), notice(L('Privacy by design: local admin views and exports contain no prompts, replies, tool arguments, tokens, or OAuth links. However, explicit models (Neon, Carbon, Helium) still save chats in the Google account according to its Gemini History settings (and are auto-deleted when retired if Auto-delete is enabled in Settings).', '私隱優先：本機管理畫面及匯出不包含提示詞、回覆、工具參數、憑證或 OAuth 連結。但明確指定模型（Neon、Carbon、Helium）仍會依該 Google 帳戶的 Gemini 對話記錄設定保存對話（若已在設定啟用自動刪除，會在對話淘汰時自動刪除）。', '隐私优先：本地管理页面及导出不包含提示词、回复、工具参数、凭据或 OAuth 链接。但明确指定模型（Neon、Carbon、Helium）仍会按该 Google 账户的 Gemini 历史记录设置保存对话（若已在设置中启用自动删除，会在对话淘汰时自动删除）。'))];
-}
-function repaintRequests(focusId) { const saved = captureFocus(); $('request-results')?.replaceChildren(requestResults()); if (focusId) $(focusId)?.focus({ preventScroll: true }); else restoreFocus(saved); }
-function clearRequestFilter(key) {
-  const ids = { query: 'request-search', status: 'request-status', model: 'request-model', account: 'request-account' };
-  for (const name of Object.keys(ids)) if (!key || key === name) { S.filters[name] = ''; if ($(ids[name])) $(ids[name]).value = ''; }
-  S.filters.page = 1; repaintRequests(key ? ids[key] : 'request-search');
-}
-function requestResults() {
-  const rows = filteredRequests(), f = S.filters, pages = Math.max(1, Math.ceil(rows.length / f.size)); f.page = Math.min(f.page, pages);
-  const active = ['query', 'status', 'model', 'account'].filter(key => Boolean(f[key]));
-  const labels = { query: L('Search', '搜尋'), status: t('status'), model: t('model'), account: t('account') };
-  const statusLabels = { errors: L('Errors (4xx / 5xx)', '錯誤 (4xx／5xx)', '错误 (4xx / 5xx)'), success: L('Success (2xx / 3xx)', '成功 (2xx／3xx)', '成功 (2xx / 3xx)') };
-  const chipValue = key => key === 'account' ? accountName(f.account) : key === 'status' ? (statusLabels[f.status] || f.status) : f[key];
-  const countText = L(`${rows.length} matching / ${S.overview.requests.length} returned · page ${f.page} of ${pages}`, `符合 ${rows.length} 筆／已回傳 ${S.overview.requests.length} 筆 · 第 ${f.page}／${pages} 頁`);
-  announceRequestCount(countText);
-  const chips = active.length > 0 && el('div', { class: 'filter-chips', 'aria-label': L('Active filters', '生效篩選') }, active.map(key => btn(`${labels[key]}: ${chipValue(key)} ×`, () => clearRequestFilter(key), { id: `clear-request-${key}`, 'aria-label': L('Clear ', '清除') + labels[key] })), btn(L('Clear all filters', '清除全部篩選'), () => clearRequestFilter(), { id: 'clear-request-filters' }));
-  return el('div', {}, chips, rows.length ? requestsTable(rows.slice((f.page - 1) * f.size, f.page * f.size)) : el('div', {}, empty(S.overview.requests.length ? t('noMatch') : L('No requests observed yet', '尚未觀察到請求'), S.overview.requests.length ? L('Clear a filter to see the returned sample.', '清除篩選以查看已回傳樣本。') : L('Run a normal request from your configured client, then refresh. This page does not generate requests.', '請在已設定的客戶端發出正常請求，再重新整理。此頁不會生成請求。')), active.length > 0 && btn(L('Clear filters', '清除篩選'), () => clearRequestFilter(), { class: 'empty-clear' })),
-    el('div', { class: 'table-foot' }, el('span', { id: 'request-count', tabindex: '-1' }, countText), el('div', { class: 'actions' }, el('label', { for: 'request-page-size', class: 'row' }, L('Rows', '每頁筆數'), select('request-page-size', [10, 25, 50].map(n => [n, n]), f.size, value => { f.size = Number(value); f.page = 1; repaintRequests('request-page-size'); })), btn(t('previous'), () => { f.page--; repaintRequests(f.page <= 1 ? (pages > 1 ? 'request-next' : 'request-count') : 'request-prev'); }, { id: 'request-prev', disabled: f.page <= 1 }), btn(t('next'), () => { f.page++; repaintRequests(f.page >= pages ? (pages > 1 ? 'request-prev' : 'request-count') : 'request-next'); }, { id: 'request-next', disabled: f.page >= pages }))));
-}
-function exportRequests() { download('requests', { schema: 'admin-request-metadata-v1', demo: DEMO, exportedAt: new Date().toISOString(), snapshotAt: S.lastLoaded, sampleCount: S.overview.requests.length, requests: filteredRequests() }); }
-function requestRecovery(r) {
-  const account = (S.accounts || []).find(a => a.id === r.accountId);
-  let message = L('No verified recovery guidance for this code. Inspect the sanitized diagnostics without assuming a provider cause.', '此錯誤碼未有已驗證的恢復指引。請檢查已清理診斷，不應推斷供應商原因。');
-  let label = L('Open diagnostics', '開啟診斷'), route = 'settings', params = { diagnostics: '1' };
-  if (r.errorCode === 'NATIVE_PRECONDITION_REQUIRED') { message = L('The upstream rejected this request. This observation does not block later requests locally; no retry allowance is required. Only a later complete validated response verifies access.', '上游拒絕了此請求。此紀錄不會在本機封鎖後續請求，亦不需要重試名額；僅後續完整驗證的回應才能驗證存取。'); if (account) { route = 'accounts'; params = { account: account.id, model: r.model }; label = L('Review affected account / model', '檢視受影響帳戶／模型'); } }
-  else if (['ACCOUNT_LOGIN_REQUIRED', 'NATIVE_PERMISSION_OR_AUTH', 'OAUTH_REFRESH_FAILED', 'NATIVE_AUTH_REJECTED'].includes(r.errorCode) && account) { route = 'accounts'; params = { account: account.id }; label = L('Review account evidence', '檢視帳戶證據'); message = L('Review the reported authentication state and original evidence. No sign-in or retry will be started automatically.', '請檢查已回報驗證狀態及原始證據，不會自動登入或重試。'); }
-  else if (r.errorCode === 'INVALID_API_KEY') { route = 'keys'; params = {}; label = L('Manage API keys', '管理 API 金鑰'); message = L('The caller key was rejected. Copy an active key or create a new one in API keys.', '呼叫端金鑰被拒絕。請在「API 金鑰」頁複製有效金鑰或建立新金鑰。'); }
-  else if (['SESSION_BUSY', 'SESSION_CAPACITY', 'INVALID_SESSION_ID'].includes(r.errorCode)) { route = 'sessions'; params = {}; label = L('Review routing sessions', '檢視路由工作階段'); message = L('Review the reported routing sessions and caller session usage. This action only navigates; it does not retry the request.', '請檢查已回報路由工作階段及客戶端的 session 使用方式。此操作只會切換頁面，不會重試請求。'); }
-  return el('section', { class: 'recovery-guide', 'data-request-recovery': '' }, el('h3', {}, L('Safe next step', '安全下一步')), el('p', {}, message), btn(label, () => { closeDialog(); hooks.goto(route, params); }, { id: 'request-recovery-link' }));
-}
-function inspectRequest(raw) {
-  const r = requestMetadata(raw), original = S.overview?.requests?.find(item => item.id === r.id) || r;
-  S.lastInspectedRequestId = r.id;
-  const failed = Number(r.status) >= 400, succeeded = Number(r.status) >= 200 && Number(r.status) < 300;
-  openDialog(L('Request details', '請求詳細資料'), L('Recorded outcome first. Original evidence and safe metadata are available below; unknown causes are not inferred.', '先顯示已記錄結果，下方提供原始證據及安全中繼資料；不會推斷未知原因。'), el('div', { class: 'form-stack' },
-    el('div', { class: 'request-outcome' }, badge(r.status ?? t('unknown'), failed ? 'rose' : succeeded ? 'teal' : ''), mono(r.errorCode || (succeeded ? L('Recorded success', '已記錄成功') : L('No error code supplied', '未提供錯誤碼')))),
-    definition([[L('Endpoint', '端點'), mono(r.path)], [t('model'), mono(r.model)], [t('account'), accountName(r.accountId)], [t('time'), date(r.at)], [t('latency'), duration(r.durationMs)],
-      ...(r.providerMode ? [[L('Provider', '傳輸模式'), mono(r.providerMode)]] : []),
-      ...(r.taskPhase ? [[L('Task phase', '任務階段'), mono(r.taskPhase)]] : []),
-      ...(r.taskResultQueued !== undefined ? [[L('Tool result', '工具結果'), r.taskResultQueued
-        ? L('Queued locally (not an acknowledgement)', '已加入本機佇列（不代表上游已收到）', '已在本地排队（不代表上游已收到）')
-        : L('Not queued', '未加入佇列', '未排入本地队列')]] : []),
-      ...(r.prefixCacheStatus ? [[L('Prefix cache', '前綴重用', '前缀缓存'), mono(r.prefixCacheStatus)]] : []),
-      ...(r.prefixCacheBypassReason ? [[L('Prefix-cache bypass reason', '前綴重用略過原因', '前缀缓存跳过原因'), mono(r.prefixCacheBypassReason)]] : [])]),
-    failed && requestRecovery(r),
-    fold('request-metadata-details', L('Safe request metadata', '安全請求中繼資料'), el('pre', { tabindex: '0' }, JSON.stringify(r, null, 2))),
-    original.nativeEvidence && fold('request-provider-details', L('Native verification & output diagnostics', '原生驗證與輸出診斷'), upstreamErrorView(original.nativeEvidence, r.status)),
-    btn([icon('download'), L('Export this request', '匯出此請求')], () => download('request', { schema: 'admin-request-metadata-v1', request: r }), { id: 'export-one-request' })), null);
-}
-
 function modelOptions() { return (S.overview.models || []).map(model => [model, model]); }
-// gemini-auto lets upstream Auto decide thinking (caller hints are omitted).
-function playgroundThinkingLevel(model) { return model === 'gemini-auto' ? null : 2; }
-function snippet() {
-  const base = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/v1' : `${location.origin}/v1`;
-  const origin = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>' : location.origin;
-  const mcpUrl = `${origin}/mcp`;
-  const model = S.clientModel || '<MODEL_ID>';
-  const thinkingLevel = playgroundThinkingLevel(model);
-  if (S.snippet === 'python') return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=${JSON.stringify(base)},\n    api_key=os.environ["GEMINI_GATEWAY_KEY"],\n)\nresponse = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],${thinkingLevel !== null ? `\n    extra_body={"thinking_level": ${thinkingLevel}},` : ''}\n)\nprint(response.choices[0].message.content)`;
-  if (S.snippet === 'javascript') return `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: ${JSON.stringify(base)},\n  apiKey: process.env.GEMINI_GATEWAY_KEY,\n});\nconst response = await client.chat.completions.create({\n  model: ${JSON.stringify(model)},\n  messages: [{ role: "user", content: "Hello" }],${thinkingLevel !== null ? `\n  thinking_level: ${thinkingLevel},` : ''}\n});\nconsole.log(response.choices[0].message.content);`;
-  if (S.snippet === 'mcp-http') return JSON.stringify({
-    mcpServers: {
-      'gemini-app': {
-        type: 'http',
-        url: mcpUrl,
-        headers: {
-          Authorization: 'Bearer ${GEMINI_GATEWAY_KEY}',
-        },
-      },
-    },
-  }, null, 2);
-  if (S.snippet === 'mcp-stdio') return JSON.stringify({
-    mcpServers: {
-      'gemini-app': {
-        command: 'node',
-        args: ['/absolute/path/to/gemini-app2api/bin/gemini-gateway', 'mcp'],
-        env: {
-          GEMINI_GATEWAY_URL: origin,
-          GEMINI_GATEWAY_API_KEY: '${GEMINI_GATEWAY_KEY}',
-        },
-      },
-    },
-  }, null, 2);
-  return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }], ...(thinkingLevel !== null ? { thinking_level: thinkingLevel } : {}) }, null, 2).replace(/'/g, "'\\''")}'`;
-}
 async function copyClientExample() {
   if (await copy(snippet(), L('Example copied. Run it in your client; no connection was tested.', '已複製範例。請在客戶端執行；尚未進行連線測試。'))) { S.configCopied = true; hooks.updateContent(); }
 }
-function clientSnippetHelp(snippetType = S.snippet, model = S.clientModel) {
-  if (snippetType === 'mcp-http') {
-    return L('Streamable HTTP MCP JSON (Claude Code / Cursor / Windsurf / Cline) · exposes ask_gemini, gemini_search, and gemini_quota via Bearer API keys. VS Code uses top-level "servers" and Codex CLI uses [mcp_servers.gemini_app] TOML; replace ${GEMINI_GATEWAY_KEY} if your client does not expand env vars.', 'Streamable HTTP MCP 嚴格 JSON（適用 Claude Code / Cursor / Windsurf / Cline）· 透過 Bearer API 金鑰提供 ask_gemini、gemini_search 與 gemini_quota。VS Code 須改用頂層 "servers"，Codex CLI 須使用 [mcp_servers.gemini_app] TOML；若客戶端不支援環境變數展開請自行替換。');
-  }
-  if (snippetType === 'mcp-stdio') {
-    return L('stdio MCP bridge (e.g. Claude Desktop) · point args[0] to your local deployed gemini-app2api/bin/gemini-gateway path. Forwards JSON-RPC over stdin/stdout to POST /mcp using GEMINI_GATEWAY_URL + GEMINI_GATEWAY_API_KEY.', 'stdio MCP 橋接（如 Claude Desktop）· 請將 args[0] 改為你本機部署的 gemini-app2api/bin/gemini-gateway 絕對路徑，透過 stdin/stdout 轉發 JSON-RPC 至 POST /mcp。');
-  }
-  if (playgroundThinkingLevel(model) === null) {
-    return L('Chat Completions example · gemini-auto lets Gemini choose mode and thinking level automatically (no thinking_level hint is sent). The resolved level must be read from the actual response.', 'Chat Completions 範例 · gemini-auto 由 Gemini 自動決定模式與思考深度（不發送 thinking_level 提示）。實際 resolved level 須以真實回應為準。', 'Chat Completions 示例 · gemini-auto 由 Gemini 自动决定模式与思考深度（不发送 thinking_level 提示）。实际 resolved level 须以真实响应为准。');
-  }
-  return L('Chat Completions example · requested thinking level 2. The resolved level must be read from the actual response, not assumed.', 'Chat Completions 範例 · 請求 thinking level 2。實際 resolved level 須以真實回應為準，不應假定相同。');
-}
 function modelsPage() {
   const options = modelOptions(); if (!options.some(([m]) => m === S.clientModel)) S.clientModel = options[0]?.[0] || '';
-  const base = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/v1' : `${location.origin}/v1`;
-  const mcpUrl = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/mcp' : `${location.origin}/mcp`;
+  const origin = gatewayOrigin('<GATEWAY_ORIGIN>');
+  const isOriginCli = S.snippet === 'claude' || S.snippet === 'gemini';
+  const base = `${origin}/v1`, clientBase = isOriginCli ? origin : base, mcpUrl = `${origin}/mcp`;
   const mcpOn = mcpEndpointEnabled();
   const isMcpSnippet = S.snippet === 'mcp-http' || S.snippet === 'mcp-stdio';
   const modelSelect = select('client-model', options.length ? options : [['', L('No models reported', '未有回報模型')]], S.clientModel, value => {
@@ -416,8 +244,16 @@ function modelsPage() {
   });
   modelSelect.disabled = !options.length;
   const snippetHelp = clientSnippetHelp();
+  const protocolStrip = el('div', { class: 'capability-fact', id: 'client-supported-protocols' },
+    el('span', { class: 'eyebrow' }, L('SUPPORTED PROTOCOLS · ONE API KEY', '支援協議 · 單一 API 金鑰', '支持协议 · 单一 API 密钥')),
+    el('div', { class: 'actions' },
+      badge('OpenAI /v1/chat/completions & /v1/responses', 'violet'),
+      badge('Anthropic /v1/messages', 'violet'),
+      badge('Google Gemini /v1beta', 'teal'),
+      badge(mcpOn ? 'MCP /mcp' : L('MCP /mcp (disabled)', 'MCP /mcp（已停用）', 'MCP /mcp（已停用）'), mcpOn ? 'teal' : 'amber')));
   const clients = panel(L('Client setup', '客戶端設定'), L('Use a caller API key, never your admin password or Google credentials.', '請使用呼叫端 API 金鑰，切勿使用管理員密碼或 Google 憑證。'), body(el('div', { class: 'form-stack' },
-    el('div', { class: 'connection-facts' }, el('label', { for: 'client-base' }, 'Base URL', el('input', { id: 'client-base', value: base, readonly: true })), btn([icon('copy'), L('Copy URL', '複製網址')], () => copy(base), { id: 'copy-client-base' }), el('label', { for: 'client-model' }, L('Model', '模型'), modelSelect)),
+    protocolStrip,
+    el('div', { class: 'connection-facts' }, el('label', { for: 'client-base' }, 'Base URL', el('input', { id: 'client-base', value: clientBase, readonly: true })), btn([icon('copy'), L('Copy URL', '複製網址')], () => copy(clientBase), { id: 'copy-client-base' }), el('label', { for: 'client-model' }, L('Model', '模型'), modelSelect)),
     el('div', { class: 'connection-mcp-row' },
       el('label', { for: 'client-mcp-url' }, L('MCP Endpoint (Streamable HTTP)', 'MCP 端點（Streamable HTTP）'), el('input', { id: 'client-mcp-url', value: mcpUrl, readonly: true })),
       btn([icon('copy'), L('Copy MCP URL', '複製 MCP 網址')], () => copy(mcpUrl), { id: 'copy-client-mcp' }),
@@ -425,13 +261,16 @@ function modelsPage() {
         badge(mcpOn ? L('MCP enabled', 'MCP 已啟用') : L('MCP disabled', 'MCP 已停用'), mcpOn ? 'teal' : 'amber', false, { id: 'client-mcp-status' }),
         link('settings', mcpOn ? L('Settings →', '設定 →') : L('Enable in Settings →', '到設定啟用 →'), { class: 'button compact quiet' }))),
     el('p', { class: 'help' }, L('Key environment variable: ', '金鑰環境變數：'), mono('GEMINI_GATEWAY_KEY'), L(' · Supply it privately in your client environment. This console never inserts a key into examples.', ' · 請在客戶端環境私下設定。管理台不會將金鑰加入範例。')),
-    el('div', { class: 'segmented', role: 'group', 'aria-label': L('Example language', '範例語言') }, [['curl', 'cURL'], ['python', 'Python'], ['javascript', 'JavaScript'], ['mcp-http', 'MCP (HTTP)'], ['mcp-stdio', 'MCP (stdio)']].map(([key, name]) => btn(name, () => { S.snippet = key; hooks.updateContent(); }, { id: `snippet-${key}`, 'aria-pressed': String(S.snippet === key), 'data-snippet': key }))),
+    el('div', { class: 'segmented', role: 'group', 'aria-label': L('Example language', '範例語言') }, [['curl', 'cURL'], ['claude', 'Claude Code'], ['gemini', 'Gemini CLI'], ['python', 'Python'], ['javascript', 'JavaScript'], ['mcp-http', 'MCP (HTTP)'], ['mcp-stdio', 'MCP (stdio)']].map(([key, name]) => btn(name, () => { S.snippet = key; hooks.updateContent(); }, { id: `snippet-${key}`, 'aria-pressed': String(S.snippet === key), 'data-snippet': key }))),
     el('p', { class: 'help', id: 'client-snippet-help' }, snippetHelp),
     isMcpSnippet && !mcpOn && notice(L('POST /mcp is currently disabled in Settings. Enable it before connecting an MCP client.', 'POST /mcp 目前已在設定中停用，請先啟用再連接 MCP 客戶端。'), 'amber', { id: 'client-mcp-disabled-notice' }),
-    el('pre', { id: 'client-snippet', tabindex: '0', 'aria-label': L('Client connection example', '客戶端連線範例') }, snippet()), el('div', { class: 'row' }, btn([icon('copy'), L('Copy example', '複製範例')], copyClientExample, { id: 'copy-snippet', disabled: !isMcpSnippet && !options.length }), link('keys', L('Manage API keys →', '管理 API 金鑰 →'))),
+    el('pre', { id: 'client-snippet', tabindex: '0', 'aria-label': L('Client connection example', '客戶端連線範例') }, snippet()), el('div', { class: 'row' }, btn([icon('copy'), L('Copy example', '複製範例')], copyClientExample, { id: 'copy-snippet', disabled: !isMcpSnippet && !isOriginCli && !options.length }), link('keys', L('Manage API keys →', '管理 API 金鑰 →'))),
     el('p', { class: 'help', id: 'client-copy-state', role: 'status' }, S.configCopied ? L('Copied in this view, not verified as connected. Run a normal request, then inspect Requests.', '本次畫面已複製，但未驗證連線。請發出正常請求，再到請求頁檢視。') : L('Examples are not executed here. No model request is sent automatically.', '範例不會在此執行，亦不會自動發送模型請求。')))));
   const catalogue = panel(L('Advertised models', '已提供的模型'), L('Reported IDs, not a live access or quota check.', '已回報識別碼，並非即時存取或配額檢查。'), options.length ? options.map(([m]) => el('div', { class: 'model-row' }, el('h3', {}, m), btn([icon('copy'), L('Copy ID', '複製識別碼')], () => copy(m), { id: `copy-model-${m}`, class: 'quiet', 'aria-label': `${L('Copy ID', '複製識別碼', '复制标识')} ${m}` }))) : empty());
-  const capabilities = fold('capabilities-details', L('Supported API, prompt tools & limits', '支援 API、提示詞工具與限制'), body(el('div', { class: 'form-stack' }, notice(L('Tool calling uses the disclosed prompt protocol, not native structured function calling. The caller executes tools; this console does not.', '工具呼叫採用已披露的提示詞協議，並非原生結構化函數呼叫。工具由呼叫端執行，本管理台不會執行。')), el('p', {}, L('Chat Completions and Responses support an explicit text, structured-output, and function subset. Ordinary SSE streams incrementally after a 2,048-byte prefix hold, while structured-output and native_search turns buffer until terminal validation. Replay the complete linked history; opaque continuation is unsupported.', 'Chat Completions 及 Responses 支援明確的文字、結構化輸出與函數子集。一般 SSE 會在保留首 2,048 位元組前綴後增量串流；結構化輸出及 native_search 請求則會緩衝至完成終端驗證。每輪須重播完整關聯歷史；不支援不透明續接。')), el('p', {}, L('Token usage reports gateway heuristic estimates (estimated: true), never official Google billing counters. Native search (native_search: true) is a separate explicit opt-in, not OpenAI web_search. Unsupported options fail explicitly.', 'Token 用量回報閘道估算值（estimated: true），並非官方 Google 計費或精確統計。原生搜尋（native_search: true）須獨立明確啟用，並非 OpenAI 內建 web_search 工具。不支援選項會明確報錯。')))), S.capabilitiesOpen, { class: 'panel section-fold' });
+  const capabilities = fold('capabilities-details', L('Supported API, prompt tools & limits', '支援 API、提示詞工具與限制', '支持 API、提示词工具与限制'), body(el('div', { class: 'form-stack' },
+    notice(L('Tool calling uses the disclosed prompt protocol across OpenAI, Anthropic, and Google Gemini /v1beta routes, not native upstream function calling. The caller executes tools; this console does not.', 'OpenAI、Anthropic 與 Google Gemini /v1beta 端點的工具呼叫均採用已披露的提示詞協議，並非上游原生結構化函數呼叫。工具由呼叫端執行，本管理台不會執行。', 'OpenAI、Anthropic 与 Google Gemini /v1beta 端点的工具调用均采用已披露的提示词协议，并非上游原生结构化函数调用。工具由调用方执行，本管理台不会执行。')),
+    el('p', {}, L('OpenAI (/v1/chat/completions & /v1/responses), Anthropic (/v1/messages & /v1/messages/count_tokens), and Google Gemini (/v1beta/models/* generateContent, streamGenerateContent, & countTokens) share one canonical execution pipeline supporting text, multimodal inputs, structured JSON output, thinking controls, and function tools. Ordinary streams emit incrementally after a 2,048-byte prefix hold, while structured-output and native_search turns buffer until terminal validation. Replay the complete linked history; opaque continuation is unsupported.', 'OpenAI（/v1/chat/completions 及 /v1/responses）、Anthropic（/v1/messages 及 /v1/messages/count_tokens）與 Google Gemini（/v1beta/models/* generateContent、streamGenerateContent 及 countTokens）共用同一標準執行管線，支援文字、多模態輸入、結構化 JSON 輸出、思考控制與函數工具。一般串流會在保留首 2,048 位元組前綴後增量輸出；結構化輸出及 native_search 請求則會緩衝至完成終端驗證。每輪須重播完整關聯歷史；不支援不透明續接。', 'OpenAI（/v1/chat/completions 及 /v1/responses）、Anthropic（/v1/messages 及 /v1/messages/count_tokens）与 Google Gemini（/v1beta/models/* generateContent、streamGenerateContent 及 countTokens）共用同一标准执行管线，支持文本、多模态输入、结构化 JSON 输出、思考控制与函数工具。普通流式响应会在保留前 2,048 字节前缀后增量输出；结构化输出及 native_search 请求则会缓冲至完成终端验证。每轮须重播完整关联历史；不支持不透明续接。')),
+    el('p', {}, L('Token usage and count_tokens / countTokens endpoints report gateway heuristic estimates (estimated: true on OpenAI), never official Google billing counters. Native search (native_search: true or Gemini tools: [{ googleSearch: {} }]) is an explicit opt-in, not OpenAI web_search. Unsupported options fail explicitly.', 'Token 用量與 count_tokens／countTokens 端點回報閘道估算值（OpenAI 標示 estimated: true），並非官方 Google 計費或精確統計。原生搜尋（native_search: true 或 Gemini tools: [{ googleSearch: {} }]）須明確啟用，並非 OpenAI 內建 web_search 工具。不支援選項會明確報錯。', 'Token 用量与 count_tokens／countTokens 端点回报网关估算值（OpenAI 标注 estimated: true），并非官方 Google 计费或精确统计。原生搜索（native_search: true 或 Gemini tools: [{ googleSearch: {} }]）须明确启用，并非 OpenAI 内置 web_search 工具。不支持的选项会明确报错。')))), S.capabilitiesOpen, { class: 'panel section-fold' });
   return [clients, fold('model-catalogue', L('Model IDs', '模型識別碼'), catalogue, false, { class: 'panel section-fold' }), capabilities];
 }
 
@@ -537,36 +376,53 @@ async function toggleRevealKey(k) {
     revealedKeys.set(k.id, secret); hooks.updateContent();
   } catch (error) { if (!stale()) toast(safeError(error)); }
 }
+// null = every account; [] = blocked. Unknown IDs stay visible as amber chips.
+function keyAccessAccounts(ids, accounts) {
+  if (!Array.isArray(ids)) return null;
+  return ids.map(id => {
+    const account = (accounts || []).find(a => a.id === id);
+    return { id, account, name: account ? accountDisplayName(account) : L(`Unknown account (${id})`, `未知帳戶（${id}）`, `未知账户（${id}）`) };
+  });
+}
+function keyAccessCell(k) {
+  const allowed = keyAccessAccounts(k.allowedAccountIds, S.accounts);
+  return el('div', { class: 'key-access-cell', 'data-key-access': k.id }, !allowed
+    ? L('All accounts', '所有帳戶', '所有账户')
+    : allowed.length
+      ? allowed.map(({ id, account, name }) => badge(name, account ? '' : 'amber', false, { title: id }))
+      : badge([icon('warning'), L('Blocked: no accounts allowed', '已封鎖：沒有允許的帳戶', '已阻止：没有允许的账户')], 'rose'));
+}
 function keysPage() {
   const keys = S.keys === null ? null : S.keys.filter(k => !k.revokedAt);
-  const base = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/v1' : `${location.origin}/v1`;
-  const mcpUrl = location.protocol === 'file:' ? '<GATEWAY_ORIGIN>/mcp' : `${location.origin}/mcp`;
+  const origin = gatewayOrigin('<GATEWAY_ORIGIN>');
+  const base = `${origin}/v1`, mcpUrl = `${origin}/mcp`;
   const mcpOn = mcpEndpointEnabled();
+  const endpointItem = (eyebrowText, url, btnText, btnId, hintText, extra = null) =>
+    el('div', { class: 'endpoint-strip-copy' },
+      el('span', { class: 'eyebrow' }, eyebrowText),
+      el('div', { class: 'endpoint-url-row' }, mono(url), btn([icon('copy'), btnText], () => copy(url), { id: btnId, class: 'compact' }), extra),
+      el('p', { class: 'help' }, hintText));
   const endpointStrip = el('section', { class: 'panel endpoint-strip' }, el('div', { class: 'endpoint-strip-main' },
     el('div', { class: 'endpoint-strip-group' },
-      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, L('OPENAI-COMPATIBLE ENDPOINT', 'OPENAI 相容端點')), el('div', { class: 'endpoint-url-row' }, mono(base), btn([icon('copy'), L('Copy Base URL', '複製 Base URL')], () => copy(base), { id: 'copy-keys-base', class: 'compact' }))),
-      el('div', { class: 'endpoint-strip-copy' }, el('span', { class: 'eyebrow' }, L('MCP STREAMABLE HTTP ENDPOINT', 'MCP STREAMABLE HTTP 端點')), el('div', { class: 'endpoint-url-row' }, mono(mcpUrl), btn([icon('copy'), L('Copy MCP URL', '複製 MCP 網址')], () => copy(mcpUrl), { id: 'copy-keys-mcp', class: 'compact' }), badge(mcpOn ? L('Enabled', '已啟用') : L('Disabled', '已停用'), mcpOn ? 'teal' : 'amber', false, { id: 'keys-mcp-status' })))),
-    el('div', { class: 'endpoint-strip-aside' }, el('span', { class: 'help' }, L('Bearer keys authenticate both /v1/* and /mcp client requests and can be copied or revoked here anytime.', 'Bearer 金鑰同時驗證 /v1/* 與 /mcp 客戶端請求，可隨時在此複製或撤銷。')), link('models', L('Client setup →', '客戶端設定 →'), { class: 'button compact quiet' }))));
+      endpointItem(L('OPENAI (/v1)', 'OPENAI（/v1）', 'OPENAI（/v1）'), base, L('Copy Base URL', '複製 Base URL', '复制 Base URL'), 'copy-keys-base', L('Bearer · /v1/chat/completions & /v1/responses', 'Bearer · /v1/chat/completions 與 /v1/responses', 'Bearer · /v1/chat/completions 与 /v1/responses')),
+      endpointItem(L('ANTHROPIC (/v1/messages)', 'ANTHROPIC（/v1/messages）', 'ANTHROPIC（/v1/messages）'), origin, L('Copy Anthropic URL', '複製 Anthropic 網址', '复制 Anthropic 地址'), 'copy-keys-anthropic', L('x-api-key or Bearer · omit /v1 in ANTHROPIC_BASE_URL', 'x-api-key 或 Bearer · ANTHROPIC_BASE_URL 切勿加 /v1', 'x-api-key 或 Bearer · ANTHROPIC_BASE_URL 切勿加 /v1')),
+      endpointItem(L('GOOGLE GEMINI (/v1beta)', 'GOOGLE GEMINI（/v1beta）', 'GOOGLE GEMINI（/v1beta）'), origin, L('Copy Gemini URL', '複製 Gemini 網址', '复制 Gemini 地址'), 'copy-keys-gemini', L('x-goog-api-key / Bearer · omit /v1beta in GOOGLE_GEMINI_BASE_URL', 'x-goog-api-key／Bearer · GOOGLE_GEMINI_BASE_URL 切勿加 /v1beta', 'x-goog-api-key / Bearer · GOOGLE_GEMINI_BASE_URL 切勿加 /v1beta')),
+      endpointItem(L('MCP STREAMABLE HTTP (/mcp)', 'MCP STREAMABLE HTTP（/mcp）', 'MCP STREAMABLE HTTP（/mcp）'), mcpUrl, L('Copy MCP URL', '複製 MCP 網址', '复制 MCP 地址'), 'copy-keys-mcp', L('Bearer · Streamable HTTP JSON-RPC', 'Bearer · Streamable HTTP JSON-RPC', 'Bearer · Streamable HTTP JSON-RPC'), badge(mcpOn ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用'), mcpOn ? 'teal' : 'amber', false, { id: 'keys-mcp-status' }))),
+    el('div', { class: 'endpoint-strip-aside' }, el('p', { class: 'help' }, L('A single Gateway client key authenticates OpenAI /v1/*, Anthropic /v1/messages, Google Gemini /v1beta/*, and /mcp requests, and can be copied or revoked here anytime.', '單一閘道客戶端金鑰可同時驗證 OpenAI /v1/*、Anthropic /v1/messages、Google Gemini /v1beta/* 與 /mcp 請求，可隨時在此複製或撤銷。', '单一网关客户端密钥可同时验证 OpenAI /v1/*、Anthropic /v1/messages、Google Gemini /v1beta/* 与 /mcp 请求，可随时在此复制或撤销。')), link('models', L('Client setup →', '客戶端設定 →', '客户端配置 →'), { class: 'button compact quiet' }))));
   return [endpointStrip,
-    panel(L('Gateway API keys', '閘道 API 金鑰'), L('Only active keys are listed. Revoked keys stop working immediately and are removed from this list.', '只列出有效金鑰。撤銷後會即時失效並從清單移除。'), keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty(L('Keys not loaded', '尚未讀取金鑰'), L('Refresh to retry. No credentials are assumed.', '請重新整理以重試，不會假定任何憑證。'))) : keys.length ? table([t('label'), L('API key', 'API 金鑰'), L('Created', '建立時間'), L('Last used', '上次使用'), L('Actions', '操作')], keys.map(k => {
+    panel(L('Gateway API keys', '閘道 API 金鑰'), L('Only active keys are listed. Revoked keys stop working immediately and are removed from this list.', '只列出有效金鑰。撤銷後會即時失效並從清單移除。'), keys === null ? (S.loading ? el('div', { class: 'loading' }, t('loading')) : empty(L('Keys not loaded', '尚未讀取金鑰'), L('Refresh to retry. No credentials are assumed.', '請重新整理以重試，不會假定任何憑證。'))) : keys.length ? table([t('label'), L('API key', 'API 金鑰'), L('Account access', '帳戶存取', '账户访问'), L('Created', '建立時間'), L('Last used', '上次使用'), L('Actions', '操作')], keys.map(k => {
       const shown = revealedKeys.get(k.id);
       const secretCell = k.copyable === false
         ? el('div', { class: 'key-secret-cell' }, badge(L('Legacy hashed key', '舊版雜湊金鑰')), el('span', { class: 'subline' }, L('Create a new key to enable copying', '建立新金鑰即可隨時複製')))
         : el('div', { class: 'key-secret-cell' }, el('code', { class: `mono key-preview${shown ? ' is-revealed' : ''}`, 'data-key-preview': k.id }, shown || k.preview || 'gsk_••••••••••••'), btn([icon(shown ? 'eyeOff' : 'eye'), shown ? L('Hide', '隱藏') : L('Show', '顯示')], () => toggleRevealKey(k), { class: 'compact quiet', 'data-action': 'reveal-key', 'data-id': k.id, 'aria-pressed': String(Boolean(shown)), 'aria-label': `${shown ? L('Hide', '隱藏') : L('Show', '顯示')} ${k.label || ''}`.trim() }));
       const actionCell = el('div', { class: 'row key-actions' },
         btn([icon('copy'), L('Copy key', '複製金鑰')], () => copyApiKey(k), { class: 'compact', 'data-action': 'copy-key', 'data-id': k.id, disabled: k.copyable === false, 'aria-label': `${L('Copy key', '複製金鑰', '复制密钥')} ${k.label || ''}`.trim(), title: k.copyable === false ? L('Legacy key stored as hash only; create a new key to copy.', '舊版金鑰僅儲存雜湊值；請建立新金鑰以支援複製。') : L('Copy full API key to clipboard', '複製完整 API 金鑰到剪貼簿') }),
+        btn(L('Edit', '編輯', '编辑'), () => hooks.editKey(k), { class: 'compact', 'data-action': 'edit-key', 'data-id': k.id, 'aria-label': `${L('Edit', '編輯', '编辑')} ${k.label || ''}`.trim() }),
         btn(L('Revoke', '撤銷'), () => hooks.revokeKey(k), { class: 'compact danger', 'data-action': 'revoke-key', 'data-id': k.id, 'aria-label': `${L('Revoke', '撤銷', '撤销')} ${k.label || ''}`.trim() }));
-      return [k.label || '—', secretCell, date(k.createdAt), date(k.lastUsedAt), actionCell];
+      return [k.label || '—', secretCell, keyAccessCell(k), date(k.createdAt), date(k.lastUsedAt), actionCell];
     }), t('keys')) : empty(L('No active API keys', '沒有有效 API 金鑰'), L('Create a separate key for each client so you can copy or revoke it independently.', '為每個客戶端建立獨立金鑰，方便隨時複製或撤銷。')))];
 }
 
-function isSafeCommitRejectionEntry([reason, count]) {
-  return (
-    /^[a-z_]{1,40}$/.test(reason) &&
-    reason !== '__proto__' && reason !== 'prototype' && reason !== 'constructor' &&
-    typeof count === 'number' && Number.isSafeInteger(count) && count > 0
-  );
-}
 function prefixCacheStatsText(pc) {
   if (!pc || typeof pc !== 'object') return '';
   const kb = (Number(pc.savedWireBytes || 0) / 1024).toFixed(1);
@@ -774,6 +630,26 @@ function prefixCachePage() {
 
 function settingsPage() {
   const settings = S.settings || {}, draft = { ...Object.fromEntries(editableSettings.map(k => [k, settings[k]])), ...(S.draft || {}) };
+  const liveValidationLocked = settings.liveValidationLocked === true;
+  const effectiveEffort = settings.effectiveDefaultReasoningEffort || 'high';
+  const effectiveRetryCap = Number.isInteger(settings.effectiveMaxRecoveryRetries)
+    ? String(settings.effectiveMaxRecoveryRetries)
+    : L('built-in (2 tool/schema, 1 other)', '內建預設（工具/結構化 2，其餘 1）', '内置默认（工具/结构化 2，其余 1）');
+  const effortOptions = [
+    ['', L(`Inherit env / default (${effectiveEffort})`, `繼承環境變數／預設（${effectiveEffort}）`, `继承环境变量／默认（${effectiveEffort}）`)],
+    ['none', L('none (off / level 0)', 'none（關閉／等級 0）', 'none（关闭／等级 0）')],
+    ['minimal', L('minimal (level 0)', 'minimal（極低／等級 0）', 'minimal（极低／等级 0）')],
+    ['low', L('low (level 1)', 'low（低／等級 1）', 'low（低／等级 1）')],
+    ['medium', L('medium (level 4)', 'medium（中／等級 4）', 'medium（中／等级 4）')],
+    ['high', L('high (level 2, default)', 'high（高／等級 2，預設）', 'high（高／等级 2，默认）')],
+    ['xhigh', L('xhigh (level 2)', 'xhigh（最高同步／等級 2）', 'xhigh（最高同步／等级 2）')],
+  ];
+  const retryCapOptions = [
+    ['', L(`Inherit env / default (${effectiveRetryCap})`, `繼承環境變數／預設（${effectiveRetryCap}）`, `继承环境变量／默认（${effectiveRetryCap}）`)],
+    ['0', L('0 — No non-transport retries', '0 — 不重試非傳輸錯誤', '0 — 不重试非传输错误')],
+    ['1', L('1 — At most 1 retry (saves quota)', '1 — 最多重試 1 次（省配額）', '1 — 最多重试 1 次（省配额）')],
+    ['2', L('2 — Up to 2 tool/schema retries (default)', '2 — 工具／結構化最多 2 次（預設）', '2 — 工具／结构化最多 2 次（默认）')],
+  ];
   const names = {
     timeoutMs: L('Request timeout (ms)', '請求逾時（毫秒）'),
     maxConcurrent: L('Max concurrent requests', '最大同時請求數'),
@@ -795,11 +671,66 @@ function settingsPage() {
       field('queueWaitMs', { min: '0', max: '90000', validate: v => (v !== '' && Number.isInteger(v) && v !== 0 && (v < 100 || v > 90000)) ? L('Use 0 (disabled) or 100–90000 ms.', '請填寫 0（關閉）或 100–90000 毫秒。', '请填写 0（关闭）或 100–90000 毫秒。') : '', help: L('Default 0 keeps fail-fast HTTP 429. Set 100–90000 ms (e.g. 15000) to hold burst traffic in a bounded FIFO queue until an account or global slot frees up. Applies immediately on save.', '預設 0 維持即時回傳 HTTP 429。設為 100–90000 毫秒（例如 15000）可將突發請求放入有界 FIFO 佇列等候空位，儲存後即時生效。', '默认 0 保持即时返回 HTTP 429。设为 100–90000 毫秒（例如 15000）可将突发请求放入有界 FIFO 队列等待空位，保存后立即生效。') }),
       field('queueMaxPending', { min: '1', max: '32', help: L('Maximum queued requests when burst queueing is enabled (1–32, default 16; also capped at 16 MiB queued payload and 96 active+queued sockets).', '啟用排隊時最多等候請求數（1–32，預設 16；同時受 16 MiB 排隊總量與 96 並行連線預留上限保護）。', '启用排队时最多等待请求数（1–32，默认 16；同时受 16 MiB 排队总量与 96 并行连接预留上限保护）。') }),
       field('downgradeBackoffRetries', { min: '0', max: '2', help: L('Default 0 (off). Set 1–2 to retry transient quota-downgrade 429 (downgradeReason=8) on the same account with 4–9s jittered pacing when no alternative account is available. Hard exhaustion (429) never retries.', '預設 0（關閉）。設為 1–2 時，若無其他可用帳號且遇到瞬時降級 429（downgradeReason=8），會在同帳號持位退避 4–9 秒重試；真正的配額耗盡絕不重試。', '默认 0（关闭）。设为 1–2 时，若无其他可用账号且遇到瞬时降级 429（downgradeReason=8），会在同账号持位退避 4–9 秒重试；真正的配额耗尽绝不重试。') }))),
+    el('fieldset', {},
+      el('legend', {}, L('Model defaults & reasoning', '模型預設與思考模式', '模型默认与思考模式')),
+      el('div', { class: 'form-grid' },
+        (() => {
+          const sel = el('select', {
+            id: 'setting-defaultReasoningEffort',
+            name: 'defaultReasoningEffort',
+            disabled: S.settingsBusy,
+            'aria-describedby': 'help-defaultReasoningEffort',
+            onChange: event => changed('defaultReasoningEffort', event.target.value),
+          }, effortOptions.map(([v, label]) => el('option', { value: v }, label)));
+          sel.value = String(draft.defaultReasoningEffort ?? '');
+          return el('label', { for: 'setting-defaultReasoningEffort' },
+            L('Default reasoning effort (when omitted by client)', '預設思考強度（客戶端未指定時）', '默认思考强度（客户端未指定时）'),
+            sel,
+            el('span', { class: 'help', id: 'help-defaultReasoningEffort' }, L(`Currently active: ${effectiveEffort}. Applies when requests omit reasoning_effort / thinking_level (never selects asynchronous Deep Think; native_youtube keeps safe default high). Inherit reads GEMINI_DEFAULT_REASONING_EFFORT.`, `目前生效：${effectiveEffort}。於請求省略 reasoning_effort／thinking_level 時套用（絕不啟用非同步 Deep Think；native_youtube 維持安全預設 high）。選「繼承」會讀取 GEMINI_DEFAULT_REASONING_EFFORT。`, `当前生效：${effectiveEffort}。在请求省略 reasoning_effort／thinking_level 时应用（绝不启用异步 Deep Think；native_youtube 保持安全默认 high）。选择“继承”将读取 GEMINI_DEFAULT_REASONING_EFFORT。`)),
+          );
+        })(),
+        (() => {
+          const sel = el('select', {
+            id: 'setting-maxRecoveryRetries',
+            name: 'maxRecoveryRetries',
+            disabled: S.settingsBusy,
+            'aria-describedby': 'help-maxRecoveryRetries',
+            onChange: event => changed('maxRecoveryRetries', event.target.value === '' ? null : Number(event.target.value)),
+          }, retryCapOptions.map(([v, label]) => el('option', { value: v }, label)));
+          sel.value = draft.maxRecoveryRetries === null || draft.maxRecoveryRetries === undefined ? '' : String(draft.maxRecoveryRetries);
+          return el('label', { for: 'setting-maxRecoveryRetries' },
+            L('Max non-transport recovery retries (0–2)', '非傳輸自動重試上限（0–2）', '非传输自动重试上限（0–2）'),
+            sel,
+            el('span', { class: 'help', id: 'help-maxRecoveryRetries' }, L(`Currently active: ${effectiveRetryCap}. Caps bounded retries on tool_protocol, structured_output, empty_response, provider_soft_error, and incomplete_response without disabling transport retries or quota failover. Inherit reads GEMINI_MAX_RECOVERY_RETRIES.`, `目前生效：${effectiveRetryCap}。限制 tool_protocol、structured_output、empty_response 等非傳輸重試次數，不影響傳輸重試與配額轉移。選「繼承」會讀取 GEMINI_MAX_RECOVERY_RETRIES。`, `当前生效：${effectiveRetryCap}。限制 tool_protocol、structured_output、empty_response 等非传输重试次数，不影响传输重试和配额转移。选择“继承”将读取 GEMINI_MAX_RECOVERY_RETRIES。`)),
+          );
+        })(),
+      ),
+      el('label', { for: 'setting-chatStreamThoughts', class: 'check-label' },
+        el('input', { id: 'setting-chatStreamThoughts', name: 'chatStreamThoughts', type: 'checkbox', role: 'switch', checked: draft.chatStreamThoughts === true, disabled: S.settingsBusy, 'aria-describedby': 'chat-stream-thoughts-help', onChange: event => changed('chatStreamThoughts', event.target.checked) }),
+        L('Stream model thoughts (reasoning_content) on Chat Completions', '於 Chat Completions 串流輸出思考內容（reasoning_content）', '在 Chat Completions 流式输出思考内容（reasoning_content）')),
+      el('p', { class: 'help', id: 'chat-stream-thoughts-help' }, L('Off by default (env default: GATEWAY_CHAT_STREAM_THOUGHTS=1). Enabling streams verified native thoughts early, which commits HTTP 200 and disables post-thought pre-output retries on that turn.', '預設關閉（環境變數預設：GATEWAY_CHAT_STREAM_THOUGHTS=1）。開啟後會提早串流輸出思考內容並提交 HTTP 200，該回合一旦開始輸出思考即不再進行輸出前重試。', '默认关闭（环境变量默认：GATEWAY_CHAT_STREAM_THOUGHTS=1）。开启后会提前流式输出思考内容并提交 HTTP 200，该回合一旦开始输出思考即不再进行输出前重试。')),
+    ),
+    el('fieldset', {},
+      el('legend', {}, L('Failover & automatic recovery', '故障轉移與自動恢復', '故障转移与自动恢复')),
+      liveValidationLocked && notice(L('Locked OFF in live-validation mode (GATEWAY_LIVE_VALIDATION=1). Restart without GATEWAY_LIVE_VALIDATION=1 to enable failover or recovery.', '目前處於即時驗證模式（GATEWAY_LIVE_VALIDATION=1），故障轉移與自動恢復已鎖定關閉。請移除該環境變數後重啟再啟用。', '当前处于实时验证模式（GATEWAY_LIVE_VALIDATION=1），故障转移与自动恢复已锁定关闭。请移除该环境变量后重启再启用。'), 'amber', { id: 'live-validation-lock-note' }),
+      el('label', { for: 'setting-quotaFailoverEnabled', class: 'check-label' },
+        el('input', { id: 'setting-quotaFailoverEnabled', name: 'quotaFailoverEnabled', type: 'checkbox', role: 'switch', checked: draft.quotaFailoverEnabled === true, disabled: S.settingsBusy || liveValidationLocked, 'aria-describedby': 'quota-failover-help', onChange: event => changed('quotaFailoverEnabled', event.target.checked) }),
+        L('Enable quota failover across eligible pool accounts', '啟用配額耗盡跨帳戶故障轉移', '启用配额耗尽跨账户故障转移')),
+      el('p', { class: 'help', id: 'quota-failover-help' }, L('Env default: GATEWAY_QUOTA_FAILOVER=1. Switches to another eligible account on explicit quota exhaustion or insufficient-budget refusals before output starts.', '環境變數預設：GATEWAY_QUOTA_FAILOVER=1。於首字輸出前遇到明確配額耗盡或額度不足時，自動切換至池中其他合資格帳戶。', '环境变量默认：GATEWAY_QUOTA_FAILOVER=1。在首字输出前遇到明确配额耗尽或额度不足时，自动切换至池中其他合资格账户。')),
+      el('label', { for: 'setting-emptyResponseFailoverEnabled', class: 'check-label' },
+        el('input', { id: 'setting-emptyResponseFailoverEnabled', name: 'emptyResponseFailoverEnabled', type: 'checkbox', role: 'switch', checked: draft.emptyResponseFailoverEnabled === true, disabled: S.settingsBusy || liveValidationLocked, 'aria-describedby': 'empty-failover-help', onChange: event => changed('emptyResponseFailoverEnabled', event.target.checked) }),
+        L('Enable verified empty-response failover', '啟用已驗證空回應故障轉移', '启用已验证空响应故障转移')),
+      el('p', { class: 'help', id: 'empty-failover-help' }, L('Env default: GATEWAY_EMPTY_RESPONSE_FAILOVER=1. Retries once on a verified empty ordinary response before output starts.', '環境變數預設：GATEWAY_EMPTY_RESPONSE_FAILOVER=1。遇到經完整驗證的空白回應時，於輸出前自動重試一次。', '环境变量默认：GATEWAY_EMPTY_RESPONSE_FAILOVER=1。遇到经完整验证的空白响应时，在输出前自动重试一次。')),
+      el('label', { for: 'setting-automaticRecoveryEnabled', class: 'check-label' },
+        el('input', { id: 'setting-automaticRecoveryEnabled', name: 'automaticRecoveryEnabled', type: 'checkbox', role: 'switch', checked: draft.automaticRecoveryEnabled === true, disabled: S.settingsBusy || liveValidationLocked, 'aria-describedby': 'auto-recovery-help', onChange: event => changed('automaticRecoveryEnabled', event.target.checked) }),
+        L('Enable integrated automatic recovery & request resumption', '啟用整合自動恢復與斷線續接', '启用集成自动恢复与断线续接')),
+      el('p', { class: 'help', id: 'auto-recovery-help' }, L('Env default: GATEWAY_AUTOMATIC_RECOVERY=1. Recovers bounded pre-output transport, empty, soft-error, structured-output, and tool-format failures and enables in-flight request resumption.', '環境變數預設：GATEWAY_AUTOMATIC_RECOVERY=1。於首字輸出前自動恢復傳輸中斷、空回應、軟錯誤與工具格式錯誤，並啟用進行中請求的斷線續接。', '环境变量默认：GATEWAY_AUTOMATIC_RECOVERY=1。在首字输出前自动恢复传输中断、空响应、软错误与工具格式错误，并启用进行中请求的断线续接。')),
+    ),
     el('fieldset', {}, el('legend', {}, L('Sticky routing sessions', '固定路由工作階段')), el('div', { class: 'form-grid' }, field('sessionTtlMs'), field('maxSessions'))),
     el('fieldset', {}, el('legend', {}, L('Remote image URLs', '遠端圖片網址')), el('label', { for: 'setting-allowRemoteImages', class: 'check-label' }, el('input', { id: 'setting-allowRemoteImages', name: 'allowRemoteImages', type: 'checkbox', role: 'switch', checked: draft.allowRemoteImages === true, disabled: S.settingsBusy, 'aria-describedby': 'remote-images-help', onChange: event => changed('allowRemoteImages', event.target.checked) }), L('Allow remote image URLs', '允許遠端圖片 URL')), el('p', { class: 'help', id: 'remote-images-help' }, L('Off by default. When enabled, the gateway downloads public images and uploads them to Google. The image host sees the gateway IP. Public-address, redirect, size and timeout protections always apply. Base64 images are unaffected. Save to apply to new requests; requests already running may finish.', '預設關閉。開啟後，閘道會下載公網圖片並上傳 Google；圖片網站會見到閘道 IP。公網位址、重新導向、大小及逾時保護一直有效。Base64 圖片不受影響。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
     el('fieldset', {}, el('legend', {}, L('MCP endpoint (POST /mcp)', 'MCP 端點（POST /mcp）')), el('label', { for: 'setting-mcpEnabled', class: 'check-label' }, el('input', { id: 'setting-mcpEnabled', name: 'mcpEnabled', type: 'checkbox', role: 'switch', checked: draft.mcpEnabled !== false, disabled: S.settingsBusy, 'aria-describedby': 'mcp-enabled-help', onChange: event => changed('mcpEnabled', event.target.checked) }), L('Enable MCP Streamable HTTP endpoint', '啟用 MCP Streamable HTTP 端點')), el('p', { class: 'help', id: 'mcp-enabled-help' }, L('On by default. Exposes ask_gemini, gemini_search, and gemini_quota at POST /mcp using the same Bearer API keys, Origin allowlist, and multi-account pool. Local image file paths are blocked on HTTP /mcp. Save to apply to new requests; requests already running may finish.', '預設開啟。於 POST /mcp 提供 ask_gemini、gemini_search 與 gemini_quota 工具，共用 Bearer API 金鑰、Origin 白名單及多帳戶路由池；HTTP /mcp 會封鎖本機圖片檔案路徑。儲存後套用至新請求；已執行的請求可能繼續完成。'))),
     el('fieldset', {}, el('legend', {}, L('Native YouTube analysis (native_youtube)', '原生 YouTube 影片分析（native_youtube）', '原生 YouTube 视频分析（native_youtube）')), el('label', { for: 'setting-nativeYoutubeEnabled', class: 'check-label' }, el('input', { id: 'setting-nativeYoutubeEnabled', name: 'nativeYoutubeEnabled', type: 'checkbox', role: 'switch', checked: draft.nativeYoutubeEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'native-youtube-help native-youtube-risk', onChange: event => changed('nativeYoutubeEnabled', event.target.checked) }), L('Enable Native YouTube video analysis', '啟用原生 YouTube 影片分析', '启用原生 YouTube 视频分析')), el('p', { class: 'help', id: 'native-youtube-help' }, L('Off by default (can also be defaulted via GATEWAY_NATIVE_YOUTUBE=1|0 or set via gemini-gateway native-youtube). Enables native_youtube on /v1/* and gemini_youtube on POST /mcp using Google native youtube_tool. native_search stays temporaryChat: true; explicit gemini-neon/gemini-carbon/gemini-helium turns use persisted (non-temporary) chat because temporaryChat makes upstream ignore the requested mode. Save to apply to new requests.', '預設關閉（亦可透過 GATEWAY_NATIVE_YOUTUBE=1|0 設預設值，或用 gemini-gateway native-youtube 指令控制）。開啟後於 /v1/* 提供 native_youtube 及於 POST /mcp 提供 gemini_youtube；native_search 維持臨時對話（temporaryChat: true）；gemini-neon／gemini-carbon／gemini-helium 等指定模式回合必須使用非臨時對話（會寫入 Gemini 歷史），因為 temporaryChat 會令上游忽略指定模式。儲存後套用至新請求。', '默认关闭（也可通过 GATEWAY_NATIVE_YOUTUBE=1|0 设置默认值，或用 gemini-gateway native-youtube 命令控制）。开启后在 /v1/* 提供 native_youtube 并在 POST /mcp 提供 gemini_youtube；native_search 维持临时对话（temporaryChat: true）；gemini-neon／gemini-carbon／gemini-helium 等指定模式回合必须使用非临时对话（会写入 Gemini 历史），因为 temporaryChat 会让上游忽略指定模式。保存后应用于新请求。')), notice(L('Risk & boundary: Google upstream has no YouTube-only scope — each native_youtube turn temporarily disables temporaryChat with global native tools enabled. The gateway rejects and withholds any response reporting other native tools (502) and runs best-effort DeleteConversation cleanup afterward, but cannot prevent Google server-side from attempting connected personal extensions (e.g. Gmail/Drive) under prompt injection, and a network error during cleanup may leave that conversation in Gemini history (conversationCleanedUp: false). Enable only for trusted callers, or disable personal Workspace extensions / use a dedicated Google account when sharing access.', '風險與邊界：Google 上游協議沒有「僅限 YouTube」權限鎖，每次 native_youtube 回合均須暫時停用 temporaryChat 並開啟全域原生工具。閘道會攔截並扣留任何回報非 YouTube 工具的回應（502），並於結束後盡力以 DeleteConversation 刪除該對話，但無法阻止 Google 伺服器端在遭遇提示詞注入時嘗試存取已連結的個人擴充功能（如 Gmail／Drive）；若刪除時斷網，該回合亦可能殘留於 Gemini 歷史紀錄（conversationCleanedUp: false）。建議只對受信任呼叫端啟用；如需共用存取，請關閉個人 Workspace 擴充功能或改用不含私人資料的獨立帳號。', '风险与边界：Google 上游协议没有“仅限 YouTube”权限锁，每次 native_youtube 回合均须暂时停用 temporaryChat 并开启全局原生工具。网关会拦截并扣留任何回报非 YouTube 工具的响应（502），并在结束后尽力通过 DeleteConversation 删除该对话，但无法阻止 Google 服务器端在遭遇提示词注入时尝试访问已关联的个人扩展（如 Gmail/Drive）；若删除时断网，该回合也可能残留在 Gemini 历史记录中（conversationCleanedUp: false）。建议仅对受信任调用方启用；如需共享访问，请关闭个人 Workspace 扩展或改用不含私人数据的独立账号。'), 'amber', { id: 'native-youtube-risk' })),
-    el('fieldset', {}, el('legend', {}, L('Prefix cache (Robin continuation)', '前綴重用（Robin 對話續接）', '前缀复用（Robin 对话续接）')), el('label', { for: 'setting-prefixCacheEnabled', class: 'check-label' }, el('input', { id: 'setting-prefixCacheEnabled', name: 'prefixCacheEnabled', type: 'checkbox', role: 'switch', checked: draft.prefixCacheEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'prefix-cache-help', onChange: event => changed('prefixCacheEnabled', event.target.checked) }), L('Enable stateless prefix-cache continuation', '啟用無狀態前綴重用續接', '启用无状态前缀复用续接')), S.overview?.prefixCache && el('p', { class: 'help mono', id: 'prefix-cache-stats' }, prefixCacheStatsText(S.overview.prefixCache)), el('div', { class: 'actions' }, link('prefix-cache', [icon('prefix-cache'), L('Inspect & clear live handles →', '檢視與清理即時游標 →', '查看与清理实时游标 →')], { id: 'settings-prefix-cache-link', class: 'button compact quiet' })), el('p', { class: 'help', id: 'prefix-cache-help' }, L('On by default (set GATEWAY_PREFIX_CACHE=0 to opt out; cursor limits tunable at startup via GATEWAY_PREFIX_CACHE_MAX_ENTRIES and GATEWAY_PREFIX_CACHE_MAX_PER_OWNER). Reuses in-memory Robin continuation handles for exact-matching conversation prefixes (note: explicit gemini-neon/gemini-carbon/gemini-helium turns are persisted in the Google account Gemini history; only Auto/mode 6 stay temporaryChat: true) so multi-turn text and prompt-tool sessions send only the new delta and avoid creating a new Gemini history chat on every turn (prompt-payload bytes saved only; no guaranteed proportional drop in weekly quota). Clients remain 100% stateless; structured output (response_format), native search, and native YouTube bypass automatically (and turns adding new media in the delta fall back to full replay, while gemini-auto and text follow-ups after historical media stay eligible), and stale handles fall back seamlessly to full replay. Enabling this option overrides store: false for continuation caching only (store: true still returns HTTP 400): cursors live in RAM only, are isolated per API key, and stay reusable for up to 60 minutes idle or 3 hours total; the prefix cache keeps no retrievable responses. Turning off immediately clears in-memory cursors.', '預設開啟（可透過 GATEWAY_PREFIX_CACHE=0 停用；游標上限可於啟動時以 GATEWAY_PREFIX_CACHE_MAX_ENTRIES 及 GATEWAY_PREFIX_CACHE_MAX_PER_OWNER 調整）。對完全吻合的對話前綴重用記憶體中的 Robin 續接控制碼（注意：gemini-neon／gemini-carbon／gemini-helium 等指定模式回合會寫入 Google 帳戶的 Gemini 歷史；只有 Auto／mode 6 維持 temporaryChat: true），讓多輪文字與工具迴圈只傳送新 Delta 並大幅減少 Gemini 歷史對話堆積（只節省提示內容位元組，不保證每週配額按比例下降）。客戶端維持 100% 無狀態；結構化輸出（response_format）、原生搜尋與原生 YouTube 會自動略過（而新 Delta 夾帶媒體／檔案附件的回合會改用完整重播，gemini-auto 及歷史媒體後的純文字追問則仍可重用），失效控制碼則於首字輸出前無縫回退完整重播。啟用此選項會忽略 store: false，但僅用於續接控制碼（store: true 仍然回傳 HTTP 400）：游標只存於記憶體、按 API 金鑰隔離，最長於閒置 60 分鐘或建立後 3 小時內可重用；此重用機制不會保存任何可供日後檢索的回覆。關閉時會立即清空記憶體游標。', '默认开启（可通过 GATEWAY_PREFIX_CACHE=0 停用；游标上限可在启动时通过 GATEWAY_PREFIX_CACHE_MAX_ENTRIES 和 GATEWAY_PREFIX_CACHE_MAX_PER_OWNER 调整）。对完全匹配的对话前缀复用内存中的 Robin 续接句柄（注意：gemini-neon／gemini-carbon／gemini-helium 等指定模式回合会写入 Google 账户的 Gemini 历史；只有 Auto／mode 6 维持 temporaryChat: true），让多轮文本与工具循环只发送新 Delta 并大幅减少 Gemini 历史对话堆积（仅节省提示内容字节，不保证每周配额按比例下降）。客户端保持 100% 无状态；结构化输出（response_format）、原生搜索与原生 YouTube 会自动跳过（而新 Delta 夹带媒体／文件附件的回合会改用完整重播，gemini-auto 及历史媒体后的纯文本追问仍可复用），失效句柄在首字输出前无缝回退完整重播。启用此选项会忽略 store: false，但仅用于续接句柄（store: true 仍返回 HTTP 400）：游标只保存在内存、按 API 密钥隔离，最长在闲置 60 分钟或创建后 3 小时内可复用；此复用机制不会保存任何可供日后检索的回复。关闭时会立即清空内存游标。'))),
+    el('fieldset', {}, el('legend', {}, L('Prefix cache (Robin continuation)', '前綴重用（Robin 對話續接）', '前缀复用（Robin 对话续接）')), el('label', { for: 'setting-prefixCacheEnabled', class: 'check-label' }, el('input', { id: 'setting-prefixCacheEnabled', name: 'prefixCacheEnabled', type: 'checkbox', role: 'switch', checked: draft.prefixCacheEnabled === true, disabled: S.settingsBusy, 'aria-describedby': 'prefix-cache-help', onChange: event => changed('prefixCacheEnabled', event.target.checked) }), L('Enable stateless prefix-cache continuation', '啟用無狀態前綴重用續接', '启用无状态前缀复用续接')), S.overview?.prefixCache && el('p', { class: 'help mono', id: 'prefix-cache-stats' }, prefixCacheStatsText(S.overview.prefixCache)), el('div', { class: 'actions' }, link('prefix-cache', [icon('prefix-cache'), L('Inspect & clear live handles →', '檢視與清理即時游標 →', '查看与清理实时游标 →')], { id: 'settings-prefix-cache-link', class: 'button compact quiet' })), el('p', { class: 'help', id: 'prefix-cache-help' }, L('On by default (set GATEWAY_PREFIX_CACHE=0 to opt out; cursor limits tunable at startup via GATEWAY_PREFIX_CACHE_MAX_ENTRIES and GATEWAY_PREFIX_CACHE_MAX_PER_OWNER). Reuses in-memory Robin continuation handles for exact-matching conversation prefixes (note: explicit gemini-neon/gemini-carbon/gemini-helium turns are persisted in the Google account Gemini history; only Auto/mode 6 stay temporaryChat: true) so multi-turn text and prompt-tool sessions send only the new delta and avoid creating a new Gemini history chat on every turn (prompt-payload bytes saved only; no guaranteed proportional drop in weekly quota). Clients remain 100% stateless; structured output (response_format), native search, and native YouTube bypass automatically (and turns adding new media in the delta fall back to full replay, while gemini-auto and text follow-ups after historical media stay eligible), and stale handles fall back seamlessly to full replay. Enabling this option overrides store: false for continuation caching only (store: true still returns HTTP 400): cursors live in RAM only, are isolated per API key, and stay reusable for up to 60 minutes idle or 3 hours total by default; the prefix cache keeps no retrievable responses. Turning off immediately clears in-memory cursors.', '預設開啟（可透過 GATEWAY_PREFIX_CACHE=0 停用；游標上限可於啟動時以 GATEWAY_PREFIX_CACHE_MAX_ENTRIES 及 GATEWAY_PREFIX_CACHE_MAX_PER_OWNER 調整）。對完全吻合的對話前綴重用記憶體中的 Robin 續接控制碼（注意：gemini-neon／gemini-carbon／gemini-helium 等指定模式回合會寫入 Google 帳戶的 Gemini 歷史；只有 Auto／mode 6 維持 temporaryChat: true），讓多輪文字與工具迴圈只傳送新 Delta 並大幅減少 Gemini 歷史對話堆積（只節省提示內容位元組，不保證每週配額按比例下降）。客戶端維持 100% 無狀態；結構化輸出（response_format）、原生搜尋與原生 YouTube 會自動略過（而新 Delta 夾帶媒體／檔案附件的回合會改用完整重播，gemini-auto 及歷史媒體後的純文字追問則仍可重用），失效控制碼則於首字輸出前無縫回退完整重播。啟用此選項會忽略 store: false，但僅用於續接控制碼（store: true 仍然回傳 HTTP 400）：游標只存於記憶體、按 API 金鑰隔離，最長於閒置 60 分鐘或建立後 3 小時內可重用；此重用機制不會保存任何可供日後檢索的回覆。關閉時會立即清空記憶體游標。', '默认开启（可通过 GATEWAY_PREFIX_CACHE=0 停用；游标上限可在启动时通过 GATEWAY_PREFIX_CACHE_MAX_ENTRIES 和 GATEWAY_PREFIX_CACHE_MAX_PER_OWNER 调整）。对完全匹配的对话前缀复用内存中的 Robin 续接句柄（注意：gemini-neon／gemini-carbon／gemini-helium 等指定模式回合会写入 Google 账户的 Gemini 历史；只有 Auto／mode 6 维持 temporaryChat: true），让多轮文本与工具循环只发送新 Delta 并大幅减少 Gemini 历史对话堆积（仅节省提示内容字节，不保证每周配额按比例下降）。客户端保持 100% 无状态；结构化输出（response_format）、原生搜索与原生 YouTube 会自动跳过（而新 Delta 夹带媒体／文件附件的回合会改用完整重播，gemini-auto 及历史媒体后的纯文本追问仍可复用），失效句柄在首字输出前无缝回退完整重播。启用此选项会忽略 store: false，但仅用于续接句柄（store: true 仍返回 HTTP 400）：游标只保存在内存、按 API 密钥隔离，最长在闲置 60 分钟或创建后 3 小时内可复用；此复用机制不会保存任何可供日后检索的回复。关闭时会立即清空内存游标。'))),
     el('fieldset', {}, el('legend', {}, L('Auto-delete Gemini conversations', '自動刪除 Gemini 對話', '自动删除 Gemini 对话')), el('label', { for: 'setting-autoDeleteConversations', class: 'check-label' }, el('input', { id: 'setting-autoDeleteConversations', name: 'autoDeleteConversations', type: 'checkbox', role: 'switch', checked: draft.autoDeleteConversations === true, disabled: S.settingsBusy, 'aria-describedby': 'auto-delete-help', onChange: event => changed('autoDeleteConversations', event.target.checked) }), L('Auto-delete retired Gemini conversations (request-triggered, default OFF)', '自動刪除已淘汰的 Gemini 對話（請求觸發，預設關閉）', '自动删除已淘汰的 Gemini 对话（请求触发，默认关闭）')), S.overview?.prefixCache?.autoCleanup && el('p', { class: 'help mono', id: 'auto-delete-stats' }, L(`Auto-cleanup: ${num(S.overview.prefixCache.autoCleanup.deleted ?? 0)} deleted · ${num(S.overview.prefixCache.autoCleanup.pending ?? 0)} pending · ${num(S.overview.prefixCache.autoCleanup.failed ?? 0)} failed · ${num(S.overview.prefixCache.autoCleanup.skippedActive ?? 0)} skipped active`, `自動清理：已刪除 ${num(S.overview.prefixCache.autoCleanup.deleted ?? 0)} · 待處理 ${num(S.overview.prefixCache.autoCleanup.pending ?? 0)} · 失敗 ${num(S.overview.prefixCache.autoCleanup.failed ?? 0)} · 略過活躍 ${num(S.overview.prefixCache.autoCleanup.skippedActive ?? 0)}`, `自动清理：已删除 ${num(S.overview.prefixCache.autoCleanup.deleted ?? 0)} · 待处理 ${num(S.overview.prefixCache.autoCleanup.pending ?? 0)} · 失败 ${num(S.overview.prefixCache.autoCleanup.failed ?? 0)} · 跳过活跃 ${num(S.overview.prefixCache.autoCleanup.skippedActive ?? 0)}`)), el('p', { class: 'help', id: 'auto-delete-help' }, L('Off by default (set GATEWAY_AUTO_DELETE_CONVERSATIONS=1 to opt in). Uses zero background timers: sweeps up to 2 retired conversations per incoming /v1/* request or turn completion when handles expire, get evicted, or finish uncached/failed/aborted. Active cached conversations are never deleted.', '預設關閉（可透過 GATEWAY_AUTO_DELETE_CONVERSATIONS=1 啟用）。不使用任何背景計時器，僅於新請求進入或回合結束時觸發清理（每次最多 2 筆），刪除已從前綴重用淘汰、未命中重用或失敗／中斷的非臨時對話；仍在使用中的重用游標對話不會被刪除。', '默认关闭（可通过 GATEWAY_AUTO_DELETE_CONVERSATIONS=1 启用）。不使用任何后台定时器，仅在新请求进入或回合结束时触发清理（每次最多 2 条），删除已从前缀缓存淘汰、未命中缓存或失败／中断的非临时对话；仍在使用的缓存对话不会被删除。'))),
     (() => {
       const uaPattern = /^[\x21-\x7e](?:[\x20-\x7e]{0,254}[\x21-\x7e])?$/;
@@ -873,9 +804,41 @@ function settingsPage() {
     notice(S.settingsError || (S.settingsSaved ? t('saved') : ''), S.settingsError ? 'rose' : 'teal', { id: 'settings-feedback', role: S.settingsError ? 'alert' : 'status', tabindex: '-1', hidden: !S.settingsError && !S.settingsSaved }));
   const diagnostics = panel(L('Sanitized diagnostics', '已清理的診斷資料'), L('Manual snapshots only; no prompts, raw logs or credentials.', '只會手動讀取快照；不含提示詞、原始日誌或憑證。'), body(el('div', { class: 'form-stack' },
     el('p', { class: 'help', id: 'diagnostics-snapshot' }, S.diagnosticsAt ? L('Read at: ', '讀取時間：') + date(S.diagnosticsAt) : L('Not loaded. No background diagnostic request.', '尚未讀取，不會在背景請求診斷。')),
-    el('div', { class: 'actions' }, btn(S.diagnostics ? L('Refresh diagnostics', '重新讀取診斷') : L('Load diagnostics', '讀取診斷資料'), loadDiagnostics, { id: 'load-diagnostics', disabled: Boolean(S.diagnosticsBusy) }), btn([icon('download'), L('Export diagnostics', '匯出診斷資料')], () => download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }), { id: 'export-diagnostics', disabled: !S.diagnostics })),
+    el('div', { class: 'actions' },
+      btn(S.diagnostics ? L('Refresh diagnostics', '重新讀取診斷') : L('Load diagnostics', '讀取診斷資料'), loadDiagnostics, { id: 'load-diagnostics', disabled: Boolean(S.diagnosticsBusy) }),
+      btn([icon('copy'), L('Copy redacted bug report', '複製脫敏除錯報告', '复制脱敏排错报告')], copyRedactedBugReport, { id: 'copy-bug-report', class: 'primary', disabled: Boolean(S.diagnosticsBusy) }),
+      btn([icon('download'), L('Export diagnostics', '匯出診斷資料')], () => download('diagnostics', { demo: DEMO, snapshotAt: S.diagnosticsAt, diagnostics: S.diagnostics }), { id: 'export-diagnostics', disabled: !S.diagnostics })),
     S.diagnostics && fold('diagnostics-details', L('Sanitized diagnostic JSON', '已清理的診斷 JSON'), el('pre', { id: 'diagnostics-output', tabindex: '0' }, JSON.stringify(S.diagnostics, null, 2)), S.diagnosticsOpen), S.diagnosticsError && notice(S.diagnosticsError, 'rose', { role: 'alert' }))));
-  return [updatePanel(), panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, ['models', 'prefix-cache', 'requests', 'sessions', 'playground', 'overview'].map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => hooks.refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), null, body(definition([[L('Version', '版本'), S.overview.version], [L('Transport', '傳輸'), mono(S.overview.mode)], [L('Tool protocol', '工具協議'), mono(S.overview.toolProtocol)], [L('MCP endpoint', 'MCP 端點'), settings.mcpEnabled === false ? L('Disabled', '已停用') : mono(gatewayMcpUrl())], [L('Native YouTube', '原生 YouTube'), settings.nativeYoutubeEnabled === true ? L('Enabled', '已啟用') : L('Disabled', '已停用')], [L('Prefix cache', '前綴重用', '前缀复用'), settings.prefixCacheEnabled === true ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')], [L('Auto-delete conversations', '自動刪除對話', '自动删除对话'), settings.autoDeleteConversations !== false ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')], [L('Burst queueing', '突發排隊', '突发排队'), settings.queueWaitMs > 0 ? mono(`${settings.queueWaitMs} ms · max ${settings.queueMaxPending ?? 16}`) : L('Disabled', '已停用', '已停用')], [L('Downgrade backoff', '降級退避重試', '降级退避重试'), settings.downgradeBackoffRetries > 0 ? mono(`${settings.downgradeBackoffRetries}x`) : L('Disabled', '已停用', '已停用')], [L('Outbound User-Agent', '對外 User-Agent', '对外 User-Agent'), mono(settings.effectiveOutboundUserAgent || settings.outboundUserAgent || 'node')], [L('Bind host', '綁定位址'), mono(settings.host)], [L('Port', '連接埠'), mono(settings.port)], [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')]]))), diagnostics), false, { class: 'panel advanced-area' })];
+  const rf = settings.runtimeFacts && typeof settings.runtimeFacts === 'object' ? settings.runtimeFacts : null;
+  const failoverSummary = [
+    settings.quotaFailoverEnabled && L('Quota', '配額', '配额'),
+    settings.emptyResponseFailoverEnabled && L('Empty', '空回應', '空响应'),
+    settings.automaticRecoveryEnabled && L('Auto-recovery', '自動恢復', '自动恢复'),
+  ].filter(Boolean).join(' · ') || L('Disabled', '已停用', '已停用');
+  return [updatePanel(), panel(L('Resource limits', '資源限制'), L('Changes apply only when saved.', '儲存後才會套用變更。'), body(form)), fold('advanced', L('Advanced', '進階'), el('div', { class: 'stack' }, el('div', { class: 'advanced-links' }, ['models', 'prefix-cache', 'requests', 'sessions', 'playground', 'overview'].map(navLink)), btn(L('Reload saved admin data', '重新載入已儲存管理資料'), () => hooks.refresh(), { id: 'refresh' }), el('p', { class: 'help' }, L('Reloads local records only; use Refresh all on Accounts to read Google usage.', '只重新載入本機紀錄；請在帳戶頁按「全部更新」查詢 Google 用量。')), panel(L('Runtime facts', '執行環境資料'), L('Read-only active values including startup environment limits.', '唯讀生效狀態，包含啟動期環境變數上限。', '只读生效状态，包含启动期环境变量上限。'), body(definition([
+    [L('Version', '版本'), S.overview.version],
+    [L('Transport', '傳輸'), mono(S.overview.mode)],
+    [L('Tool protocol', '工具協議'), mono(S.overview.toolProtocol)],
+    [L('Default reasoning effort', '預設思考強度', '默认思考强度'), mono(effectiveEffort)],
+    [L('Recovery retry cap', '非傳輸重試上限', '非传输重试上限'), mono(effectiveRetryCap)],
+    [L('Chat stream thoughts', 'Chat 串流思考', 'Chat 流式思考'), settings.chatStreamThoughts === true ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')],
+    [L('Failover & recovery', '故障轉移與恢復', '故障转移与恢复'), failoverSummary],
+    [L('MCP endpoint', 'MCP 端點'), settings.mcpEnabled === false ? L('Disabled', '已停用') : mono(gatewayMcpUrl())],
+    [L('Native YouTube', '原生 YouTube'), settings.nativeYoutubeEnabled === true ? L('Enabled', '已啟用') : L('Disabled', '已停用')],
+    [L('Prefix cache', '前綴重用', '前缀复用'), settings.prefixCacheEnabled === true ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')],
+    rf && [L('Prefix cache bounds (env)', '前綴重用上限（環境變數）', '前缀复用上限（环境变量）'), mono(`${rf.prefixCacheMaxEntries} max · ${rf.prefixCacheMaxPerOwner}/key · ${rf.prefixCacheIdleTtlMinutes}m/${rf.prefixCacheMaxAgeMinutes}m`)],
+    [L('Auto-delete conversations', '自動刪除對話', '自动删除对话'), settings.autoDeleteConversations === true ? L('Enabled', '已啟用', '已启用') : L('Disabled', '已停用', '已停用')],
+    [L('Burst queueing', '突發排隊', '突发排队'), settings.queueWaitMs > 0 ? mono(`${settings.queueWaitMs} ms · max ${settings.queueMaxPending ?? 16}`) : L('Disabled', '已停用', '已停用')],
+    [L('Downgrade backoff', '降級退避重試', '降级退避重试'), settings.downgradeBackoffRetries > 0 ? mono(`${settings.downgradeBackoffRetries}x`) : L('Disabled', '已停用', '已停用')],
+    rf && [L('Tool declaration ceiling (env)', '工具宣告上限（環境變數）', '工具声明上限（环境变量）'), mono(`${rf.maxTools} tools · ${Math.round((rf.maxToolDeclarationBytes || 0) / 1024)} KiB`)],
+    rf && [L('Native Search prompt ceiling (env)', '原生搜尋提示上限（環境變數）', '原生搜索提示上限（环境变量）'), mono(`${Math.round((rf.nativeSearchMaxPromptBytes || 0) / 1024)} KiB`)],
+    rf && [L('HTTP/2 keepalive PING (env)', 'HTTP/2 保活 PING（環境變數）', 'HTTP/2 保活 PING（环境变量）'), rf.http2PingIntervalMs > 0 ? mono(`${rf.http2PingIntervalMs} ms`) : L('Disabled', '已停用', '已停用')],
+    rf && [L('Routing policy (env)', '路由策略（環境變數）', '路由策略（环境变量）'), rf.routingPolicyMode === 'account_allowlist' ? mono(`allowlist (${rf.configuredAccountCount ?? 0})`) : L('All eligible accounts', '全部合資格帳戶', '全部合资格账户')],
+    [L('Outbound User-Agent', '對外 User-Agent', '对外 User-Agent'), mono(settings.effectiveOutboundUserAgent || settings.outboundUserAgent || 'node')],
+    [L('Bind host', '綁定位址'), mono(settings.host)],
+    [L('Port', '連接埠'), mono(settings.port)],
+    [L('Maximum body size', '請求內容大小上限'), finite(settings.maxBodyBytes) ? `${num(settings.maxBodyBytes)} bytes` : L('Not supplied', '未提供')],
+  ].filter(Boolean)))), diagnostics), false, { class: 'panel advanced-area' })];
 }
 function settingsDirty() { return Boolean(S.draft && Object.keys(S.draft).some(key => editableSettings.includes(key) && S.draft[key] !== S.settings?.[key])); }
 async function saveSettings() {
@@ -886,28 +849,53 @@ async function saveSettings() {
   catch (error) { if (epoch === S.epoch) S.settingsError = safeError(error); }
   finally { S.settingsBusy = false; if (epoch === S.epoch && S.authenticated) { hooks.updateContent(); if (S.route === 'settings' && (S.settingsSaved || S.settingsError)) $('settings-feedback')?.focus({ preventScroll: true }); } }
 }
-function sanitizeDiagnostics(value, depth = 0) {
-  if (depth > 8) return '[omitted]';
-  if (Array.isArray(value)) return value.slice(0, 100).map(v => sanitizeDiagnostics(v, depth + 1));
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).flatMap(([key, v]) => {
-    if (key === 'commitRejections') {
-      // Fixed reason tokens such as no_handle / handle_too_large are kept as positive
-      // integer counters (the handle redaction below would drop them); anything else
-      // about this key is dropped outright rather than recursed into.
-      if (!v || typeof v !== 'object' || Array.isArray(v)) return [];
-      return [[key, Object.fromEntries(Object.entries(v).filter(isSafeCommitRejectionEntry).slice(0, 32))]];
-    }
-    if (/secret|token|password|email|authorization|cookie|csrf|prompt|message|content|reply|responsebody|raw|log|credential|url|link|code_verifier|handle/i.test(key)) return [];
-    return [[key, sanitizeDiagnostics(v, depth + 1)]];
-  }));
-  if (typeof value === 'string') return /https?:|@|Bearer\s|sk-|gsk_|AIza/i.test(value) ? '[redacted]' : value.slice(0, 500);
-  return value;
-}
 async function loadDiagnostics() {
-  if (S.diagnosticsBusy) return; S.diagnosticsBusy = true; S.diagnosticsError = ''; const epoch = S.epoch; hooks.updateContent();
-  try { const result = await api('/diagnostics'); if (epoch !== S.epoch) return; S.diagnostics = sanitizeDiagnostics(result); S.diagnosticsAt = new Date().toISOString(); S.diagnosticsOpen = true; S.folds['diagnostics-details'] = true; }
-  catch (error) { if (epoch === S.epoch) S.diagnosticsError = safeError(error); }
+  if (S.diagnosticsBusy) return false; S.diagnosticsBusy = true; S.diagnosticsError = ''; const epoch = S.epoch; hooks.updateContent();
+  try { const result = await api('/diagnostics'); if (epoch !== S.epoch) return false; S.diagnostics = sanitizeDiagnostics(result); S.diagnosticsAt = new Date().toISOString(); S.diagnosticsOpen = true; S.folds['diagnostics-details'] = true; return true; }
+  catch (error) { if (epoch === S.epoch) S.diagnosticsError = safeError(error); return false; }
   finally { S.diagnosticsBusy = false; if (epoch === S.epoch && S.authenticated) hooks.updateContent(); }
+}
+async function copyRedactedBugReport() {
+  if (!S.authenticated || S.diagnosticsBusy) return;
+  const epoch = S.epoch, routeEpoch = S.routeEpoch, startRoute = S.route;
+  const stale = () => epoch !== S.epoch || routeEpoch !== S.routeEpoch || !S.authenticated || S.route !== startRoute;
+  const restoreCopyFocus = () => {
+    if (!stale() && (!document.activeElement || document.activeElement === document.body)) {
+      $('copy-bug-report')?.focus({ preventScroll: true });
+    }
+  };
+  if (S.diagnostics) {
+    await copy(formatRedactedBugReport(S.diagnostics, S.diagnosticsAt));
+    return;
+  }
+  const loadPromise = loadDiagnostics();
+  if (typeof ClipboardItem === 'function' && navigator.clipboard?.write) {
+    try {
+      const itemPromise = loadPromise.then(ok => {
+        if (!ok || stale() || !S.diagnostics) throw { code: 'DIAGNOSTICS_UNAVAILABLE' };
+        return new Blob([formatRedactedBugReport(S.diagnostics, S.diagnosticsAt)], { type: 'text/plain' });
+      });
+      itemPromise.catch(() => {});
+      await navigator.clipboard.write([new ClipboardItem({ 'text/plain': itemPromise })]);
+      if (!stale()) toast(t('copied'));
+      restoreCopyFocus();
+      return;
+    } catch {
+      if (stale()) return;
+    }
+  }
+  const ok = await loadPromise;
+  if (!ok || stale() || !S.diagnostics) {
+    restoreCopyFocus();
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(formatRedactedBugReport(S.diagnostics, S.diagnosticsAt));
+    if (!stale()) toast(t('copied'));
+  } catch {
+    if (!stale()) toast(L('Diagnostics loaded; click Copy again to copy to clipboard.', '診斷資料已載入；請再按一次複製到剪貼簿。', '诊断数据已加载；请再按一次复制到剪贴板。'));
+  }
+  restoreCopyFocus();
 }
 
 hooks.bottomDeck = bottomDeck;
@@ -928,6 +916,7 @@ export {
   playgroundPage,
   copyApiKey,
   toggleRevealKey,
+  keyAccessAccounts,
   keysPage,
   prefixCacheStatsText,
   updateNotice,

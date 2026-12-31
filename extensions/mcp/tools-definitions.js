@@ -1,5 +1,5 @@
 import { FREE_TIER_MODELS, MODEL_SPECS } from '../../src/openai-contract.mjs';
-import { sortQuotaUsageRows } from '../../src/gateway/quota.mjs';
+import { sortQuotaUsageRows, formatQuotaAuthRejectedGuidance } from '../../src/gateway/quota.mjs';
 import { isModelExcludedForTier } from '../../src/gateway/subscription.mjs';
 import { extractSafeUpstreamMessage } from '../../src/gateway/native-evidence.mjs';
 import {
@@ -240,18 +240,21 @@ export function formatFriendlyMcpError(
   if (isUnsupportedNativeToolCode(code)) {
     return `[${code}] ${formatUnsupportedNativeToolGuidance(surface, {
       nativeToolTurn: nativeToolTurn || err?.nativeToolTurn === true,
+      reportReason: code === 'UNSUPPORTED_NATIVE_TOOL_REPORT' ? err?.nativeToolReportReason : null,
     })}`;
   }
   if (err?.fromGateway === true) {
     const msg = err?.publicMessage || err?.message || 'Gateway request failed.';
     return code && !msg.includes(code) ? `[${code}] ${msg}` : msg;
   }
+  if (code === 'QUOTA_AUTH_REJECTED') {
+    return formatQuotaAuthRejectedGuidance(loginCommand);
+  }
   if (
     code === 'NATIVE_PERMISSION_OR_AUTH' ||
     code === 'NATIVE_AUTH_REJECTED' ||
     code === 'NATIVE_PERMISSION_REJECTED' ||
-    code === 'OAUTH_REFRESH_FAILED' ||
-    code === 'QUOTA_AUTH_REJECTED'
+    code === 'OAUTH_REFRESH_FAILED'
   ) {
     return `Google authentication failed (${code}). Run \`${loginCommand}\` to sign in again.`;
   }

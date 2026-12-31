@@ -1,7 +1,12 @@
 // Bounded best-effort listing and deletion of Robin conversations.
 // Never extracts or returns conversation titles or message text.
 import { lengthDelimited as m, varintField, parse } from "../../native-wire/protobuf.mjs";
-import { frameGrpcMessage, GrpcMessageReader } from "../../native-wire/robin-current.mjs";
+import {
+  buildRequestMetadata,
+  frameGrpcMessage,
+  GrpcMessageReader,
+  NATIVE_VERSION,
+} from "../../native-wire/robin-current.mjs";
 import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.mjs";
 
 export const DELETE_CONVERSATION_RPC =
@@ -17,6 +22,14 @@ export const TRANSIENT_CLEANUP_FAILURE_CODES = Object.freeze(new Set([
 const ORIGIN = "https://robinfrontend-pa.googleapis.com";
 const MAX_LIST_RESPONSE_BYTES = 4 * 1024 * 1024;
 const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+const listRequestMetadata = () =>
+  buildRequestMetadata({
+    clientType: 21,
+    clientVersion: NATIVE_VERSION,
+    uiSource: 1,
+    languageCode: "en",
+    interfaceLanguageCode: "en",
+  });
 
 export function isValidConversationId(value) {
   return (
@@ -255,6 +268,10 @@ export async function listNativeConversationsPage(
     : 100;
   const reqParts = [varintField(1, clampedPageSize)];
   if (tokenNorm.buffer) reqParts.push(m(2, tokenNorm.buffer));
+  // Include ROBINRequestMetadata (field 4, clientType 21) so accounts whose Terms
+  // acceptance was recorded via AcceptTermsOfService (clientType 21) without ever
+  // opening web Gemini do not fail ListConversations with gRPC 9 FAILED_PRECONDITION.
+  reqParts.push(m(4, listRequestMetadata()));
   const payload = Buffer.concat(reqParts);
 
   return new Promise((resolve) => {

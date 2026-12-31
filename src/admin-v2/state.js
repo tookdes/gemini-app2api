@@ -3,19 +3,24 @@
 import { bindLangState, L, t } from './i18n.js';
 
 const $ = id => document.getElementById(id);
-const DEMO = new URLSearchParams(location.search).get('demo') === '1';
+const STATIC_DEMO =
+  /(?:^|\.)github\.io$/i.test(location.hostname || '') ||
+  Boolean(document.querySelector?.('meta[name="gemini-admin-static-demo"][content="1"]'));
+const DEMO = STATIC_DEMO || new URLSearchParams(location.search).get('demo') === '1';
 const pref = key => { try { return localStorage.getItem(key); } catch { return null; } };
 const savePref = (key, value) => { try { localStorage.setItem(key, value); } catch { /* Storage is optional. */ } };
 const savedLang = pref('gemini_lang') || '';
 
+const createRequestFilters = (size = 10) => ({ query: '', status: '', model: '', account: '', endpoint: '', prefixCache: '', sort: 'newest', page: 1, size });
+
 const S = {
   lang: savedLang === 'zh-CN' ? 'zh-CN' : /^(zh|zh-HK)$/.test(savedLang) ? 'zh-HK' : 'en',
   theme: pref('gemini_theme') === 'light' ? 'light' : 'dark',
-  authenticated: false, authRequired: true, checkingSession: !DEMO, csrf: '', epoch: 0, routeEpoch: 0, overview: null, accounts: null, keys: null,
+  authenticated: false, authRequired: true, checkingSession: !DEMO, csrf: '', epoch: 0, routeEpoch: 0, overview: null, accounts: null, keys: null, keyAccounts: null,
   demoScenario: 'sample', demoFault: false,
-  settings: null, draft: null, diagnostics: null, lastLoaded: null, error: '', loading: false,
+  settings: null, draft: null, diagnostics: null, diagnosticsAt: null, diagnosticsBusy: false, lastLoaded: null, error: '', loading: false,
   route: 'accounts', auto: pref('gemini_quota_auto') !== 'false', timer: null, nextAuto: 0, bulkJob: null, bulkBusy: false, bulkError: '', bulkPoll: null, accountQuery: '', accountStatus: '', accountAttention: false, sessionQuery: '',
-  filters: { query: '', status: '', model: '', account: '', page: 1, size: 10 },
+  filters: createRequestFilters(),
   clientModel: '', testModel: '', snippet: 'curl', prompt: '', output: '', testBusy: false, testError: '', testResult: null,
   order: {},
   settingsBusy: false, settingsError: '', settingsSaved: false, loginError: '',
@@ -34,11 +39,12 @@ const revealedKeys = new Map();
 const D = { generation: 0, busy: false, returnFocus: null, cleanup: null };
 const OAuth = { attempt: null };
 const TELEMETRY_ERROR_CATEGORIES = ['quota', 'auth', 'precondition', 'transient', 'soft_error', 'protocol', 'other'];
-const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'prefixCacheEnabled', 'autoDeleteConversations', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'sessionTtlMs', 'maxSessions', 'outboundUserAgent'];
+const editableSettings = ['timeoutMs', 'maxConcurrent', 'maxRequestImages', 'queueWaitMs', 'queueMaxPending', 'downgradeBackoffRetries', 'defaultReasoningEffort', 'maxRecoveryRetries', 'chatStreamThoughts', 'quotaFailoverEnabled', 'emptyResponseFailoverEnabled', 'automaticRecoveryEnabled', 'prefixCacheEnabled', 'autoDeleteConversations', 'continuation', 'allowRemoteImages', 'mcpEnabled', 'nativeYoutubeEnabled', 'sessionTtlMs', 'maxSessions', 'outboundUserAgent'];
 
 // Acyclic callback registry populated by higher-level modules at module load time.
 const hooks = {
   demoApi: null,
+  syncDemoPrivacy: () => {},
   render: () => {},
   updateContent: () => {},
   refresh: () => Promise.resolve(),
@@ -47,6 +53,7 @@ const hooks = {
   addAccount: () => {},
   signInControls: () => null,
   createKey: () => {},
+  editKey: () => {},
   revokeKey: () => {},
   scheduleRefresh: () => {},
   maybeAutoRefresh: () => {},
@@ -54,6 +61,9 @@ const hooks = {
   accountModelChips: () => null,
   poolPulseGrid: () => null,
   reconcileAccountList: () => {},
+  openAccountDrawer: () => {},
+  toggleAccount: () => {},
+  isQuotaRefreshError: () => false,
   bottomDeck: () => null,
 };
 
@@ -151,6 +161,37 @@ function relativeTime(value) {
   if (diff < 86400) return L(`${Math.floor(diff / 3600)}h ago`, `${Math.floor(diff / 3600)} 小時前`);
   return L(`${Math.floor(diff / 86400)}d ago`, `${Math.floor(diff / 86400)} 天前`);
 }
+function formatResetCountdown(value, nowMs = Date.now()) {
+  if (!value) return '';
+  const ms = typeof value === 'number' ? value : Date.parse(String(value));
+  if (!Number.isFinite(ms)) return '';
+  const diffMs = ms - nowMs;
+  if (diffMs <= 0) return L('reset time passed', '已過重置時間', '已过重置时间');
+  if (diffMs < 60_000) return L('resetting soon', '即將重置', '即将重置');
+  const totalMins = Math.ceil(diffMs / 60_000);
+  const days = Math.floor(totalMins / 1440);
+  const hours = Math.floor((totalMins % 1440) / 60);
+  const minutes = totalMins % 60;
+  const parts = days >= 1
+    ? (hours > 0 ? { days, hours } : { days })
+    : hours >= 1
+      ? (minutes > 0 ? { hours, minutes } : { hours })
+      : { minutes };
+  let span = '';
+  if (typeof Intl?.DurationFormat === 'function') {
+    try {
+      span = new Intl.DurationFormat(S.lang, { style: 'narrow' }).format(parts);
+    } catch {}
+  }
+  if (!span) {
+    span = days >= 1
+      ? (hours > 0 ? L(`${days}d ${hours}h`, `${days} 天 ${hours} 小時`, `${days} 天 ${hours} 小时`) : L(`${days}d`, `${days} 天`, `${days} 天`))
+      : hours >= 1
+        ? (minutes > 0 ? L(`${hours}h ${minutes}m`, `${hours} 小時 ${minutes} 分`, `${hours} 小时 ${minutes} 分`) : L(`${hours}h`, `${hours} 小時`, `${hours} 小时`))
+        : L(`${minutes}m`, `${minutes} 分鐘`, `${minutes} 分钟`);
+  }
+  return L(`in ${span}`, `${span}後`, `${span}后`);
+}
 function formatBytes(bytes) {
   if (!finite(bytes) || bytes < 0) return '—';
   if (bytes === 0) return '0 B';
@@ -201,12 +242,17 @@ function brandMark() {
 function versionTag() {
   const raw = String(S.overview?.version || '').trim();
   if (!raw) return '';
+  if (raw === 'demo') return 'demo';
   return raw.startsWith('v') ? raw : `v${raw}`;
 }
 function brand(showVersion = false) { const v = showVersion ? versionTag() : ''; return el('div', { class: 'brand' }, brandMark(), el('div', {}, el('strong', {}, 'Gemini App2API'), el('small', {}, L('Operations console', '營運管理台'))), v && el('span', { class: 'version-pill' }, v)); }
 
-function gatewayBaseUrl() { return location.protocol === 'file:' ? 'http://127.0.0.1:18989/v1' : `${location.origin}/v1`; }
-function gatewayMcpUrl() { return location.protocol === 'file:' ? 'http://127.0.0.1:18989/mcp' : `${location.origin}/mcp`; }
+function gatewayOrigin(fallback = 'http://127.0.0.1:18989') {
+  if (STATIC_DEMO) return 'http://127.0.0.1:18989';
+  return location.protocol === 'file:' ? fallback : location.origin;
+}
+function gatewayBaseUrl() { return `${gatewayOrigin('http://127.0.0.1:18989')}/v1`; }
+function gatewayMcpUrl() { return `${gatewayOrigin('http://127.0.0.1:18989')}/mcp`; }
 function mcpEndpointEnabled() { return (S.settings?.mcpEnabled ?? S.overview?.settings?.mcpEnabled) !== false; }
 
 const accountName = id => (S.accounts || S.overview?.accounts || []).find(a => a.id === id)?.label || id || '—';
@@ -245,9 +291,17 @@ function quotaRefreshBlockReason(a) {
   return '';
 }
 
-const NORMAL_REQUEST_PATHS = ['/v1/chat/completions', '/v1/responses', '/v1/images/generations', '/v1/music/generations', '/v1/videos/generations', '/mcp'];
-const KNOWN_REQUEST_PATHS = ['/v1/models', ...NORMAL_REQUEST_PATHS];
-const isNormalRequest = r => NORMAL_REQUEST_PATHS.includes(typeof r?.path === 'string' ? r.path.split(/[?#]/, 1)[0] : '');
+const GEMINI_MODEL_PATH_RE = /^\/v1beta\/models\/[^/:?#]+(?::(generateContent|streamGenerateContent|countTokens))?$/;
+function normalizeKnownRequestPath(rawPath) {
+  if (typeof rawPath !== 'string') return '';
+  const clean = rawPath.split(/[?#]/, 1)[0];
+  const match = GEMINI_MODEL_PATH_RE.exec(clean);
+  if (!match) return clean;
+  return match[1] ? `/v1beta/models:${match[1]}` : '/v1beta/models';
+}
+const NORMAL_REQUEST_PATHS = ['/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1beta/models:generateContent', '/v1beta/models:streamGenerateContent', '/v1/images/generations', '/v1/music/generations', '/v1/videos/generations', '/mcp'];
+const KNOWN_REQUEST_PATHS = ['/v1/models', '/v1beta/models', ...NORMAL_REQUEST_PATHS, '/v1/messages/count_tokens', '/v1beta/models:countTokens'];
+const isNormalRequest = r => NORMAL_REQUEST_PATHS.includes(normalizeKnownRequestPath(r?.path));
 function modelEvidence(accounts = []) {
   const result = { verified: 0, rejected: 0, unverified: 0, latestVerifiedAt: null };
   let latest = 0;
@@ -276,7 +330,7 @@ const descriptions = {
   accounts: () => L('Check plans, usage and chat history across your accounts.', '查看各帳戶的訂閱、用量和對話記錄設定。', '查看各账户的订阅、用量和对话历史记录设置。'),
   sessions: () => L('Follow sticky account assignments and recorded routing changes.', '追蹤固定帳戶分配及已記錄的路由變更。'),
   requests: () => L('Inspect recent outcomes. Request metadata only; never prompts or replies.', '檢視近期結果。僅顯示請求中繼資料，不含提示詞或回覆。'),
-  models: () => L('Connect your app using the OpenAI-compatible API.', '透過 OpenAI 相容 API 連接你的應用程式。'),
+  models: () => L('Connect via OpenAI (/v1), Anthropic (/v1/messages), Google Gemini (/v1beta), or MCP (/mcp).', '透過 OpenAI（/v1）、Anthropic（/v1/messages）、Google Gemini（/v1beta）或 MCP（/mcp）連接應用程式。', '通过 OpenAI（/v1）、Anthropic（/v1/messages）、Google Gemini（/v1beta）或 MCP（/mcp）连接应用。'),
   playground: () => L('Send a message and check the response.', '發送訊息，檢查模型回應。'),
   keys: () => L('Credentials for API clients, separate from your admin session.', '供 API 客戶端使用的憑證，與管理員登入階段分開。'),
   'prefix-cache': () => L('Inspect live in-memory continuation handles per account and clear RAM entries manually.', '檢視各帳戶即時記憶體續接游標，並手動清理記憶體項目。', '查看各账户实时内存续接游标，并手动清理内存条目。'),
@@ -394,8 +448,12 @@ function safeError(error) {
     INVALID_RESPONSE: L('The server returned an unexpected response. No success was assumed.', '伺服器回傳非預期的回應，未有當作成功。'),
     KEY_SECRET_UNAVAILABLE: L('This key was created in an earlier version that stored only a hash. Create a new key to enable copying.', '此金鑰由只儲存雜湊值的舊版建立。請建立新金鑰以支援隨時複製。'),
     KEY_NOT_FOUND: L('This API key is no longer active.', '此 API 金鑰已失效或已被撤銷。'),
+    UNKNOWN_ACCOUNT_IDS: L('One or more selected accounts no longer exist. Untick unknown accounts, or close this and refresh the list.', '部分所選帳戶已不存在。請取消勾選未知帳戶，或關閉此視窗並重新整理清單。', '部分所选账户已不存在。请取消勾选未知账户，或关闭此窗口并刷新列表。'),
+    INVALID_ROUTING_ACCOUNT_IDS: L('The account selection was not valid. Nothing was changed.', '帳戶選擇無效，未作任何變更。', '账户选择无效，未作任何更改。'),
+    INVALID_KEY_UPDATE: L('There was nothing to change on this API key.', '此 API 金鑰沒有可更新的內容。', '此 API 密钥没有可更新的内容。'),
     MCP_DISABLED: L('The MCP endpoint (POST /mcp) is disabled in Settings.', 'MCP 端點（POST /mcp）已在設定中停用。'),
     NATIVE_YOUTUBE_DISABLED: L('Native YouTube analysis (native_youtube) is disabled in Settings.', '原生 YouTube 影片分析（native_youtube）已在設定中停用。'),
+    LIVE_VALIDATION_LOCKED: L('Failover and automatic recovery are locked OFF while GATEWAY_LIVE_VALIDATION=1 is active. Restart without it to enable them.', '目前處於即時驗證模式（GATEWAY_LIVE_VALIDATION=1），故障轉移與自動恢復已鎖定關閉，請移除該環境變數並重啟。', '当前处于实时验证模式（GATEWAY_LIVE_VALIDATION=1），故障转移与自动恢复已锁定关闭，请移除该环境变量并重启。'),
     OAUTH_ACCOUNT_MISMATCH: L('Signed into a different Google account than the one selected. No account was modified; try again with the matching Google account.', '登入了與所選目標不同的 Google 帳戶，系統未作任何變更；請使用對應的 Google 帳戶重試。', '登录了与所选目标不同的 Google 账号，系统未作任何改动；请使用对应的 Google 账号重试。'),
     INVALID_CALLBACK_URL: L('Paste the full http://localhost/... redirect URL (or query string) from the browser address bar after Google sign-in.', '請貼上 Google 登入後瀏覽器網址列的完整 http://localhost/... 重新導向網址（或查詢參數）。', '请粘贴 Google 登录后浏览器地址栏的完整 http://localhost/... 重定向网址（或查询参数）。'),
     INVALID_LOGIN_STATE: L('This callback URL does not match the current sign-in flow. Copy the redirect URL from the latest Google sign-in tab and try again.', '此回呼網址與目前的登入流程不符，請複製最新 Google 登入分頁的重新導向網址再試。', '此回调网址与当前的登录流程不符，请复制最新 Google 登录标签页的重定向网址再试。'),
@@ -418,9 +476,15 @@ function safeError(error) {
     QUOTA_REFRESH_THROTTLED: L('Refreshed within the last 30s — please wait briefly before refreshing again.', '剛於 30 秒內更新過，請稍候再試。', '刚于 30 秒内更新过，请稍后再试。'),
     SUBSCRIPTION_RATE_LIMITED: L('Google temporarily rate-limited subscription lookups. Wait briefly and retry.', 'Google 暫時限制訂閱查詢頻率，請稍後重試。', 'Google 暂时限制订阅查询频率，请稍后重试。'),
     QUOTA_RATE_LIMITED: L('Google temporarily rate-limited usage lookups. Wait briefly and retry.', 'Google 暫時限制用量查詢頻率，請稍後重試。', 'Google 暂时限制用量查询频率，请稍后重试。'),
+    QUOTA_AUTH_REJECTED: L('Google rejected the quota lookup (GetUsageInfo). Google Workspace or managed accounts may not expose consumer quota windows, so chat may still work; if sign-in expired or chat also fails, reconnect this account.', 'Google 拒絕了配額查詢（GetUsageInfo）。Google Workspace 或受管帳戶可能不支援消費版配額視窗，對話仍可能正常；若登入已過期或對話亦失敗，請重新連接此帳戶。', 'Google 拒绝了配额查询（GetUsageInfo）。Google Workspace 或托管账号可能不支持消费版配额窗口，对话仍可能正常；若登录已过期或对话也失败，请重新连接此账号。'),
     INVALID_PREFIX_CACHE_CLEAR: L('Invalid prefix-cache clear request. Please refresh and try again.', '無效的前綴重用清理請求，請重新整理後重試。', '无效的前缀复用清理请求，请刷新后重试。'),
     ACCOUNT_NOT_FOUND: L('This account was not found. Refresh to view the latest pool.', '找不到此帳戶，請重新整理以檢視最新帳戶池。', '找不到此账户，请刷新以查看最新账户池。'),
-    UNSUPPORTED_NATIVE_TOOL_REPORT: L('Gemini tried to run a built-in tool (such as image, music, video, or code execution), which is disabled in text chat. Specify a text/code format (e.g. SVG or ASCII), or use /v1/images/generations, /v1/music/generations, or /v1/videos/generations.', 'Gemini 嘗試執行內建工具（例如生圖、音樂、影片或程式碼執行），純文字對話已停用此行為。請明確要求文字／程式碼格式（如 SVG 或 ASCII），或改用 /v1/images/generations、/v1/music/generations、/v1/videos/generations。', 'Gemini 尝试运行内置工具（如生图、音乐、视频或代码执行），纯文本对话已禁用此行为。请明确要求文本／代码格式（如 SVG 或 ASCII），或改用 /v1/images/generations、/v1/music/generations、/v1/videos/generations。'),
+    UNSUPPORTED_NATIVE_TOOL_REPORT:
+      error?.nativeToolReportReason === 'report_limit'
+        ? L('The native status report limit was exceeded and the response could not be verified. This turn was stopped. Do not retry the same request unchanged.', '原生狀態報告數量超出上限，無法驗證回應，已停止此次請求。請勿原樣重試同一請求。', '原生状态报告数量超出上限，无法验证响应，已停止此次请求。请勿原样重试同一请求。')
+        : (error?.nativeToolReportReason === 'unverified_report' || error?.nativeToolReportReason === 'invalid_report')
+          ? L('The native status report could not be verified. This turn was stopped. Do not retry the same request unchanged.', '無法驗證原生狀態報告，已停止此次請求。請勿原樣重試同一請求。', '无法验证原生状态报告，已停止此次请求。请勿原样重试同一请求。')
+          : L('Gemini tried to run a built-in tool (such as image, music, video, or code execution), which is disabled in text chat. Specify a text/code format (e.g. SVG or ASCII), or use /v1/images/generations, /v1/music/generations, or /v1/videos/generations.', 'Gemini 嘗試執行內建工具（例如生圖、音樂、影片或程式碼執行），純文字對話已停用此行為。請明確要求文字／程式碼格式（如 SVG 或 ASCII），或改用 /v1/images/generations、/v1/music/generations、/v1/videos/generations。', 'Gemini 尝试运行内置工具（如生图、音乐、视频或代码执行），纯文本对话已禁用此行为。请明确要求文本／代码格式（如 SVG 或 ASCII），或改用 /v1/images/generations、/v1/music/generations、/v1/videos/generations。'),
     UNSUPPORTED_NATIVE_TOOL_EVENT: L('Gemini tried to run a built-in tool (such as image, music, video, or code execution), which is disabled in text chat. Specify a text/code format (e.g. SVG or ASCII), or use /v1/images/generations, /v1/music/generations, or /v1/videos/generations.', 'Gemini 嘗試執行內建工具（例如生圖、音樂、影片或程式碼執行），純文字對話已停用此行為。請明確要求文字／程式碼格式（如 SVG 或 ASCII），或改用 /v1/images/generations、/v1/music/generations、/v1/videos/generations。', 'Gemini 尝试运行内置工具（如生图、音乐、视频或代码执行），纯文本对话已禁用此行为。请明确要求文本／代码格式（如 SVG 或 ASCII），或改用 /v1/images/generations、/v1/music/generations、/v1/videos/generations。'),
     DEMO_ONLY: L('Demo only: this action did not contact a provider.', '僅為示範，此操作沒有連接供應商。'),
   };
@@ -444,7 +508,13 @@ async function api(path, { method = 'GET', data, signal, onResponse } = {}) {
   try { if (response.status !== 204) result = await response.json(); } catch { if (response.ok) throw { code: 'INVALID_RESPONSE', status: response.status }; }
   if (!response.ok) {
     const payloadCode = result?.error?.code;
-    const error = { code: payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'), status: response.status };
+    const error = {
+      code: payloadCode || (response.status === 401 ? (path === '/login' ? 'INVALID_PASSWORD' : 'UNAUTHORIZED') : 'REQUEST_FAILED'),
+      status: response.status,
+      ...(typeof result?.error?.native_tool_report_reason === 'string'
+        ? { nativeToolReportReason: result.error.native_tool_report_reason }
+        : {}),
+    };
     if (response.status === 401 && path !== '/login' && payloadCode === 'ADMIN_LOGIN_REQUIRED') hooks.expireSession();
     throw error;
   }
@@ -495,12 +565,102 @@ function labelDialog(title, description, value, submitText, action) {
 }
 async function mutationDone(message = t('saved')) { closeDialog(); toast(DEMO ? `${t('demo')} · ${message}` : message); await hooks.refresh(); }
 
+// gemini-auto lets upstream Auto decide thinking (caller hints are omitted).
+function playgroundThinkingLevel(model) { return model === 'gemini-auto' ? null : 2; }
+function claudeCodeSnippet(origin, model = 'gemini-neon') {
+  const cleanOrigin = String(origin || '').replace(/\/v1(?:beta)?\/?$/, '').replace(/\/+$/, '');
+  const head = L(
+    '# Claude Code / Anthropic /v1/messages (appends /v1/messages automatically — omit /v1)',
+    '# Claude Code / Anthropic /v1/messages（會自動附加 /v1/messages，切勿加上 /v1）',
+    '# Claude Code / Anthropic /v1/messages（会自动附加 /v1/messages，切勿加上 /v1）',
+  );
+  const aliases = L(
+    '# Also maps: claude-opus-* / claude-sonnet-* -> gemini-neon · claude-haiku-* -> gemini-helium',
+    '# 亦自動對應：claude-opus-* / claude-sonnet-* -> gemini-neon · claude-haiku-* -> gemini-helium',
+    '# 也自动映射：claude-opus-* / claude-sonnet-* -> gemini-neon · claude-haiku-* -> gemini-helium',
+  );
+  return `${head}\n${aliases}\nexport ANTHROPIC_BASE_URL=${JSON.stringify(cleanOrigin)}\nexport ANTHROPIC_AUTH_TOKEN="\${GEMINI_GATEWAY_KEY:-<YOUR_GATEWAY_API_KEY>}"\nexport ANTHROPIC_MODEL=${JSON.stringify(model || 'gemini-neon')}\nclaude`;
+}
+function geminiCliSnippet(origin, model = 'gemini-neon') {
+  const cleanOrigin = String(origin || '').replace(/\/v1(?:beta)?\/?$/, '').replace(/\/+$/, '');
+  const head = L(
+    '# Gemini CLI / Google Gemini /v1beta (appends /v1beta/models/... automatically — do NOT append /v1 or /v1beta)',
+    '# Gemini CLI / Google Gemini /v1beta（會自動附加 /v1beta/models/...，切勿加上 /v1 或 /v1beta）',
+    '# Gemini CLI / Google Gemini /v1beta（会自动附加 /v1beta/models/...，切勿加上 /v1 或 /v1beta）',
+  );
+  const aliases = L(
+    '# Auto-aliases on /v1beta: gemini-2.5-pro -> gemini-neon · gemini-2.5-flash -> gemini-helium · gemini-2.5-flash-lite -> gemini-auto',
+    '# /v1beta 自動對應：gemini-2.5-pro -> gemini-neon · gemini-2.5-flash -> gemini-helium · gemini-2.5-flash-lite -> gemini-auto',
+    '# /v1beta 自动映射：gemini-2.5-pro -> gemini-neon · gemini-2.5-flash -> gemini-helium · gemini-2.5-flash-lite -> gemini-auto',
+  );
+  const sdk = `# @google/genai SDK: new GoogleGenAI({ apiKey: process.env.GEMINI_GATEWAY_KEY, httpOptions: { baseUrl: ${JSON.stringify(cleanOrigin)} } })`;
+  return `${head}\n${aliases}\n${sdk}\nexport GOOGLE_GEMINI_BASE_URL=${JSON.stringify(cleanOrigin)}\nexport GEMINI_API_KEY="\${GEMINI_GATEWAY_KEY:-<YOUR_GATEWAY_API_KEY>}"\ngemini -m ${JSON.stringify(model || 'gemini-neon')}`;
+}
+function presetSnippetText(preset = S.preset) {
+  const base = gatewayBaseUrl(), origin = base.replace(/\/v1\/?$/, '');
+  if (preset === 'claude') return claudeCodeSnippet(origin, 'gemini-neon');
+  if (preset === 'gemini') return geminiCliSnippet(origin, 'gemini-neon');
+  if (preset === 'cline') {
+    return `// Plan / Daily Flagship: gemini-neon (256k Pro · ~1.6-2x quota; gemini-argon aliases here)\n// Fast / High-Volume:    gemini-helium (256k · ~2x faster)\n// Google AI Pro / Ultra: gemini-carbon\n{\n  "apiProvider": "openai",\n  "openAiBaseUrl": ${JSON.stringify(base)},\n  "openAiModelId": "gemini-neon"\n}`;
+  }
+  if (preset === 'mcp') {
+    return JSON.stringify({ mcpServers: { 'gemini-app': { type: 'http', url: gatewayMcpUrl(), headers: { Authorization: 'Bearer ${GEMINI_GATEWAY_KEY}' } } } }, null, 2);
+  }
+  if (preset === 'curl') {
+    return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gemini-neon","messages":[{"role":"user","content":"Hi"}]}'`;
+  }
+  return `model = "gemini-neon" # 256k Pro (~1.6-2x quota vs gemini-helium)\nmodel_provider = "gemini_app2api"\n[model_providers.gemini_app2api]\nbase_url = ${JSON.stringify(base)}\nenv_key = "GEMINI_GATEWAY_KEY"\nwire_api = "responses"`;
+}
+function snippet() {
+  const origin = gatewayOrigin('<GATEWAY_ORIGIN>');
+  const base = `${origin}/v1`, mcpUrl = `${origin}/mcp`;
+  const model = S.clientModel || '<MODEL_ID>';
+  const thinkingLevel = playgroundThinkingLevel(model);
+  if (S.snippet === 'claude') return claudeCodeSnippet(origin, S.clientModel || 'gemini-neon');
+  if (S.snippet === 'gemini') return geminiCliSnippet(origin, S.clientModel || 'gemini-neon');
+  if (S.snippet === 'python') return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=${JSON.stringify(base)},\n    api_key=os.environ["GEMINI_GATEWAY_KEY"],\n)\nresponse = client.chat.completions.create(\n    model=${JSON.stringify(model)},\n    messages=[{"role": "user", "content": "Hello"}],${thinkingLevel !== null ? `\n    extra_body={"thinking_level": ${thinkingLevel}},` : ''}\n)\nprint(response.choices[0].message.content)`;
+  if (S.snippet === 'javascript') return `import OpenAI from "openai";\n\nconst client = new OpenAI({\n  baseURL: ${JSON.stringify(base)},\n  apiKey: process.env.GEMINI_GATEWAY_KEY,\n});\nconst response = await client.chat.completions.create({\n  model: ${JSON.stringify(model)},\n  messages: [{ role: "user", content: "Hello" }],${thinkingLevel !== null ? `\n  thinking_level: ${thinkingLevel},` : ''}\n});\nconsole.log(response.choices[0].message.content);`;
+  if (S.snippet === 'mcp-http') return JSON.stringify({ mcpServers: { 'gemini-app': { type: 'http', url: mcpUrl, headers: { Authorization: 'Bearer ${GEMINI_GATEWAY_KEY}' } } } }, null, 2);
+  if (S.snippet === 'mcp-stdio') {
+    return JSON.stringify({ mcpServers: { 'gemini-app': { command: 'node', args: ['/absolute/path/to/gemini-app2api/bin/gemini-gateway', 'mcp'], env: { GEMINI_GATEWAY_URL: origin, GEMINI_GATEWAY_API_KEY: '${GEMINI_GATEWAY_KEY}' } } } }, null, 2);
+  }
+  return `curl ${JSON.stringify(`${base}/chat/completions`)} \\\n  -H "Authorization: Bearer $GEMINI_GATEWAY_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }], ...(thinkingLevel !== null ? { thinking_level: thinkingLevel } : {}) }, null, 2).replace(/'/g, "'\\''")}'`;
+}
+function clientSnippetHelp(snippetType = S.snippet, model = S.clientModel) {
+  if (snippetType === 'claude') {
+    return L(
+      'Claude Code (Anthropic /v1/messages) · ANTHROPIC_BASE_URL must be the gateway origin without /v1 because Claude Code and Anthropic SDKs append /v1/messages automatically. Route-scoped claude-opus-*, claude-sonnet-*, and claude-haiku-* aliases also map automatically.',
+      'Claude Code（Anthropic /v1/messages）· Claude Code 與 Anthropic SDK 會自動附加 /v1/messages，因此 ANTHROPIC_BASE_URL 必須為不含 /v1 的閘道根網址；claude-opus-*、claude-sonnet-* 與 claude-haiku-* 亦會自動對應。',
+      'Claude Code（Anthropic /v1/messages）· Claude Code 与 Anthropic SDK 会自动附加 /v1/messages，因此 ANTHROPIC_BASE_URL 必须为不含 /v1 的网关根地址；claude-opus-*、claude-sonnet-* 与 claude-haiku-* 也会自动映射。',
+    );
+  }
+  if (snippetType === 'gemini') {
+    return L(
+      'Gemini CLI & @google/genai (Google Gemini /v1beta) · Set GOOGLE_GEMINI_BASE_URL (or httpOptions.baseUrl) to the gateway origin without /v1 or /v1beta; SDKs append /v1beta/models/... automatically. Authenticates via x-goog-api-key or Bearer, and aliases gemini-2.5-pro -> gemini-neon and gemini-2.5-flash -> gemini-helium.',
+      'Gemini CLI 與 @google/genai（Google Gemini /v1beta）· 請將 GOOGLE_GEMINI_BASE_URL（或 httpOptions.baseUrl）設為不含 /v1 或 /v1beta 的閘道根網址；SDK 會自動附加 /v1beta/models/...。支援 x-goog-api-key 或 Bearer 金鑰，並自動將 gemini-2.5-pro 對應至 gemini-neon、gemini-2.5-flash 對應至 gemini-helium。',
+      'Gemini CLI 与 @google/genai（Google Gemini /v1beta）· 请将 GOOGLE_GEMINI_BASE_URL（或 httpOptions.baseUrl）设为不含 /v1 或 /v1beta 的网关根地址；SDK 会自动附加 /v1beta/models/...。支持 x-goog-api-key 或 Bearer 密钥，并自动将 gemini-2.5-pro 映射至 gemini-neon、gemini-2.5-flash 映射至 gemini-helium。',
+    );
+  }
+  if (snippetType === 'mcp-http') {
+    return L('Streamable HTTP MCP JSON (Claude Code / Cursor / Windsurf / Cline) · exposes ask_gemini, gemini_search, and gemini_quota via Bearer API keys. VS Code uses top-level "servers" and Codex CLI uses [mcp_servers.gemini_app] TOML; replace ${GEMINI_GATEWAY_KEY} if your client does not expand env vars.', 'Streamable HTTP MCP 嚴格 JSON（適用 Claude Code / Cursor / Windsurf / Cline）· 透過 Bearer API 金鑰提供 ask_gemini、gemini_search 與 gemini_quota。VS Code 須改用頂層 "servers"，Codex CLI 須使用 [mcp_servers.gemini_app] TOML；若客戶端不支援環境變數展開請自行替換。');
+  }
+  if (snippetType === 'mcp-stdio') {
+    return L('stdio MCP bridge (e.g. Claude Desktop) · point args[0] to your local deployed gemini-app2api/bin/gemini-gateway path. Forwards JSON-RPC over stdin/stdout to POST /mcp using GEMINI_GATEWAY_URL + GEMINI_GATEWAY_API_KEY.', 'stdio MCP 橋接（如 Claude Desktop）· 請將 args[0] 改為你本機部署的 gemini-app2api/bin/gemini-gateway 絕對路徑，透過 stdin/stdout 轉發 JSON-RPC 至 POST /mcp。');
+  }
+  if (playgroundThinkingLevel(model) === null) {
+    return L('Chat Completions example · gemini-auto lets Gemini choose mode and thinking level automatically (no thinking_level hint is sent). The resolved level must be read from the actual response.', 'Chat Completions 範例 · gemini-auto 由 Gemini 自動決定模式與思考深度（不發送 thinking_level 提示）。實際 resolved level 須以真實回應為準。', 'Chat Completions 示例 · gemini-auto 由 Gemini 自动决定模式与思考深度（不发送 thinking_level 提示）。实际 resolved level 须以真实响应为准。');
+  }
+  return L('Chat Completions example · requested thinking level 2. The resolved level must be read from the actual response, not assumed.', 'Chat Completions 範例 · 請求 thinking level 2。實際 resolved level 須以真實回應為準，不應假定相同。');
+}
+
 export {
   $,
+  STATIC_DEMO,
   DEMO,
   pref,
   savePref,
   savedLang,
+  createRequestFilters,
   S,
   GITHUB_REPO_URL,
   GEMINI_ACTIVITY_URL,
@@ -535,6 +695,7 @@ export {
   metric,
   latencyChart,
   relativeTime,
+  formatResetCountdown,
   formatBytes,
   readableMilliseconds,
   telemetryErrorLabel,
@@ -542,6 +703,7 @@ export {
   brandMark,
   versionTag,
   brand,
+  gatewayOrigin,
   gatewayBaseUrl,
   gatewayMcpUrl,
   mcpEndpointEnabled,
@@ -556,8 +718,16 @@ export {
   accountStatus,
   accountIdentity,
   quotaRefreshBlockReason,
+  NORMAL_REQUEST_PATHS,
   KNOWN_REQUEST_PATHS,
+  normalizeKnownRequestPath,
   isNormalRequest,
+  playgroundThinkingLevel,
+  claudeCodeSnippet,
+  geminiCliSnippet,
+  presetSnippetText,
+  snippet,
+  clientSnippetHelp,
   modelEvidence,
   modelEvidenceLabel,
   localRoutingState,

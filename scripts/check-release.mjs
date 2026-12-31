@@ -62,6 +62,7 @@ for (const name of [
   "src/admin-v2/index.html",
   "src/admin-v2/app.js",
   "src/admin-v2/styles.css",
+  "src/admin-v2/logo.png",
   "extensions/pi/index.js",
   "LICENSE",
 ])

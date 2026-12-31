@@ -5,7 +5,7 @@ import { lengthDelimited as message, varintField, varint, parse, MAX_MESSAGE_BYT
 import { TextDecoder } from 'node:util';
 
 export const NATIVE_VERSION = '1.135.1.1291';
-export const GATEWAY_USER_AGENT = 'gemini-app2api/1.0';
+export const GATEWAY_USER_AGENT = 'node';
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 function text(value) {
   if (typeof value !== 'string') throw new TypeError('Expected string');
@@ -38,13 +38,26 @@ const stringValue = (fields, number) => {
   return value === undefined ? null : utf8.decode(value);
 };
 export const IMAGE_GENERATION_CAPABILITIES = Object.freeze([1, 374, 579]);
+export const MUSIC_GENERATION_CAPABILITIES = Object.freeze([1, 374, 579, 615, 647]);
+export const VIDEO_GENERATION_CAPABILITIES = Object.freeze([
+  1, 346, 363, 374, 418, 429, 430, 435, 455, 529, 550, 579, 591, 639, 641, 667, 705, 732, 738, 822,
+]);
+export const VIDEO_ASPECT_RATIO_COMPANION_IDS = Object.freeze({
+  '16:9': 16,
+  '9:16': 17,
+});
+export const VIDEO_AUTO_MODEL_ID = '8c46e95b1a07cecc';
+export const FEATURE_MODE_MUSIC_GENERATION = 21;
+export const MUSIC_DESKTOP_CAPABILITIES = Object.freeze([362, 373]);
 
 /** Native ROBINRequestMetadata subset. No device IDs or hardware attestation. */
-export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false, imageGenerationCapabilities = false } = {}) {
+export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false, imageGenerationCapabilities = false, musicGenerationCapabilities = false, videoGenerationCapabilities = false } = {}) {
   if (!Number.isSafeInteger(clientType) || clientType < 0 || clientType > 255) throw new Error('Explicit client type required');
   if (typeof clientFunctionCapabilities !== 'boolean') throw new TypeError('Invalid client-function capabilities');
   if (typeof subscriptionTierCapability !== 'boolean') throw new TypeError('Invalid subscription-tier capability');
   if (typeof imageGenerationCapabilities !== 'boolean') throw new TypeError('Invalid image-generation capabilities');
+  if (typeof musicGenerationCapabilities !== 'boolean') throw new TypeError('Invalid music-generation capabilities');
+  if (typeof videoGenerationCapabilities !== 'boolean') throw new TypeError('Invalid video-generation capabilities');
   const fields = [];
   if (triggerType !== undefined) {if (!Number.isSafeInteger(triggerType)||triggerType<0)throw new Error('Invalid trigger');fields.push(message(1,varintField(1,triggerType)));}
   if (interfaceLanguageCode !== undefined) fields.push(message(2, string(1, interfaceLanguageCode)));
@@ -52,13 +65,18 @@ export function buildRequestMetadata({ clientType, languageCode, interfaceLangua
   fields.push(varintField(4, clientType));
   if (languageCode !== undefined) fields.push(string(7, languageCode));
   if (uiSource !== undefined) {if (!Number.isSafeInteger(uiSource)||uiSource<0)throw new Error('Invalid UI source');fields.push(varintField(5,uiSource));}
-  // Metadata CapabilityType values (field 6.2), distinct from DesktopInfo capability enum 379.
+  // Metadata CapabilityType values (field 6.2), distinct from DesktopInfo capability enum (362/373/379).
   // 1/374/579 = IMAGE_GENERATION / IMAGE_GENERATION_ASPECT_RATIO / IMAGE_GENERATION_GEMPIX2;
-  // 529 = ENABLE_USER_SUBSCRIPTION_TIER; 668/669 = CLIENT_TOOLS / ROBIN_OP_CLIENT_FUNCTION_CALL.
+  // 346/429/435/550/705 = VIDEO_GENERATION / VEO3 / GENERIC_ASYNC_HANDLING / INPUT_COMPANIONS / AI_CREDITS;
+  // 529 = ENABLE_USER_SUBSCRIPTION_TIER; 615/647 = KALLO / KALLO_DOWNLOAD_OPTIONS (Lyria music gen);
+  // 668/669 = CLIENT_TOOLS / ROBIN_OP_CLIENT_FUNCTION_CALL.
   const capabilities = [];
-  if (imageGenerationCapabilities) capabilities.push(...IMAGE_GENERATION_CAPABILITIES);
-  if (subscriptionTierCapability) capabilities.push(529);
-  if (clientFunctionCapabilities) capabilities.push(668, 669);
+  const pushCap = (cap) => { if (!capabilities.includes(cap)) capabilities.push(cap); };
+  if (imageGenerationCapabilities) for (const cap of IMAGE_GENERATION_CAPABILITIES) pushCap(cap);
+  if (musicGenerationCapabilities) for (const cap of MUSIC_GENERATION_CAPABILITIES) pushCap(cap);
+  if (videoGenerationCapabilities) for (const cap of VIDEO_GENERATION_CAPABILITIES) pushCap(cap);
+  if (subscriptionTierCapability) pushCap(529);
+  if (clientFunctionCapabilities) { pushCap(668); pushCap(669); }
   if (capabilities.length) fields.push(message(6, message(2, Buffer.concat(capabilities.map(varint)))));
   if (clientInstanceId !== undefined) fields.push(string(23, clientInstanceId));
   return Buffer.concat(fields);
@@ -83,12 +101,14 @@ export const NATIVE_ATTACHMENT_EXTENSIONS = Object.freeze({
   'video/webm': 'webm',
   'video/quicktime': 'mov',
   'video/mpeg': 'mpeg',
+  'application/pdf': 'pdf',
 });
 export function attachmentKindForMime(mimeType) {
   if (typeof mimeType !== 'string' || !Object.hasOwn(NATIVE_ATTACHMENT_EXTENSIONS, mimeType)) return null;
   if (mimeType.startsWith('image/')) return 'image';
   if (mimeType.startsWith('audio/')) return 'audio';
   if (mimeType.startsWith('video/')) return 'video';
+  if (mimeType === 'application/pdf') return 'document';
   return null;
 }
 function imageAttachments(images) {
@@ -99,7 +119,9 @@ function imageAttachments(images) {
     const kind = attachmentKindForMime(mimeType);
     const id = image?.blobId;
     if (!extension || !kind || Object.hasOwn(image, 'data') || typeof id !== 'string' || !id.length || Buffer.byteLength(id) > 4096 || /\s|[\x00-\x1f\x7f]/u.test(id) || !id.isWellFormed()) throw new TypeError('Invalid native image');
-    const blob = Buffer.concat([string(1, id), varintField(2, 1), string(3, mimeType), varintField(4, 1)]);
+    // Verified UserQueryAttachment.Blob.FileType: FILE_TYPE_PDF = 11, FILE_TYPE_IMAGE = 1.
+    const fileType = mimeType === 'application/pdf' ? 11 : 1;
+    const blob = Buffer.concat([string(1, id), varintField(2, fileType), string(3, mimeType), varintField(4, 1)]);
     return message(3, Buffer.concat([message(1, blob), string(2, `${kind}-${index + 1}.${extension}`)]));
   });
 }
@@ -108,12 +130,30 @@ function imageAttachments(images) {
  * Model IDs and mode numbers are passed explicitly by caller policy.
  * Built-in tools, overage credits and smart model selection default off.
  */
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false } = {}) {
+export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9' } = {}) {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
   if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
   if (typeof generateMessageTree !== 'boolean') throw new TypeError('Invalid generate message tree flag');
-  const fields = [message(1, Buffer.concat([string(1, userText), ...imageAttachments(images)]))];
-  if (modelId !== undefined) fields.push(message(3, string(2, modelId)));
+  if (typeof musicGeneration !== 'boolean') throw new TypeError('Invalid music generation flag');
+  if (typeof videoGeneration !== 'boolean') throw new TypeError('Invalid video generation flag');
+  if (musicGeneration && videoGeneration) throw new Error('Cannot enable both musicGeneration and videoGeneration');
+  let videoCompanionId = null;
+  if (videoGeneration) {
+    if (!Object.hasOwn(VIDEO_ASPECT_RATIO_COMPANION_IDS, videoAspectRatio)) {
+      throw new RangeError(`Unsupported video aspect ratio: ${videoAspectRatio}`);
+    }
+    videoCompanionId = VIDEO_ASPECT_RATIO_COMPANION_IDS[videoAspectRatio];
+  }
+  const queryParts = [string(1, userText), ...imageAttachments(images)];
+  // Query.user_query_attached_context (5) -> media_gen_context (5) -> music_gen (3) or video_gen (1) + source (11=3)
+  if (musicGeneration) {
+    queryParts.push(message(5, message(5, message(3, Buffer.alloc(0)))));
+  } else if (videoGeneration) {
+    queryParts.push(message(5, message(5, Buffer.concat([message(1, Buffer.alloc(0)), varintField(11, 3)]))));
+  }
+  const fields = [message(1, Buffer.concat(queryParts))];
+  const effectiveModelId = modelId !== undefined ? modelId : (videoGeneration ? VIDEO_AUTO_MODEL_ID : undefined);
+  if (effectiveModelId !== undefined) fields.push(message(3, string(2, effectiveModelId)));
   if (identifiers !== undefined) {
     const ids = [];
     for (const [name, number] of [['conversationId', 1], ['parentRequestId', 2], ['parentResponseId', 3]]) {
@@ -125,9 +165,16 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
   if (generateMessageTree) fields.push(message(8, varintField(1, 1)));
   if (clientMetadata !== undefined) fields.push(message(13, buildRequestMetadata(clientMetadata)));
   fields.push(varintField(15, disableNativeTools ? 1 : 0));
+  if (videoGeneration) {
+    // Verified mobile Veo wire contract: requested_bard_mode (17)=2, robin_mode (18)=1 (CLASSIC),
+    // client_input_companion_selection (35)={1: [16|17]} (Landscape/Portrait), intentionally omitting field 26.
+    fields.push(varintField(17, 2), varintField(18, 1));
+  }
+  if (musicGeneration) fields.push(varintField(26, FEATURE_MODE_MUSIC_GENERATION));
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
+  if (videoCompanionId !== null) fields.push(message(35, message(1, varint(videoCompanionId))));
   if (includePolicyFlags) fields.push(varintField(55, 0), varintField(56, smartModelSelection ? 1 : 0));
   const output = Buffer.concat(fields);
   if (output.length > MAX_MESSAGE_BYTES) throw new RangeError('Message exceeds budget');
@@ -169,6 +216,18 @@ function optionalString(fields, number) {
   const found = fields.find(f => f.number === number && f.wire === 2);
   if (!found || !found.payload.length) return null;
   try { return utf8.decode(found.payload); } catch { return null; }
+}
+
+function optionalStringStrict(fields, number) {
+  const found = fields.find(f => f.number === number);
+  if (!found) return { value: null, malformed: false };
+  if (found.wire !== 2) return { value: null, malformed: true };
+  if (!found.payload.length) return { value: null, malformed: false };
+  try {
+    return { value: utf8.decode(found.payload), malformed: false };
+  } catch {
+    return { value: null, malformed: true };
+  }
 }
 
 function optionalScalar(fields, number) {
@@ -272,6 +331,165 @@ export function decodeGeneratedImagesFromResponseFields(fields) {
 
 export function decodeGeneratedImagesFromClientGenerateResponse(bytes) {
   return decodeGeneratedImagesDetailed(parse(bytes)).images;
+}
+
+/** Extract generated music tracks (Lyria / KALLO) from ClientGenerateResponse ->
+ * ModelResponse.message_tree (field 5) -> MessageNode (field 1) -> MusicGenerationBlock (field 38)
+ * -> wrapper (field 1) -> track (field 1).
+ * Distinguishes absent fields from malformed nested protobuf payloads.
+ */
+export function decodeGeneratedMusicDetailed(fields) {
+  const tracks = [];
+  const seenKeys = new Set();
+  let malformed = false;
+  let hasGeneratedTrackEvidence = false;
+  for (const model of fields) {
+    if (model.number !== 1 || model.wire !== 2) continue;
+    const modelParsed = parseMessageStrict(model.payload);
+    if (modelParsed.malformed) { malformed = true; continue; }
+    for (const treeField of modelParsed.fields) {
+      if (treeField.number !== 5 || treeField.wire !== 2) continue;
+      const treeParsed = parseMessageStrict(treeField.payload);
+      if (treeParsed.malformed) { malformed = true; continue; }
+      for (const nodeField of treeParsed.fields) {
+        if (nodeField.number !== 1 || nodeField.wire !== 2) continue;
+        const nodeParsed = parseMessageStrict(nodeField.payload);
+        if (nodeParsed.malformed) { malformed = true; continue; }
+        for (const blockField of nodeParsed.fields) {
+          if (blockField.number !== 38) continue;
+          if (blockField.wire !== 2) { malformed = true; continue; }
+          const blockParsed = parseMessageStrict(blockField.payload);
+          if (blockParsed.malformed) { malformed = true; continue; }
+          for (const wrapField of blockParsed.fields) {
+            if (wrapField.number !== 1) continue;
+            if (wrapField.wire !== 2) { malformed = true; continue; }
+            const wrapParsed = parseMessageStrict(wrapField.payload);
+            if (wrapParsed.malformed) { malformed = true; continue; }
+            for (const trackField of wrapParsed.fields) {
+              if (trackField.number !== 1) continue;
+              if (trackField.wire !== 2) { malformed = true; continue; }
+              const trackParsed = parseMessageStrict(trackField.payload);
+              if (trackParsed.malformed) { malformed = true; continue; }
+              const trk = trackParsed.fields;
+              const primaryUrlRes = optionalStringStrict(trk, 1);
+              const coverUrlRes = optionalStringStrict(trk, 2);
+              const primaryUrl = primaryUrlRes.value;
+              const coverUrl = coverUrlRes.value;
+              if (primaryUrlRes.malformed || coverUrlRes.malformed) malformed = true;
+              const meta3Field = trk.find(f => f.number === 3);
+              const meta3 = !meta3Field
+                ? { fields: [], malformed: false }
+                : meta3Field.wire === 2
+                  ? parseMessageStrict(meta3Field.payload)
+                  : { fields: [], malformed: true };
+              const dur31 = firstMessageFieldsStrict(meta3.fields, 1);
+              const opts8Field = trk.find(f => f.number === 8);
+              const opts8 = !opts8Field
+                ? { fields: [], malformed: false }
+                : opts8Field.wire === 2
+                  ? parseMessageStrict(opts8Field.payload)
+                  : { fields: [], malformed: true };
+              if (meta3.malformed || dur31.malformed || opts8.malformed) {
+                malformed = true;
+              }
+              const durationSec = optionalScalar(dur31.fields, 1);
+              const durationNanos = optionalScalar(dur31.fields, 2);
+              const durationMs = Number.isSafeInteger(durationSec) && durationSec >= 0
+                ? Math.round(durationSec * 1000 + (Number.isSafeInteger(durationNanos) && durationNanos >= 0 ? durationNanos / 1e6 : 0))
+                : null;
+              const coverWidth = optionalScalar(meta3.fields, 2);
+              const coverHeight = optionalScalar(meta3.fields, 3);
+
+              // Any recognized non-empty track attribute proves upstream generated a track
+              // (even if download options are malformed or missing), preventing quota double-burn.
+              const trackHasRecognizedFields = Boolean(
+                primaryUrl ||
+                coverUrl ||
+                (Number.isSafeInteger(durationMs) && durationMs > 0) ||
+                (Number.isSafeInteger(coverWidth) && coverWidth > 0) ||
+                (Number.isSafeInteger(coverHeight) && coverHeight > 0) ||
+                opts8.fields.some(f => f.number === 1),
+              );
+              if (trackHasRecognizedFields) {
+                hasGeneratedTrackEvidence = true;
+              }
+
+              let exactAudio = null;
+              let kindAudio = null;
+              let exactVideo = null;
+              let kindVideo = null;
+
+              for (const optField of opts8.fields) {
+                if (optField.number !== 1) continue;
+                if (optField.wire !== 2) { malformed = true; continue; }
+                const optParsed = parseMessageStrict(optField.payload);
+                if (optParsed.malformed) { malformed = true; continue; }
+                const opt = optParsed.fields;
+                const optUrlRes = optionalStringStrict(opt, 1);
+                if (optUrlRes.malformed) { malformed = true; continue; }
+                const optUrl = optUrlRes.value;
+                const optMime = optionalString(opt, 6);
+                const optKind = optionalScalar(opt, 7);
+                const optFilename = optionalString(opt, 8);
+                if (!optUrl) continue;
+                const mimeLower = typeof optMime === 'string' ? optMime.trim().toLowerCase() : '';
+                // Exact MIME match always wins; optKind is only a fallback when MIME is absent.
+                // Never let an explicit incompatible MIME (e.g. audio/wav) clobber audio/mpeg.
+                if (mimeLower === 'audio/mpeg') {
+                  if (!exactAudio) exactAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
+                } else if (mimeLower === 'video/mp4') {
+                  if (!exactVideo) exactVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
+                } else if (!mimeLower) {
+                  if (optKind === 2 && !kindAudio) {
+                    kindAudio = { url: optUrl, mimeType: 'audio/mpeg', filename: optFilename };
+                  } else if (optKind === 1 && !kindVideo) {
+                    kindVideo = { url: optUrl, mimeType: 'video/mp4', filename: optFilename };
+                  }
+                }
+              }
+
+              const chosenAudio = exactAudio || kindAudio;
+              const chosenVideo = exactVideo || kindVideo;
+              const audioUrl = chosenAudio?.url || null;
+              const audioMimeType = chosenAudio?.mimeType || null;
+              const audioFilename = chosenAudio?.filename || null;
+              let videoUrl = chosenVideo?.url || null;
+              let videoMimeType = chosenVideo?.mimeType || null;
+              const videoFilename = chosenVideo?.filename || null;
+
+              if (!videoUrl && primaryUrl) {
+                videoUrl = primaryUrl;
+                videoMimeType = 'video/mp4';
+              }
+
+              const dedupeKey = audioUrl || videoUrl;
+              if (!dedupeKey || seenKeys.has(dedupeKey)) continue;
+              seenKeys.add(dedupeKey);
+              tracks.push({
+                ...(audioUrl ? { audioUrl, audioMimeType: audioMimeType || 'audio/mpeg' } : {}),
+                ...(audioFilename ? { audioFilename } : {}),
+                ...(videoUrl ? { videoUrl, videoMimeType: videoMimeType || 'video/mp4' } : {}),
+                ...(videoFilename ? { videoFilename } : {}),
+                ...(coverUrl ? { coverUrl } : {}),
+                ...(Number.isSafeInteger(coverWidth) && coverWidth > 0 ? { coverWidth } : {}),
+                ...(Number.isSafeInteger(coverHeight) && coverHeight > 0 ? { coverHeight } : {}),
+                ...(Number.isSafeInteger(durationMs) && durationMs > 0 ? { durationMs } : {}),
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+  return { tracks, malformed, hasGeneratedTrackEvidence };
+}
+
+export function decodeGeneratedMusicFromResponseFields(fields) {
+  return decodeGeneratedMusicDetailed(fields).tracks;
+}
+
+export function decodeGeneratedMusicFromClientGenerateResponse(bytes) {
+  return decodeGeneratedMusicDetailed(parse(bytes)).tracks;
 }
 
 /** Extension 1014 wrapper field 1 -> streaming ContinuationIdentifiers

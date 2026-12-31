@@ -1,8 +1,8 @@
 // Bounded best-effort deletion of a single Robin conversation created by this turn.
 // Never lists, reads, or touches any conversation ID other than the one supplied.
 import { lengthDelimited as m } from "../../native-wire/protobuf.mjs";
-import { frameGrpcMessage, GrpcMessageReader, GATEWAY_USER_AGENT } from "../../native-wire/robin-current.mjs";
-import { connectHttp2 } from "./outbound-proxy.mjs";
+import { frameGrpcMessage, GrpcMessageReader } from "../../native-wire/robin-current.mjs";
+import { connectHttp2, resolveOutboundUserAgent } from "./outbound-proxy.mjs";
 
 export const DELETE_CONVERSATION_RPC =
   "/assistant.mobile.robin.RobinService/DeleteConversation";
@@ -82,7 +82,7 @@ export async function deleteNativeConversation(
         "content-type": "application/grpc",
         te: "trailers",
         "grpc-timeout": `${timeoutMs}m`,
-        "user-agent": GATEWAY_USER_AGENT,
+        "user-agent": resolveOutboundUserAgent(),
       });
       request.on("response", onHeaders);
       request.on("trailers", onHeaders);

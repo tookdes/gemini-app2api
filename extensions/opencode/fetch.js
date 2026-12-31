@@ -50,7 +50,7 @@ function jsonErrorResponse(error) {
         : 'invalid_request_error';
   const upstreamMessage = extractSafeUpstreamMessage(error, { singleLine: true });
   const message = code === 'NATIVE_PRECONDITION_REQUIRED'
-    ? `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, restart OpenCode with GEMINI_OPENCODE_ACCEPT_TERMS=1 and run /connect again.`
+    ? `[${code}] Google rejected this request as a precondition failure${upstreamMessage ? ` (upstream: ${upstreamMessage})` : ''}. Try gemini-app/gemini-auto to check whether an explicit model mode is restricted, or if native Gemini Terms of Service have not been accepted, run /connect again (with GEMINI_OPENCODE_ACCEPT_TERMS unset or 1) or accept terms in the official Gemini mobile app.`
     : upstreamMessage
       ? `${code} (upstream: ${upstreamMessage})`
       : error?.message || code;

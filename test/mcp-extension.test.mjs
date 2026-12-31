@@ -94,7 +94,7 @@ test('MCP stdio server handles initialize, ping, tools/list, invalid JSON, unkno
   assert.deepEqual(lines.find((l) => l.id === 2).result, {});
   assert.deepEqual(
     lines.find((l) => l.id === 3).result.tools.map((t) => t.name),
-    ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota', 'gemini_account'],
+    ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account'],
   );
   assert.equal(lines.find((l) => l.id === 4).error.code, -32601);
   assert.equal(lines.find((l) => l.id === null).error.code, -32700);
@@ -158,11 +158,29 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
 
   const loginRes = await auth.login({ remote: true, input, output });
   assert.equal(loginRes.subscriptionTier, 'pro');
-  assert.equal(termsCalled, 0, 'login must not silently accept Gemini ToS without explicit opt-in');
+  assert.equal(termsCalled, 1, 'CLI login accepts native Gemini ToS by default after upfront disclosure');
+  assert.match(printed, /accepts native Gemini Terms of Service/i);
+  assert.match(printed, /--no-accept-terms/);
   assert.equal(refreshCalls, 1);
   assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
   assert.equal(auth.status().signedIn, true);
   assert.equal(auth.status().subscriptionTier, 'pro');
+
+  // Explicit --no-accept-terms (acceptTerms: false) skips acceptGoogleMainTerms and discloses opt-out
+  const optOutIn = new PassThrough();
+  const optOutOut = new PassThrough();
+  let optOutPrinted = '';
+  optOutOut.on('data', (chunk) => {
+    optOutPrinted += chunk.toString('utf8');
+    const match = optOutPrinted.match(/https:\/\/accounts\.google\.com\/\S+/);
+    if (match && !optOutIn.writableEnded) {
+      const authUrl = new URL(match[0]);
+      optOutIn.end(`${authUrl.searchParams.get('redirect_uri')}?code=synthetic-mcp-optout&state=${authUrl.searchParams.get('state')}\n`);
+    }
+  });
+  await auth.login({ remote: true, acceptTerms: false, input: optOutIn, output: optOutOut });
+  assert.equal(termsCalled, 1, 'acceptTerms: false must skip acceptGoogleMainTerms');
+  assert.match(optOutPrinted, /Native Gemini Terms of Service acceptance is disabled/i);
 
   // Expire access token on disk and fire 3 concurrent getValidCredential calls -> single-flight refresh only calls refresh once!
   writeStoredCredential(authPath, { refresh: 'refresh-mcp-1', access: 'stale', expires: 1, subscriptionTier: 'pro' });
@@ -171,7 +189,7 @@ test('MCP authManager performs real loopback login + scoped refresh + 0600 stora
     auth.getValidCredential(),
     auth.getValidCredential(),
   ]);
-  assert.equal(refreshCalls, 2);
+  assert.equal(refreshCalls, 3);
   assert.equal(c1.access, c2.access);
   assert.equal(c2.access, c3.access);
 
@@ -642,6 +660,50 @@ test('MCP CLI --version, --help, and unknown command return expected exit codes'
   assert.match(bad.err, /Unknown command/);
 });
 
+test('MCP CLI login validates flags strictly so malformed opt-out flags fail closed before OAuth', async () => {
+  const calls = [];
+  const authManager = {
+    login: async (opts) => {
+      calls.push({ remote: opts.remote, acceptTerms: opts.acceptTerms });
+      return { subscriptionTier: 'pro', accountEmail: 'dev@example.com', authPath: '/tmp/auth.json' };
+    },
+  };
+  const run = async (argv) => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let out = '', err = '';
+    stdout.on('data', (c) => { out += c.toString('utf8'); });
+    stderr.on('data', (c) => { err += c.toString('utf8'); });
+    const code = await runMcpCli(argv, { stdout, stderr, env: {}, authManager });
+    return { code, out, err };
+  };
+
+  assert.equal((await run(['login'])).code, 0);
+  assert.equal((await run(['login', '--no-accept-terms'])).code, 0);
+  assert.equal((await run(['login', '--remote', '--accept-terms'])).code, 0);
+  assert.deepEqual(calls, [
+    { remote: false, acceptTerms: true },
+    { remote: false, acceptTerms: false },
+    { remote: true, acceptTerms: true },
+  ]);
+
+  const conflict = await run(['login', '--accept-terms', '--no-accept-terms']);
+  assert.equal(conflict.code, 1);
+  assert.match(conflict.err, /Cannot combine --accept-terms and --no-accept-terms/);
+
+  for (const badArgv of [
+    ['login', '--accept-terms=false'],
+    ['login', '--no-accept-term'],
+    ['login', '--no-accept-terms=true'],
+    ['login', '--accept-terms', 'false'],
+  ]) {
+    const res = await run(badArgv);
+    assert.equal(res.code, 1, `expected failure for ${badArgv.join(' ')}`);
+    assert.match(res.err, /Unknown argument for `login`/);
+  }
+  assert.equal(calls.length, 3, 'invalid or conflicting login flags must never invoke auth.login');
+});
+
 test('MCP gemini_quota retries GetUserStatus once on SUBSCRIPTION_AUTH_REJECTED and auth refresh drops un-provenanced legacy tier on outage', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-sub-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -856,7 +918,7 @@ test('MCP App account UI resource, non-blocking OAuth login/callback/cancel/logo
   const initPlain = await serverPlain.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
   assert.deepEqual(initPlain.result.capabilities, { tools: { listChanged: true }, resources: {} });
   const plainTools = await serverPlain.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.deepEqual(plainTools.result.tools.map((tool) => tool.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota', 'gemini_account']);
+  assert.deepEqual(plainTools.result.tools.map((tool) => tool.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account']);
   const blockedUiCall = await serverPlain.handleMessage({
     jsonrpc: '2.0',
     id: 3,
@@ -878,7 +940,7 @@ test('MCP App account UI resource, non-blocking OAuth login/callback/cancel/logo
   });
   assert.deepEqual(initApp.result.capabilities, { tools: { listChanged: true }, resources: {} });
   const appTools = await server.handleMessage({ jsonrpc: '2.0', id: 11, method: 'tools/list' });
-  assert.deepEqual(appTools.result.tools.map((tool) => tool.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action']);
+  assert.deepEqual(appTools.result.tools.map((tool) => tool.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action']);
 
   const listRes = await server.handleMessage({ jsonrpc: '2.0', id: 12, method: 'resources/list' });
   assert.equal(listRes.result.resources.length, 1);
@@ -1090,6 +1152,8 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   const defaultStore = createMcpFeatureSettingsStore({ settingsPath, profile: 'default' });
   assert.deepEqual(agyStore.readState().features, {
     image: true,
+    music: true,
+    video: true,
     search: true,
     youtube: false,
   });
@@ -1102,6 +1166,8 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   // Separate profile stays at defaults
   assert.deepEqual(defaultStore.readState().features, {
     image: true,
+    music: true,
+    video: true,
     search: true,
     youtube: false,
   });
@@ -1110,6 +1176,8 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   const agyReloaded = createMcpFeatureSettingsStore({ settingsPath, profile: 'antigravity' });
   assert.deepEqual(agyReloaded.readState().features, {
     image: false,
+    music: true,
+    video: true,
     search: true,
     youtube: true,
   });
@@ -1129,13 +1197,13 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
 
   const corruptProfileState = agyStore.readState();
   assert.equal(corruptProfileState.corrupt, true);
-  assert.deepEqual(corruptProfileState.features, { image: false, search: false, youtube: false });
+  assert.deepEqual(corruptProfileState.features, { image: false, music: false, video: false, search: false, youtube: false });
   assert.throws(() => agyStore.setFeature('search', true), { code: 'SETTINGS_CORRUPT' });
   assert.throws(() => agyStore.setDefaultModel('gemini-neon'), { code: 'SETTINGS_CORRUPT' });
   // resetFeatures recovers antigravity (including defaultModel) while preserving valid sibling profile "default"
   const recovered = agyStore.resetFeatures();
   assert.equal(recovered.corrupt, false);
-  assert.deepEqual(recovered.features, { image: true, search: true, youtube: false });
+  assert.deepEqual(recovered.features, { image: true, music: true, video: true, search: true, youtube: false });
   assert.equal(recovered.defaultModel, 'auto');
   assert.equal(defaultStore.readState().features.image, false);
 
@@ -1143,7 +1211,7 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   const corruptPayload = '{corrupt json payload';
   fs.writeFileSync(settingsPath, corruptPayload, { mode: 0o600 });
   assert.equal(agyStore.readState().corrupt, true);
-  assert.deepEqual(agyStore.readState().features, { image: false, search: false, youtube: false });
+  assert.deepEqual(agyStore.readState().features, { image: false, music: false, video: false, search: false, youtube: false });
   assert.throws(() => agyStore.setFeature('image', true), { code: 'SETTINGS_CORRUPT' });
   const resetAfterCorrupt = agyStore.resetFeatures();
   assert.equal(resetAfterCorrupt.corrupt, false);
@@ -1290,14 +1358,14 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   assert.deepEqual(byId(1).result.capabilities, { tools: { listChanged: true }, resources: {} });
   assert.deepEqual(
     byId(2).result.tools.map((tool) => tool.name),
-    ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action'],
+    ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action'],
   );
   assert.equal(byId(3).result.isError, undefined);
   assert.equal(byId(3).result.structuredContent.features.items.find((f) => f.id === 'image').enabled, false);
   assert.equal(byId(4).result.structuredContent.features.items.find((f) => f.id === 'youtube').enabled, true);
   assert.deepEqual(
     byId(5).result.tools.map((tool) => tool.name),
-    ['ask_gemini', 'gemini_search', 'gemini_youtube', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action'],
+    ['ask_gemini', 'gemini_search', 'gemini_youtube', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account', 'gemini_account_ui_action'],
   );
 
   // Disabled tool returns [FEATURE_DISABLED] immediately without touching auth
@@ -1328,7 +1396,10 @@ test('MCP profile-scoped feature settings store, dynamic tools/list, notificatio
   assert.match(html, /Accept terms/);
   assert.match(html, /I agree · accept terms/);
   assert.match(html, /Acceptance recorded/);
-  assert.match(html, /Not confirmed/);
+  assert.match(html, /Troubleshooting & Gemini Terms \(optional\)/);
+  assert.match(html, /not confirmed locally/);
+  assert.match(html, /manual-copy-url/);
+  assert.match(html, /TERMS_RPC_TIMEOUT_MS = 35000/);
   assert.match(html, /account-email/);
   assert.match(html, /role/);
   assert.doesNotMatch(html, /Switch Account/);
@@ -1984,4 +2055,283 @@ test('Review regressions: quota preservation, verified tier sync, logout/login C
   assert.match(html, /activePendingFlowHasUrl/);
   assert.doesNotMatch(html, /ALL_MODEL_OPTIONS/);
   assert.doesNotMatch(html, /tierAutoDefaultModel/);
+});
+
+
+test('MCP App UI (#31 Copy Link fallback, #32 manual Open vs Copy choice, #35 ToS UX & termsEvidence preservation)', async (t) => {
+  // 1. Backend authManager.acceptTermsNow preserves termsEvidence (operation + rstCode) and reassures user sign-in stays active (#35)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-tos-ev-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const authPath = path.join(tmpDir, 'auth.json');
+  fs.writeFileSync(
+    authPath,
+    JSON.stringify({
+      type: 'oauth',
+      owner: 'mcp-gemini-app',
+      refresh: 'ref-tok',
+      access: 'acc-tok',
+      expires: Date.now() + 3_600_000,
+    }),
+    { mode: 0o600 },
+  );
+  const auth = createMcpAuthManager({
+    authPath,
+    acceptGoogleMainTerms: async () => {
+      const err = Object.assign(new Error('TOS_STREAM_RESET'), {
+        code: 'TOS_STREAM_RESET',
+        termsEvidence: { operation: 'version', upstreamHttpStatus: null, grpcStatus: null, upstreamMessage: null, rstCode: 8 },
+      });
+      throw err;
+    },
+  });
+  await assert.rejects(
+    () => auth.acceptTermsNow({ expectedAccountEpoch: auth.status().accountEpoch }),
+    (err) => {
+      assert.equal(err.code, 'TOS_STREAM_RESET');
+      assert.equal(err.termsEvidence?.operation, 'version');
+      assert.equal(err.termsEvidence?.rstCode, 8);
+      assert.match(err.message, /during version, rstCode=8/);
+      assert.match(err.message, /sign-in is still active/i);
+      return true;
+    },
+  );
+
+  // 2. Execute renderAccountAppHtml() script in a lightweight DOM harness to test #31, #32, #35 interactively
+  const vm = await import('node:vm');
+  const { renderAccountAppHtml } = await import('../extensions/mcp/account-app.js');
+  const html = renderAccountAppHtml();
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'account-app HTML must contain inline script');
+
+  const createHarness = ({ writeTextImpl, execCommandImpl, openLinkResult = {} } = {}) => {
+    class FakeNode {
+      constructor(tag) {
+        this.tagName = tag.toUpperCase();
+        this.attrs = new Map();
+        this.children = [];
+        this.listeners = new Map();
+        this.parentNode = null;
+        this.style = { setProperty() {} };
+        this.value = '';
+        this.className = '';
+        this.disabled = false;
+        this.checked = false;
+        this.open = false;
+        this.selected = false;
+      }
+      set textContent(v) {
+        this.children = v ? [{ nodeType: 3, textContent: String(v) }] : [];
+      }
+      get textContent() {
+        return this.children.map((c) => c.textContent || '').join('');
+      }
+      setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === 'open') this.open = true; }
+      getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+      addEventListener(ev, fn) {
+        const list = this.listeners.get(ev) || [];
+        list.push(fn);
+        this.listeners.set(ev, list);
+      }
+      async trigger(ev, eventObj = {}) {
+        for (const fn of this.listeners.get(ev) || []) {
+          await fn({ target: this, preventDefault() {}, ...eventObj });
+        }
+      }
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      }
+      insertBefore(child, ref) {
+        child.parentNode = this;
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+        return child;
+      }
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      }
+      replaceWith(next) {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        next.parentNode = this.parentNode;
+        if (idx >= 0) this.parentNode.children[idx] = next;
+        this.parentNode = null;
+      }
+      focus() { doc.activeElement = this; }
+      select() { this.selected = true; }
+      setSelectionRange() {}
+      getBoundingClientRect() { return { width: 420, height: 300 }; }
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (!(c instanceof FakeNode)) continue;
+            const roleMatch = sel.match(/^\[data-role="([^"]+)"\]$/);
+            if (roleMatch && c.getAttribute('data-role') === roleMatch[1]) out.push(c);
+            else if (c.tagName.toLowerCase() === sel.toLowerCase()) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+    }
+
+    const rootEl = new FakeNode('div');
+    const bodyEl = new FakeNode('body');
+    bodyEl.scrollHeight = 300;
+    bodyEl.appendChild(rootEl);
+    const docEl = new FakeNode('html');
+    const doc = {
+      documentElement: docEl,
+      body: bodyEl,
+      activeElement: null,
+      getElementById: (id) => (id === 'root' ? rootEl : null),
+      createElement: (tag) => new FakeNode(tag),
+      createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+      execCommand: execCommandImpl,
+    };
+
+    const windowListeners = new Map();
+    const posted = [];
+    let toolHandler = null;
+    const parentObj = {
+      postMessage(payload) {
+        posted.push(payload);
+        if (payload.method === 'ui/initialize') {
+          queueMicrotask(() => dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: { hostContext: {} } }));
+        } else if (payload.method === 'ui/open-link') {
+          queueMicrotask(() => dispatchMessage({ jsonrpc: '2.0', id: payload.id, result: openLinkResult }));
+        } else if (payload.method === 'tools/call' && toolHandler) {
+          Promise.resolve(toolHandler(payload.params)).then((result) => {
+            dispatchMessage({ jsonrpc: '2.0', id: payload.id, result });
+          });
+        }
+      },
+    };
+    const dispatchMessage = (data) => {
+      for (const fn of windowListeners.get('message') || []) {
+        fn({ source: parentObj, origin: 'https://host.local', data });
+      }
+    };
+    const ctx = {
+      document: doc,
+      window: {
+        parent: parentObj,
+        addEventListener(ev, fn) {
+          const list = windowListeners.get(ev) || [];
+          list.push(fn);
+          windowListeners.set(ev, list);
+        },
+      },
+      navigator: writeTextImpl ? { clipboard: { writeText: writeTextImpl } } : {},
+      URL,
+      setTimeout,
+      clearTimeout,
+      crypto: globalThis.crypto,
+    };
+    vm.runInNewContext(scriptMatch[1], ctx);
+    return {
+      rootEl,
+      posted,
+      setToolHandler: (fn) => { toolHandler = fn; },
+      sendNotification: (method, params) => dispatchMessage({ jsonrpc: '2.0', method, params }),
+      teardown: () => {
+        for (const fn of windowListeners.get('pagehide') || []) fn();
+      },
+    };
+  };
+
+  const TRUSTED_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=abc';
+  const flush = () => new Promise((r) => setTimeout(r, 20));
+
+  // Case A (#32 + #31 dual-failure -> manual-copy-url input persists across samePendingFlow poll and clears on cancel)
+  const h1 = createHarness({
+    writeTextImpl: async () => { throw Object.assign(new Error('blocked'), { name: 'NotAllowedError' }); },
+    execCommandImpl: () => false,
+    openLinkResult: { isError: true },
+  });
+  t.after(() => h1.teardown());
+  const pendingState = {
+    signedIn: false,
+    pendingLogin: { flowId: 'flow-1', state: 'pending', authorizationUrl: TRUSTED_AUTH_URL },
+  };
+  h1.setToolHandler((params) => {
+    if (params.arguments?.action === 'login') return { structuredContent: pendingState };
+    if (params.arguments?.action === 'poll') return { structuredContent: pendingState };
+    if (params.arguments?.action === 'cancel_login') return { structuredContent: { signedIn: false, pendingLogin: null } };
+    return { structuredContent: { signedIn: false } };
+  });
+  h1.sendNotification('ui/notifications/tool-result', { structuredContent: { signedIn: false } });
+  await flush();
+
+  const signInBtn = h1.rootEl.querySelectorAll('button').find((b) => b.textContent.includes('Sign in with Google'));
+  assert.ok(signInBtn);
+  await signInBtn.trigger('click');
+  await flush();
+
+  // #32: Sign in MUST NOT auto-call ui/open-link
+  assert.equal(h1.posted.filter((p) => p.method === 'ui/open-link').length, 0, 'Sign in must not auto-open OS browser');
+
+  // Explicit Open Google Sign-In DOES emit ui/open-link with trusted URL, and {isError: true} shows copy guidance
+  const openBtn = h1.rootEl.querySelectorAll('button').find((b) => b.textContent === 'Open Google Sign-In');
+  assert.ok(openBtn);
+  await openBtn.trigger('click');
+  await flush();
+  const openCalls = h1.posted.filter((p) => p.method === 'ui/open-link');
+  assert.equal(openCalls.length, 1);
+  assert.equal(openCalls[0].params.url, TRUSTED_AUTH_URL);
+  assert.match(h1.rootEl.querySelector('[data-role="banner"]')?.textContent || '', /Copy Link/i);
+
+  // #31: Copy Link dual failure renders [data-role="manual-copy-url"] and persists across samePendingFlow poll
+  const copyBtn = h1.rootEl.querySelector('[data-role="copy-link-btn"]');
+  assert.ok(copyBtn);
+  await copyBtn.trigger('click');
+  await flush();
+  const manualInput = h1.rootEl.querySelector('[data-role="manual-copy-url"]');
+  assert.ok(manualInput, 'dual clipboard failure must mount readonly manual-copy-url input');
+  assert.equal(manualInput.value, TRUSTED_AUTH_URL);
+  assert.equal(manualInput.selected, true);
+
+  // Simulate poll tick with identical pendingLogin: manual input element stays mounted (not destroyed)
+  h1.sendNotification('ui/notifications/tool-result', { structuredContent: pendingState });
+  await flush();
+  assert.equal(h1.rootEl.querySelector('[data-role="manual-copy-url"]'), manualInput, 'manual copy input must persist across samePendingFlow polls');
+
+  // Cancelling clears manual copy input
+  const cancelBtn = h1.rootEl.querySelectorAll('button').find((b) => b.textContent === 'Cancel');
+  await cancelBtn.trigger('click');
+  await flush();
+  assert.equal(h1.rootEl.querySelector('[data-role="manual-copy-url"]'), null);
+
+  // Case B (#31 execCommand fallback succeeds + #35 collapsed ToS troubleshooting when signedIn & termsAccepted=false)
+  let execCopied = false;
+  const h2 = createHarness({
+    writeTextImpl: async () => { throw Object.assign(new Error('blocked'), { name: 'NotAllowedError' }); },
+    execCommandImpl: (cmd) => { if (cmd === 'copy') { execCopied = true; return true; } return false; },
+  });
+  t.after(() => h2.teardown());
+  h2.sendNotification('ui/notifications/tool-result', { structuredContent: pendingState });
+  await flush();
+  const copyBtn2 = h2.rootEl.querySelector('[data-role="copy-link-btn"]');
+  await copyBtn2.trigger('click');
+  await flush();
+  assert.equal(execCopied, true);
+  assert.equal(copyBtn2.textContent, 'Copied');
+  assert.equal(h2.rootEl.querySelector('[data-role="manual-copy-url"]'), null);
+
+  // Signed-in account with termsAccepted: false renders collapsed <details data-role="terms-status">
+  h2.sendNotification('ui/notifications/tool-result', {
+    structuredContent: { signedIn: true, pendingLogin: null, accountEpoch: 1, accountEmail: 'u@example.com', termsAccepted: false, eligibleModels: ['gemini-neon'] },
+  });
+  await flush();
+  const termsNode = h2.rootEl.querySelector('[data-role="terms-status"]');
+  assert.equal(termsNode?.tagName, 'DETAILS', 'unconfirmed local terms receipt should be tucked into collapsible <details>');
+  assert.equal(termsNode.open, false);
 });

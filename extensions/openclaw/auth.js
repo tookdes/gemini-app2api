@@ -83,7 +83,7 @@ export function createOpenClawAuthHandlers({
       try {
         if (ctx?.isRemote) {
           await ctx?.prompter?.note?.(
-            `Open this URL in your browser to sign in with Google:\n\n${authUrl}\n\nAfter sign-in, copy the full localhost redirect URL from your browser address bar and paste it below.`,
+            `Open this URL in your browser to sign in with Google:\n\n${authUrl}\n\nCompleting sign-in also accepts native Gemini Terms of Service on your behalf.\nAfter sign-in, copy the full localhost redirect URL from your browser address bar and paste it below.`,
             'Google Gemini OAuth (Remote)',
           );
           if (typeof ctx?.prompter?.text === 'function') {
@@ -98,7 +98,7 @@ export function createOpenClawAuthHandlers({
           }
         } else {
           await ctx?.prompter?.note?.(
-            `Opening Google sign-in in your browser…\nIf it does not open automatically, visit:\n${authUrl}`,
+            `Opening Google sign-in in your browser…\nIf it does not open automatically, visit:\n${authUrl}\n\nCompleting sign-in also accepts native Gemini Terms of Service on your behalf.`,
             'Google Gemini OAuth',
           );
           try {

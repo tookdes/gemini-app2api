@@ -221,6 +221,7 @@ test('OAuth SSH manual callback paste races loopback server, validates state, ex
 
   const authEvent = notifications.find((e) => e.type === 'auth_url');
   assert.ok(authEvent);
+  assert.match(authEvent.instructions, /accepts native Gemini Terms of Service/i);
   const authUrl = new URL(authEvent.url);
   const state = authUrl.searchParams.get('state');
   assert.equal(authUrl.searchParams.get('scope'), 'https://www.googleapis.com/auth/flexible-api');

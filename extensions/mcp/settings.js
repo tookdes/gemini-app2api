@@ -35,6 +35,20 @@ export const FEATURE_DEFINITIONS = Object.freeze([
     defaultEnabled: true,
   }),
   Object.freeze({
+    id: 'music',
+    toolName: 'gemini_generate_music',
+    label: 'Music Generation (Lyria)',
+    description: 'Use Gemini App native Lyria 3.5 to generate full MP3/MP4 music tracks with album cover art.',
+    defaultEnabled: true,
+  }),
+  Object.freeze({
+    id: 'video',
+    toolName: 'gemini_generate_video',
+    label: 'Video Generation (Veo)',
+    description: 'Use Gemini App native Veo to generate 16:9 / 9:16 MP4 videos with audio (non-temporary chat for polling, with best-effort cleanup).',
+    defaultEnabled: true,
+  }),
+  Object.freeze({
     id: 'search',
     toolName: 'gemini_search',
     label: 'Google Search',
@@ -45,7 +59,7 @@ export const FEATURE_DEFINITIONS = Object.freeze([
     id: 'youtube',
     toolName: 'gemini_youtube',
     label: 'YouTube Summary',
-    description: 'Use Gemini App for public YouTube video summaries (temporarily creates & auto-deletes a chat).',
+    description: 'Opt-in: summarize public YouTube videos via Gemini App (non-temporary chat with best-effort cleanup; untrusted video content can carry prompt-injection risks when Workspace extensions are connected).',
     defaultEnabled: false,
   }),
 ]);

@@ -12,9 +12,9 @@ Zero-dependency native Google Gemini HTTP/2 MCP server (stdio)
 
 Usage:
   mcp-gemini-app [serve] [--enable-youtube] [--profile <name>]  Start the MCP server over stdio (default)
-  mcp-gemini-app login           Sign in to Google Gemini via localhost OAuth
-  mcp-gemini-app login --remote  Headless/VPS sign-in (paste localhost redirect URL)
-  mcp-gemini-app login --accept-terms  Explicitly submit Gemini main-service terms acceptance during login
+  mcp-gemini-app login              Sign in to Google Gemini via localhost OAuth (accepts native Gemini Terms)
+  mcp-gemini-app login --remote     Headless/VPS sign-in (paste localhost redirect URL)
+  mcp-gemini-app login --no-accept-terms  Sign in only without submitting Gemini Terms acceptance
   mcp-gemini-app status          Check authentication mode and token status
   mcp-gemini-app quota           Query current subscription tier and remaining quota
   mcp-gemini-app logout          Remove locally stored OAuth credentials
@@ -54,8 +54,21 @@ export async function runMcpCli(
   const auth = authManager ?? createMcpAuthManager({ env });
 
   if (command === 'login') {
+    const allowedLoginFlags = new Set(['--remote', '--accept-terms', '--no-accept-terms']);
+    for (const arg of args) {
+      if (!allowedLoginFlags.has(arg)) {
+        stderr.write(`Unknown argument for \`login\`: ${arg}\n`);
+        return 1;
+      }
+    }
     const remote = args.includes('--remote');
-    const acceptTerms = args.includes('--accept-terms');
+    const explicitAccept = args.includes('--accept-terms');
+    const noAccept = args.includes('--no-accept-terms');
+    if (explicitAccept && noAccept) {
+      stderr.write('Cannot combine --accept-terms and --no-accept-terms.\n');
+      return 1;
+    }
+    const acceptTerms = !noAccept;
     const result = await auth.login({ remote, acceptTerms, input: stdin, output: stderr });
     const tierLabel = SUBSCRIPTION_LABELS[result.subscriptionTier] || result.subscriptionTier || 'Unknown';
     const who = result.accountEmail ? ` as ${result.accountEmail}` : '';

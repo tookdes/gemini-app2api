@@ -5,7 +5,7 @@ import { OrderedRouting } from './ordered-routing.mjs';
 import { isExplicitQuotaFailure, isTransientQuotaDowngrade } from './quota-failover.mjs';
 import { isVerifiedEmptyResponse } from './output-recovery.mjs';
 import { TOOL_ERRORS, automaticRecoveryKind } from './automatic-recovery.mjs';
-import { ACCOUNT_MODELS, isProviderRejection, modelRoutingAllowed, verifiedState } from "./provider-state.mjs";
+import { ACCOUNT_MODELS, isProviderRejection, modelRoutingAllowed, isConfirmedFreeSubscription, verifiedState } from "./provider-state.mjs";
 import { canonicalModel } from "../openai-contract.mjs";
 import { ModelTelemetry } from "./model-telemetry.mjs";
 const keyOf = (owner, id) => crypto.createHash("sha256").update(owner + "\0" + id).digest("hex");
@@ -277,15 +277,15 @@ export class AccountPool {
     for (const entry of this.#pacing.values()) clearTimeout(entry.timer);
     this.#pacing.clear();
   }
-  #isStructurallyEligible(account, model, autoRoute) {
-    return this.deploymentAllows(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model, autoRoute);
+  #isStructurallyEligible(account, model, autoRoute, { excludeConfirmedFree = false } = {}) {
+    return this.deploymentAllows(account.id) && account.enabled && account.status === "ready" && modelRoutingAllowed(account, model, autoRoute) && (!excludeConfirmedFree || !isConfirmedFreeSubscription(account));
   }
   unavailableError(model, hint = {}) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) return fault("NO_AVAILABLE_ACCOUNTS", 503);
     const routing = hint?.routing ?? this.#routing;
     if (routing.strict) return routing.target(this.accounts.list(), model, hint?.autoRoute, hint ?? {}).error ?? null;
-    return this.accounts.list().some(a => this.#isStructurallyEligible(a, model, hint?.autoRoute))
+    return this.accounts.list().some(a => this.#isStructurallyEligible(a, model, hint?.autoRoute, hint))
       ? null : fault("NO_AVAILABLE_ACCOUNTS", 503);
   }
   hasEligibleAccount(model = "gemini-neon", autoRoute) {
@@ -300,7 +300,7 @@ export class AccountPool {
       const { account } = routing.target(this.accounts.list(), model, autoRoute, hint);
       return account && this.stats(account.id).inFlight < 2 ? [account] : [];
     }
-    return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, autoRoute) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
+    return this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, autoRoute, hint) && this.stats(a.id).inFlight < 2 && !this.#isPaced(a.id, model, now));
   }
   #selectAccount(choices, { preferredAccountId = null, avoidAccountId = null } = {}) {
     if (!choices.length) return null;
@@ -322,12 +322,12 @@ export class AccountPool {
     const avoidAccountId = session.lastFailure?.model === targetModel ? session.lastFailure.accountId : null;
     return { preferredAccountId: session.accountId ?? null, avoidAccountId };
   }
-  reserveSlot(model = "gemini-neon", selectionHint = null) {
+  reserveSlot(model = "gemini-neon", selectionHint = null, eligibility = undefined) {
     model = canonicalModel(model);
     const hint = typeof selectionHint === "string"
       ? { preferredAccountId: selectionHint, avoidAccountId: null }
       : (selectionHint ?? {});
-    const choices = this.available(model, hint.autoRoute, hint);
+    const choices = this.available(model, hint.autoRoute, { ...hint, ...eligibility });
     const routing = hint.routing ?? this.#routing;
     const account = routing.strict ? choices[0] : this.#selectAccount(choices, hint);
     if (!account) return null;
@@ -436,7 +436,7 @@ export class AccountPool {
       throw error;
     } finally { this.#releaseAccount(accountId, stat); }
   }
-  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, autoRoute, acquireOrderedSlot = null }, execute) {
+  async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, autoRoute, acquireOrderedSlot = null, excludeConfirmedFree = false }, execute) {
     model = canonicalModel(model);
     if (!ACCOUNT_MODELS.includes(model)) {
       reservation?.release();
@@ -519,7 +519,7 @@ export class AccountPool {
         const carried = attempt === 0 ? boundaryRecovery : null;
 
         if (routing.strict) {
-          const hint = { routing, autoRoute, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
+          const hint = { routing, autoRoute, excludeConfirmedFree, boundAccountId: preferredAccountId, preferredAccountId: attempt ? null : stickyId };
           // Revalidate pre-admission grants: the selected account could have
           // exhausted (or recovered) while the handler waited for its turn.
           let target = routing.target(this.accounts.list(), model, autoRoute, hint);
@@ -548,7 +548,7 @@ export class AccountPool {
 
         if (attempt === 0 && reservation) {
           const candidate = this.accounts.list().find(a => a.id === reservation.accountId);
-          if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute) && reservation.adopt()) {
+          if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree }) && reservation.adopt()) {
             account = candidate;
             stat = this.stats(account.id);
             preReserved = true;
@@ -559,7 +559,7 @@ export class AccountPool {
         }
 
         if (!account && heldSlot) {
-          const alternatives = this.available(model, autoRoute, { routing }).filter(a => !tried.has(a.id));
+          const alternatives = this.available(model, autoRoute, { routing, excludeConfirmedFree }).filter(a => !tried.has(a.id));
           if (alternatives.length > 0) {
             // Atomically claim the alternative account's slot BEFORE releasing heldSlot
             // (releasing triggers admission.pump() synchronously, which could otherwise
@@ -575,7 +575,7 @@ export class AccountPool {
             this.#releaseAccount(slot.accountId, slot.stat);
           } else {
             const candidate = this.accounts.list().find(a => a.id === heldSlot.accountId);
-            if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute)) {
+            if (candidate && this.#isStructurallyEligible(candidate, model, autoRoute, { excludeConfirmedFree })) {
               account = candidate;
               stat = heldSlot.stat;
               preReserved = true;
@@ -590,9 +590,9 @@ export class AccountPool {
         }
 
         if (!account) {
-          let choices = this.available(model, autoRoute, { routing }).filter(a => !tried.has(a.id));
+          let choices = this.available(model, autoRoute, { routing, excludeConfirmedFree }).filter(a => !tried.has(a.id));
           if (!choices.length && sameAccountRetryId) {
-            choices = this.available(model, autoRoute, { routing }).filter(a => a.id === sameAccountRetryId);
+            choices = this.available(model, autoRoute, { routing, excludeConfirmedFree }).filter(a => a.id === sameAccountRetryId);
             sameAccountRetryId = null;
           }
           account = this.#selectAccount(choices, {
@@ -657,7 +657,7 @@ export class AccountPool {
             quotaFailures++;
             continue;
           }
-          const hasAlternative = this.available(model, autoRoute, { routing }).some(a => !tried.has(a.id));
+          const hasAlternative = this.available(model, autoRoute, { routing, excludeConfirmedFree }).some(a => !tried.has(a.id));
           const decision = planRetry(
             {
               error,

@@ -86,7 +86,7 @@ export async function verifyMcpPackageStaging({ baseRoot } = {}) {
     // Plain MCP client (without io.modelcontextprotocol/ui capability) must NOT see app-only UI action tools.
     assert.deepEqual(
       responses[2].result.tools.map((t) => t.name),
-      ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota', 'gemini_account'],
+      ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_generate_music', 'gemini_generate_video', 'gemini_quota', 'gemini_account'],
     );
     assert.equal(responses[3].id, 4);
     assert.equal(responses[3].result.resources[0]?.uri, 'ui://gemini-app/account.html');

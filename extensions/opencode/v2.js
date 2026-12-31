@@ -13,6 +13,7 @@ import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.m
 import { resolveOAuthConfig } from '../pi/auth.js';
 import { PROVIDER_ID, PROVIDER_NAME, buildOpenCodeV2Models, isModelExcludedForTier } from './models.js';
 import { createOpenCodeFetch } from './fetch.js';
+import { resolveOpenCodeAcceptTerms } from './auth.js';
 
 export const OPENCODE_V2_PLUGIN_ID = 'opencode-gemini-app';
 export const OPENCODE_V2_OAUTH_METHOD_ID = 'google-gemini-oauth';
@@ -410,7 +411,7 @@ export async function startOpenCodeV2Bridge({
 export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
   const {
     env = process.env,
-    acceptTerms = env?.GEMINI_OPENCODE_ACCEPT_TERMS === '1',
+    acceptTerms = resolveOpenCodeAcceptTerms(env),
     startLoopbackLogin = defaultStartLoopbackLogin,
     refreshNativeCredential = defaultRefreshNativeCredential,
     acceptGoogleMainTerms = defaultAcceptGoogleMainTerms,
@@ -477,25 +478,37 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
 
       // Pure credential builder — NEVER mutates activeTier/tierState directly, because the login or
       // refreshed credential may belong to a secondary saved account or precede credential.switched.
-      async function finalizeOAuthCredential(config, tokens, previousMetadata = {}) {
+      async function finalizeOAuthCredential(config, tokens, previousMetadata = {}, { signal } = {}) {
+        const throwIfAborted = () => {
+          if (signal?.aborted) {
+            throw (signal.reason instanceof Error
+              ? signal.reason
+              : Object.assign(new Error('Google OAuth login cancelled'), { code: 'LOGIN_CANCELLED' }));
+          }
+        };
+        throwIfAborted();
         if (!tokens || typeof tokens.refreshToken !== 'string' || !tokens.refreshToken) {
           throw new Error('Google OAuth login did not return a refresh token');
         }
-        const scoped = await refreshNativeCredential(config, tokens.refreshToken);
+        const scoped = await refreshNativeCredential(config, tokens.refreshToken, ...(signal ? [{ signal }] : []));
+        throwIfAborted();
         if (!scoped?.accessToken) {
           throw new Error('Google OAuth token exchange did not return an access token');
         }
         if (acceptTerms === true) {
           try {
-            await acceptGoogleMainTerms(scoped.accessToken, { timeoutMs: 15_000 });
-          } catch {
+            await acceptGoogleMainTerms(scoped.accessToken, { ...(signal ? { signal } : {}), timeoutMs: 15_000 });
+          } catch (err) {
+            if (signal?.aborted) throw err;
             // Non-fatal: accounts with already-accepted terms proceed cleanly.
           }
+          throwIfAborted();
         }
         const [tier, accountId] = await Promise.all([
-          detectSubscriptionTier(scoped.accessToken),
+          detectSubscriptionTier(scoped.accessToken, ...(signal ? [{ signal }] : [])),
           detectAccountId(scoped.accessToken),
         ]);
+        throwIfAborted();
         const refresh = scoped.refreshToken || tokens.refreshToken;
         const priorTier = verifiedMetaTier(previousMetadata);
         const resolvedTier = tier !== 'unknown' ? tier : (priorTier || 'unknown');
@@ -818,7 +831,9 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
             method: {
               id: OPENCODE_V2_OAUTH_METHOD_ID,
               type: 'oauth',
-              label: 'Google Gemini OAuth (Browser or Paste Redirect URL)',
+              label: acceptTerms
+                ? 'Google Gemini OAuth (Browser or Paste Redirect URL — accepts native Gemini Terms)'
+                : 'Google Gemini OAuth (Browser or Paste Redirect URL)',
             },
             authorize: async (input) => {
               const config = resolveOAuthConfig({ defaultProfile, env });
@@ -838,7 +853,7 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
               const callback = (async () => {
                 try {
                   const tokens = await session.done;
-                  return await finalizeOAuthCredential(config, tokens);
+                  return await finalizeOAuthCredential(config, tokens, {}, { signal: loginSignal });
                 } finally {
                   activeLoginSessions.delete(session);
                   try { session.close('LOGIN_CLEANUP'); } catch {}
@@ -848,8 +863,9 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
               callback.catch(() => {});
               return {
                 url: authUrl,
-                instructions:
-                  'Complete Google sign-in in your browser, or paste the full localhost redirect URL (containing code=...) if running remotely. Sign-in does not auto-accept native Gemini Terms of Service (web acceptance at https://gemini.google.com/ may not cover the native mobile endpoint); to opt in, start OpenCode with GEMINI_OPENCODE_ACCEPT_TERMS=1 before running /connect.',
+                instructions: acceptTerms
+                  ? 'Complete Google sign-in in your browser, or paste the full localhost redirect URL (containing code=...) if running remotely. Completing sign-in also accepts native Gemini Terms of Service on your behalf (set GEMINI_OPENCODE_ACCEPT_TERMS=0 to opt out).'
+                  : 'Complete Google sign-in in your browser, or paste the full localhost redirect URL (containing code=...) if running remotely. Native Gemini Terms of Service acceptance is disabled (GEMINI_OPENCODE_ACCEPT_TERMS=0).',
                 mode: 'auto',
                 callback,
                 async submit(redirect) {

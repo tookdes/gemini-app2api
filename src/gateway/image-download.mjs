@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import { parseRemoteImageUrl, isPublicImageAddress } from '../image-url.mjs';
 import { decodeImageBytes, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, SUPPORTED_IMAGE_MIMES } from '../image-input.mjs';
 import { protocolError, ProtocolError } from '../tool-protocol.mjs';
-import { GATEWAY_USER_AGENT } from '../../native-wire/robin-current.mjs';
+const REMOTE_FETCH_USER_AGENT = 'node';
 
 const fail = (code, status = 400) => { throw protocolError(code, status); };
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
@@ -77,7 +77,7 @@ export async function downloadRemoteImages(images, { signal, timeoutMs = 30000, 
             if (sharedRemaining <= 0) fail('IMAGES_TOO_LARGE', 413);
             req = request(url, {
               method: 'GET', agent: false, maxHeaderSize: 16384,
-              headers: { accept: ACCEPT_HEADER, 'accept-encoding': 'identity', 'user-agent': GATEWAY_USER_AGENT },
+              headers: { accept: ACCEPT_HEADER, 'accept-encoding': 'identity', 'user-agent': REMOTE_FETCH_USER_AGENT },
               // Pin after validation; preserve original Host, SNI and certificate verification.
               lookup: (_host, options, callback) => callback(null, ...(options?.all ? [[pinned]] : [pinned.address, pinned.family])),
             }, incoming => {

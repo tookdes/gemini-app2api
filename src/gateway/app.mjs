@@ -39,6 +39,8 @@ import {
   normalizeGeminiSearchArgs,
   normalizeGeminiYoutubeArgs,
   normalizeGeminiGenerateImageArgs,
+  normalizeGeminiGenerateMusicArgs,
+  normalizeGeminiGenerateVideoArgs,
   formatMcpCitationsMarkdown,
   formatGatewayPoolQuotaSummary,
   jsonRpcError,
@@ -51,6 +53,24 @@ import {
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
   MAX_HTTP_MCP_INLINE_IMAGE_BYTES,
 } from './native-image-generation.mjs';
+import {
+  normalizeMusicGenerationRequest,
+  runNativeMusicGeneration,
+  downloadGeneratedMusic as defaultDownloadGeneratedMusic,
+  MAX_MUSIC_GEN_PROMPT_BYTES,
+  MAX_HTTP_MCP_INLINE_MUSIC_BYTES,
+  MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES,
+} from './native-music-generation.mjs';
+import {
+  normalizeVideoGenerationRequest,
+  runNativeVideoGeneration,
+  pollNativeVideoTurn as defaultPollVideoTurn,
+  downloadGeneratedVideo as defaultDownloadGeneratedVideo,
+  MAX_VIDEO_GEN_PROMPT_BYTES,
+  MAX_VIDEO_GEN_REFERENCE_IMAGES,
+  MAX_HTTP_JSON_VIDEO_BYTES,
+  MAX_HTTP_MCP_INLINE_VIDEO_BYTES,
+} from './native-video-generation.mjs';
 const uiRoot = new URL("../admin-v2/", import.meta.url);
 function readPackageVersion() {
   try {
@@ -70,6 +90,7 @@ const assets = new Map([
   ["/admin/index.html", "index.html"],
   ["/admin/app.js", "app.js"],
   ["/admin/styles.css", "styles.css"],
+  ["/admin/logo.png", "logo.png"],
 ]);
 const sensitiveMethods = new Set(["POST", "PATCH", "DELETE", "PUT"]);
 function hasDuplicateHostHeader(rawHeaders) {
@@ -297,6 +318,10 @@ function effectiveImageGenMaxRefs(settings) {
   const opMax = effectiveMaxImages(settings);
   return opMax !== undefined ? Math.min(opMax, MAX_IMAGE_GEN_REFERENCE_IMAGES) : MAX_IMAGE_GEN_REFERENCE_IMAGES;
 }
+function effectiveVideoGenMaxRefs(settings) {
+  const opMax = effectiveMaxImages(settings);
+  return opMax !== undefined ? Math.min(opMax, MAX_VIDEO_GEN_REFERENCE_IMAGES) : MAX_VIDEO_GEN_REFERENCE_IMAGES;
+}
 async function readJson(req, limit, { distinguishNonObject = false, budget = null } = {}) {
   if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? ""))
     throw fault("JSON_CONTENT_TYPE_REQUIRED", 415);
@@ -349,6 +374,10 @@ export function createGateway({
   uploadImages,
   downloadImages,
   downloadGeneratedImage = defaultDownloadGeneratedImage,
+  downloadGeneratedMusic = defaultDownloadGeneratedMusic,
+  downloadGeneratedVideo = defaultDownloadGeneratedVideo,
+  pollVideoTurn = defaultPollVideoTurn,
+  videoPollIntervalMs,
   allowFailover = true,
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
@@ -1138,23 +1167,24 @@ export function createGateway({
       resolveInFlight();
     }
   }
-  async function executeImageGeneration(
+  async function executeCommittedNativeMedia(
     req,
     res,
-    body,
-    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null } = {},
+    {
+      owner = "api",
+      mcp = false,
+      signal: outerSignal = null,
+      httpPath,
+      model,
+      routingModel,
+      excludeConfirmedFree = false,
+      imageCount = 0,
+      runAccount,
+    },
   ) {
     if (closing) throw fault("SERVER_SHUTDOWN", 503);
     const settings = store.settings();
     if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
-    if (!preNormalized && body) assertPromptByteLimit(body);
-    const maxPromptBytes = settings.maxPromptBytes > 0
-      ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
-      : MAX_IMAGE_GEN_PROMPT_BYTES;
-    const normalized = preNormalized ?? normalizeImageGenerationRequest(body, {
-      maxPromptBytes,
-      maxReferenceImages: effectiveImageGenMaxRefs(settings),
-    });
 
     active++;
     totalRequests++;
@@ -1188,6 +1218,10 @@ export function createGateway({
     let status = 200;
     let errorCode = null;
     let providerAttempts = 0;
+    let generationCommitted = false;
+    const onGenerationCommitted = () => {
+      generationCommitted = true;
+    };
     if (!mcp && !res.headersSent) {
       res.setHeader("X-Request-ID", id);
     }
@@ -1197,31 +1231,50 @@ export function createGateway({
         {
           owner,
           signal: controller.signal,
-          model: normalized.modelSpec.routingModel,
+          model: routingModel,
           deadlineAt,
+          ...(excludeConfirmedFree ? { excludeConfirmedFree: true } : {}),
         },
         async (acc) => {
           accountId = acc;
           providerAttempts++;
           const accessToken = await accounts.getValidAccessToken(acc);
-          return await runNativeImageGeneration(accessToken, normalized, {
+          return await runAccount({
+            acc,
+            accessToken,
             signal: controller.signal,
             deadlineAt,
-            timeoutMs: Math.max(1000, deadlineAt - Date.now()),
-            refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
-            ...(uploadImages ? { uploadImages } : {}),
-            openTurn,
-            downloadImage: downloadGeneratedImage,
+            onGenerationCommitted,
           });
         },
       );
-      if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
+      // If the runner already produced a complete result (e.g. optional cover timed out
+      // right as the overall deadline elapsed), deliver it unless the client disconnected,
+      // the server is shutting down, or an outer caller explicitly cancelled.
+      if (controller.signal.aborted) {
+        const reasonCode = controller.signal.reason?.code;
+        if (
+          reasonCode === "CLIENT_DISCONNECTED" ||
+          reasonCode === "SERVER_SHUTDOWN" ||
+          outerSignal?.aborted
+        ) {
+          const cancelErr = fault(reasonCode || "REQUEST_CANCELLED", reasonCode === "SERVER_SHUTDOWN" ? 503 : 499);
+          if (generationCommitted) cancelErr.generationCommitted = true;
+          throw cancelErr;
+        }
+      }
       return output.result;
     } catch (error) {
+      if (error?.generationCommitted === true) {
+        generationCommitted = true;
+      }
       if (controller.signal.reason?.code === "NATIVE_TURN_TIMEOUT") {
         error = fault("NATIVE_TURN_TIMEOUT", 504);
       } else if (controller.signal.reason?.code === "SERVER_SHUTDOWN") {
         error = fault("SERVER_SHUTDOWN", 503);
+      }
+      if (generationCommitted && error && typeof error === "object") {
+        error.generationCommitted = true;
       }
       status =
         Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
@@ -1245,19 +1298,134 @@ export function createGateway({
       requests.unshift({
         id,
         at,
-        path: mcp ? "/mcp" : "/v1/images/generations",
-        model: normalized.model,
+        path: mcp ? "/mcp" : httpPath,
+        model,
         accountId,
         status,
         durationMs: Math.max(0, Date.now() - at),
         errorCode,
         providerAttempts,
-        imageCount: normalized.images.length,
+        imageCount,
       });
       requests.length = Math.min(200, requests.length);
       inFlightTasks.delete(inFlightPromise);
       resolveInFlight();
     }
+  }
+  async function executeImageGeneration(
+    req,
+    res,
+    body,
+    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null } = {},
+  ) {
+    if (closing) throw fault("SERVER_SHUTDOWN", 503);
+    const settings = store.settings();
+    if (!preNormalized && body) assertPromptByteLimit(body);
+    const maxPromptBytes = settings.maxPromptBytes > 0
+      ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
+      : MAX_IMAGE_GEN_PROMPT_BYTES;
+    const normalized = preNormalized ?? normalizeImageGenerationRequest(body, {
+      maxPromptBytes,
+      maxReferenceImages: effectiveImageGenMaxRefs(settings),
+    });
+    return await executeCommittedNativeMedia(req, res, {
+      owner,
+      mcp,
+      signal: outerSignal,
+      httpPath: "/v1/images/generations",
+      model: normalized.model,
+      routingModel: normalized.modelSpec.routingModel,
+      imageCount: normalized.images.length,
+      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted }) =>
+        runNativeImageGeneration(accessToken, normalized, {
+          signal,
+          deadlineAt,
+          timeoutMs: Math.max(1000, deadlineAt - Date.now()),
+          refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
+          ...(uploadImages ? { uploadImages } : {}),
+          openTurn,
+          downloadImage: downloadGeneratedImage,
+          onGenerationCommitted,
+        }),
+    });
+  }
+  async function executeMusicGeneration(
+    req,
+    res,
+    body,
+    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null, maxBytes } = {},
+  ) {
+    if (closing) throw fault("SERVER_SHUTDOWN", 503);
+    const settings = store.settings();
+    if (!preNormalized && body) assertPromptByteLimit(body);
+    const maxPromptBytes = settings.maxPromptBytes > 0
+      ? Math.min(settings.maxPromptBytes, MAX_MUSIC_GEN_PROMPT_BYTES)
+      : MAX_MUSIC_GEN_PROMPT_BYTES;
+    const normalized = preNormalized ?? normalizeMusicGenerationRequest(body, { maxPromptBytes });
+    return await executeCommittedNativeMedia(req, res, {
+      owner,
+      mcp,
+      signal: outerSignal,
+      httpPath: "/v1/music/generations",
+      model: normalized.model,
+      routingModel: normalized.modelSpec.routingModel,
+      imageCount: 0,
+      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted }) =>
+        runNativeMusicGeneration(accessToken, normalized, {
+          signal,
+          deadlineAt,
+          timeoutMs: Math.max(1000, deadlineAt - Date.now()),
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
+          openTurn,
+          downloadMusic: downloadGeneratedMusic,
+          downloadCover: downloadGeneratedImage,
+          onGenerationCommitted,
+        }),
+    });
+  }
+  async function executeVideoGeneration(
+    req,
+    res,
+    body,
+    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null, maxBytes } = {},
+  ) {
+    if (closing) throw fault("SERVER_SHUTDOWN", 503);
+    const settings = store.settings();
+    if (!preNormalized && body) assertPromptByteLimit(body);
+    const maxPromptBytes = settings.maxPromptBytes > 0
+      ? Math.min(settings.maxPromptBytes, MAX_VIDEO_GEN_PROMPT_BYTES)
+      : MAX_VIDEO_GEN_PROMPT_BYTES;
+    const normalized = preNormalized ?? normalizeVideoGenerationRequest(body, {
+      maxPromptBytes,
+      maxReferenceImages: effectiveVideoGenMaxRefs(settings),
+    });
+    return await executeCommittedNativeMedia(req, res, {
+      owner,
+      mcp,
+      signal: outerSignal,
+      httpPath: "/v1/videos/generations",
+      model: normalized.model,
+      routingModel: normalized.modelSpec.routingModel,
+      excludeConfirmedFree: true,
+      imageCount: normalized.images.length,
+      runAccount: ({ acc, accessToken, signal, deadlineAt, onGenerationCommitted }) =>
+        runNativeVideoGeneration(accessToken, normalized, {
+          signal,
+          deadlineAt,
+          timeoutMs: Math.max(1000, deadlineAt - Date.now()),
+          ...(videoPollIntervalMs !== undefined ? { pollIntervalMs: videoPollIntervalMs } : {}),
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
+          ...(uploadImages ? { uploadImages } : {}),
+          openTurn,
+          pollTurn: pollVideoTurn,
+          downloadVideo: downloadGeneratedVideo,
+          downloadThumbnail: downloadGeneratedImage,
+          ...(deleteConversation ? { deleteConversation } : {}),
+          onGenerationCommitted,
+        }),
+    });
   }
   const server = http.createServer(async (req, res) => {
     let reservedBodyBytes = 0;
@@ -1408,7 +1576,9 @@ export function createGateway({
             ? "text/html; charset=utf-8"
             : filename.endsWith(".js")
               ? "text/javascript; charset=utf-8"
-              : "text/css; charset=utf-8",
+              : filename.endsWith(".png")
+                ? "image/png"
+                : "text/css; charset=utf-8",
         });
         res.end(bytes);
         return;
@@ -1901,6 +2071,83 @@ export function createGateway({
             ...(result.attribution ? { attribution: result.attribution } : {}),
           });
         }
+        if (req.method === "POST" && p === "/v1/music/generations") {
+          const settings = store.settings();
+          const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
+          if (req.aborted || res.destroyed) return;
+          assertPromptByteLimit(body);
+          const maxPromptBytes = settings.maxPromptBytes > 0
+            ? Math.min(settings.maxPromptBytes, MAX_MUSIC_GEN_PROMPT_BYTES)
+            : MAX_MUSIC_GEN_PROMPT_BYTES;
+          const normalized = normalizeMusicGenerationRequest(body, { maxPromptBytes });
+          const result = await executeMusicGeneration(req, res, body, { owner, normalized });
+          return json(res, {
+            created: result.created,
+            data: result.tracks.map((trk) => ({
+              b64_json: trk.data.toString("base64"),
+              format: trk.format,
+              mime_type: trk.mimeType,
+              filename: trk.filename,
+              bytes: trk.data.length,
+              ...(trk.durationMs ? { duration_ms: trk.durationMs } : {}),
+              ...(trk.cover
+                ? {
+                    cover_b64_json: trk.cover.data.toString("base64"),
+                    cover_mime_type: trk.cover.mimeType,
+                    cover_width: trk.cover.width,
+                    cover_height: trk.cover.height,
+                  }
+                : {}),
+            })),
+            model: result.model,
+            ...(result.attribution ? { attribution: result.attribution } : {}),
+          });
+        }
+        if (req.method === "POST" && p === "/v1/videos/generations") {
+          const settings = store.settings();
+          const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
+          if (req.aborted || res.destroyed) return;
+          assertPromptByteLimit(body);
+          const maxPromptBytes = settings.maxPromptBytes > 0
+            ? Math.min(settings.maxPromptBytes, MAX_VIDEO_GEN_PROMPT_BYTES)
+            : MAX_VIDEO_GEN_PROMPT_BYTES;
+          const normalized = normalizeVideoGenerationRequest(body, {
+            maxPromptBytes,
+            maxReferenceImages: effectiveVideoGenMaxRefs(settings),
+          });
+          const result = await executeVideoGeneration(req, res, body, {
+            owner,
+            normalized,
+            maxBytes: MAX_HTTP_JSON_VIDEO_BYTES,
+          });
+          return json(res, {
+            created: result.created,
+            data: result.videos.map((vid) => ({
+              b64_json: vid.data.toString("base64"),
+              format: vid.format,
+              aspect_ratio: vid.aspectRatio || normalized.aspectRatio,
+              mime_type: vid.mimeType,
+              filename: vid.filename,
+              bytes: vid.data.length,
+              ...(vid.width ? { width: vid.width } : {}),
+              ...(vid.height ? { height: vid.height } : {}),
+              ...(vid.durationMs ? { duration_ms: vid.durationMs } : {}),
+              ...(vid.thumbnail
+                ? {
+                    thumbnail_b64_json: vid.thumbnail.data.toString("base64"),
+                    thumbnail_mime_type: vid.thumbnail.mimeType,
+                    thumbnail_width: vid.thumbnail.width,
+                    thumbnail_height: vid.thumbnail.height,
+                  }
+                : {}),
+            })),
+            model: result.model,
+            ...(result.attribution ? { attribution: result.attribution } : {}),
+            ...(result.conversationCleanedUp !== null && result.conversationCleanedUp !== undefined
+              ? { conversation_cleaned_up: result.conversationCleanedUp }
+              : {}),
+          });
+        }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
       }
       if (p === "/mcp") {
@@ -2002,6 +2249,7 @@ export function createGateway({
           };
         };
         let mcpShutdownError = null;
+        let mcpNonRetryable = false;
         const gatewayMcpTools = {
           tools: buildMcpToolDefinitions({
             allowLocalImagePaths: false,
@@ -2015,6 +2263,7 @@ export function createGateway({
                 if (active >= store.settings().maxConcurrent && (!admission.enabled() || !admission.canAcceptMore(rawMcpBytes))) throw fault("GATEWAY_BUSY", 429);
                 const chatPayload = normalizeAskGeminiArgs(args, {
                   allowedModels: protocol.NATIVE_MODELS,
+                  deferInlineDecode: true,
                 });
                 const result = await runGatewayChatTool(chatPayload, signal);
                 const text = result.content || "(empty response)";
@@ -2128,6 +2377,186 @@ export function createGateway({
                   },
                 };
               }
+              if (name === "gemini_generate_music") {
+                assertMcpPromptLimit();
+                const settings = store.settings();
+                const maxPromptBytes = settings.maxPromptBytes > 0
+                  ? Math.min(settings.maxPromptBytes, MAX_MUSIC_GEN_PROMPT_BYTES)
+                  : MAX_MUSIC_GEN_PROMPT_BYTES;
+                const normalized = normalizeGeminiGenerateMusicArgs(args, {
+                  allowOutputPath: false,
+                  allowModel: false,
+                  maxPromptBytes,
+                });
+                const result = await executeMusicGeneration(req, res, null, {
+                  owner,
+                  mcp: true,
+                  signal,
+                  normalized,
+                  maxBytes: MAX_HTTP_MCP_INLINE_MUSIC_BYTES,
+                });
+                const first = result.tracks[0];
+                if (first.data.length > MAX_HTTP_MCP_INLINE_MUSIC_BYTES) {
+                  const err = fault("MCP_MUSIC_RESPONSE_TOO_LARGE", 502);
+                  err.generationCommitted = true;
+                  err.publicMessage = `Generated music track (${first.data.length} bytes) exceeds HTTP /mcp inline delivery limit (${MAX_HTTP_MCP_INLINE_MUSIC_BYTES} bytes).`;
+                  throw err;
+                }
+                const durSec = first.durationMs ? `${(first.durationMs / 1000).toFixed(1)}s` : null;
+                const baseMetaLine = [
+                  `Generated music track (${first.filename}, ${first.mimeType}, ${first.data.length} bytes${durSec ? `, ${durSec}` : ""})`,
+                  result.attribution ? result.attribution : null,
+                ].filter(Boolean).join(" | ");
+                const trackBlock = first.format === "mp3"
+                  ? {
+                      type: "audio",
+                      data: first.data.toString("base64"),
+                      mimeType: first.mimeType,
+                    }
+                  : {
+                      type: "resource",
+                      resource: {
+                        uri: `gemini-music://generated/${encodeURIComponent(first.filename)}`,
+                        mimeType: first.mimeType,
+                        blob: first.data.toString("base64"),
+                      },
+                    };
+                const resultMeta = {
+                  model: result.model,
+                  format: first.format,
+                  mimeType: first.mimeType,
+                  filename: first.filename,
+                  bytes: first.data.length,
+                  ...(first.durationMs ? { durationMs: first.durationMs } : {}),
+                  ...(result.attribution ? { attribution: result.attribution } : {}),
+                };
+                const trackOnlyPayload = {
+                  content: [{ type: "text", text: baseMetaLine }, trackBlock],
+                  _meta: resultMeta,
+                };
+                const trackOnlyBytes = Buffer.byteLength(JSON.stringify(trackOnlyPayload), "utf8");
+                if (trackOnlyBytes > MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES) {
+                  const err = fault("MCP_MUSIC_RESPONSE_TOO_LARGE", 502);
+                  err.generationCommitted = true;
+                  err.publicMessage = `Generated music response (${trackOnlyBytes} JSON bytes) exceeds HTTP /mcp transport budget (${MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES} bytes).`;
+                  throw err;
+                }
+                const content = [...trackOnlyPayload.content];
+                if (first.cover && first.cover.data.length <= MAX_HTTP_MCP_INLINE_IMAGE_BYTES) {
+                  const coverBlock = {
+                    type: "image",
+                    data: first.cover.data.toString("base64"),
+                    mimeType: first.cover.mimeType,
+                  };
+                  const withCoverBytes = Buffer.byteLength(
+                    JSON.stringify({ content: [...content, coverBlock], _meta: resultMeta }),
+                    "utf8",
+                  );
+                  if (withCoverBytes <= MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES) {
+                    content.push(coverBlock);
+                  } else {
+                    content[0] = {
+                      type: "text",
+                      text: `${baseMetaLine} (optional cover art omitted to stay within MCP response size budget)`,
+                    };
+                  }
+                }
+                return {
+                  content,
+                  _meta: resultMeta,
+                };
+              }
+              if (name === "gemini_generate_video") {
+                assertMcpPromptLimit();
+                const settings = store.settings();
+                const maxPromptBytes = settings.maxPromptBytes > 0
+                  ? Math.min(settings.maxPromptBytes, MAX_VIDEO_GEN_PROMPT_BYTES)
+                  : MAX_VIDEO_GEN_PROMPT_BYTES;
+                const normalized = normalizeGeminiGenerateVideoArgs(args, {
+                  allowOutputPath: false,
+                  allowModel: false,
+                  maxPromptBytes,
+                  maxReferenceImages: effectiveVideoGenMaxRefs(settings),
+                });
+                const result = await executeVideoGeneration(req, res, null, {
+                  owner,
+                  mcp: true,
+                  signal,
+                  normalized,
+                  maxBytes: MAX_HTTP_MCP_INLINE_VIDEO_BYTES,
+                });
+                const first = result.videos[0];
+                if (first.data.length > MAX_HTTP_MCP_INLINE_VIDEO_BYTES) {
+                  const err = fault("MCP_VIDEO_RESPONSE_TOO_LARGE", 502);
+                  err.generationCommitted = true;
+                  err.publicMessage = `Generated video (${first.data.length} bytes) exceeds HTTP /mcp inline delivery limit (${MAX_HTTP_MCP_INLINE_VIDEO_BYTES} bytes).`;
+                  throw err;
+                }
+                const durSec = first.durationMs ? `${(first.durationMs / 1000).toFixed(1)}s` : null;
+                const dims = first.width && first.height ? `${first.width}x${first.height}` : null;
+                const baseMetaLine = [
+                  `Generated video (${first.filename}, ${first.mimeType}, ${first.data.length} bytes${dims ? `, ${dims}` : ""}${durSec ? `, ${durSec}` : ""})`,
+                  result.attribution ? result.attribution : null,
+                ].filter(Boolean).join(" | ");
+                const videoBlock = {
+                  type: "resource",
+                  resource: {
+                    uri: `gemini-video://generated/${encodeURIComponent(first.filename)}`,
+                    mimeType: first.mimeType,
+                    blob: first.data.toString("base64"),
+                  },
+                };
+                const resultMeta = {
+                  model: result.model,
+                  format: first.format,
+                  mimeType: first.mimeType,
+                  filename: first.filename,
+                  bytes: first.data.length,
+                  ...(first.width ? { width: first.width } : {}),
+                  ...(first.height ? { height: first.height } : {}),
+                  ...(first.durationMs ? { durationMs: first.durationMs } : {}),
+                  ...(result.attribution ? { attribution: result.attribution } : {}),
+                  ...(result.conversationCleanedUp !== null && result.conversationCleanedUp !== undefined
+                    ? { conversationCleanedUp: result.conversationCleanedUp }
+                    : {}),
+                };
+                const videoOnlyPayload = {
+                  content: [{ type: "text", text: baseMetaLine }, videoBlock],
+                  _meta: resultMeta,
+                };
+                const envelopeBytes = (payload) => Buffer.byteLength(
+                  JSON.stringify({ jsonrpc: "2.0", id: rpcMessage?.id ?? null, result: payload }),
+                  "utf8",
+                );
+                const videoOnlyBytes = envelopeBytes(videoOnlyPayload);
+                if (videoOnlyBytes > MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES) {
+                  const err = fault("MCP_VIDEO_RESPONSE_TOO_LARGE", 502);
+                  err.generationCommitted = true;
+                  err.publicMessage = `Generated video response (${videoOnlyBytes} JSON-RPC bytes) exceeds HTTP /mcp transport budget (${MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES} bytes).`;
+                  throw err;
+                }
+                const content = [...videoOnlyPayload.content];
+                if (first.thumbnail && first.thumbnail.data.length <= MAX_HTTP_MCP_INLINE_IMAGE_BYTES) {
+                  const thumbBlock = {
+                    type: "image",
+                    data: first.thumbnail.data.toString("base64"),
+                    mimeType: first.thumbnail.mimeType,
+                  };
+                  const withThumbBytes = envelopeBytes({ content: [...content, thumbBlock], _meta: resultMeta });
+                  if (withThumbBytes <= MAX_HTTP_MCP_TOTAL_RESPONSE_BYTES) {
+                    content.push(thumbBlock);
+                  } else {
+                    content[0] = {
+                      type: "text",
+                      text: `${baseMetaLine} (optional thumbnail omitted to stay within MCP response size budget)`,
+                    };
+                  }
+                }
+                return {
+                  content,
+                  _meta: resultMeta,
+                };
+              }
               if (name === "gemini_quota") {
                 const text = formatGatewayPoolQuotaSummary({
                   overviewData: overview(),
@@ -2140,11 +2569,16 @@ export function createGateway({
               if (err?.code === "SERVER_SHUTDOWN") {
                 mcpShutdownError = err;
               }
+              const committed = err?.generationCommitted === true;
+              if (committed) {
+                mcpNonRetryable = true;
+              }
               const code = err?.code ? `[${err.code}] ` : "";
               const msg = err?.publicMessage || err?.message || "Tool execution failed";
               return {
                 isError: true,
                 content: [{ type: "text", text: `${code}${msg}` }],
+                ...(committed ? { _meta: { retryable: false, generationCommitted: true } } : {}),
               };
             }
           },
@@ -2168,7 +2602,7 @@ export function createGateway({
             res.writeHead(202);
             return res.end();
           }
-          return json(res, rpcResponse, 200);
+          return json(res, rpcResponse, 200, mcpNonRetryable ? { "X-Should-Retry": "false" } : null);
         } finally {
           req.off("aborted", onHttpClose);
           res.off("close", onHttpClose);

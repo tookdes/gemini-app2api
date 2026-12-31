@@ -1,8 +1,8 @@
 // Read-only GetUserStatus tier lookup. No generation, quota mutation, terms acceptance or retry.
 import http2 from 'node:http2';
-import { GrpcMessageReader, frameGrpcMessage, GATEWAY_USER_AGENT } from '../../native-wire/robin-current.mjs';
+import { GrpcMessageReader, frameGrpcMessage } from '../../native-wire/robin-current.mjs';
 import { buildSubscriptionRequest } from './subscription.mjs';
-import { connectHttp2 } from './outbound-proxy.mjs';
+import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.mjs';
 export const SUBSCRIPTION_ORIGIN = 'https://robinfrontend-pa.googleapis.com';
 export const SUBSCRIPTION_RPC = '/assistant.mobile.robin.RobinService/GetUserStatus';
 const failure = (code, status = 502) => Object.assign(new Error(code), { code, status });
@@ -55,7 +55,7 @@ export async function fetchGoogleSubscription(accessToken, { signal, timeoutMs =
     try {
       client = connect(SUBSCRIPTION_ORIGIN); client.on('error', () => finish(failure('SUBSCRIPTION_CONNECTION_FAILED')));
       request = client.request({ ':method': 'POST', ':path': SUBSCRIPTION_RPC, authorization: 'Bearer ' + accessToken,
-        'content-type': 'application/grpc', te: 'trailers', 'grpc-timeout': timeoutMs + 'm', 'user-agent': GATEWAY_USER_AGENT });
+        'content-type': 'application/grpc', te: 'trailers', 'grpc-timeout': timeoutMs + 'm', 'user-agent': resolveOutboundUserAgent() });
       request.on('response', status); request.on('trailers', status);
       request.on('data', chunk => {
         if (settled) return;

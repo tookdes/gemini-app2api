@@ -1,17 +1,10 @@
-# Gemini App Bridge (`agy-gemini-app`) Feature Routing Rules
+# Gemini App Bridge (`agy-gemini-app`) Routing Rules
 
-Route capabilities to the `agy-gemini-app_mcp` MCP server strictly according to which tools are currently enabled in `<mcp_servers>` (controlled by the user in the **Gemini App** settings panel):
+Use `agy-gemini-app_mcp` tools strictly when present in `<mcp_servers>` (controlled in the **Gemini App** panel):
 
-1. **Image Generation (`gemini_generate_image`)**:
-   - When `gemini_generate_image` is available under `agy-gemini-app_mcp`, use it instead of the built-in `image-generator` subagent for generating or editing images (unless the user explicitly asks for Antigravity's built-in generator).
-   - When `gemini_generate_image` is not available, or returns `[FEATURE_DISABLED]`, use Antigravity's built-in `image-generator`.
-2. **Web Search (`gemini_search`)**:
-   - When `gemini_search` is available under `agy-gemini-app_mcp`, use it instead of the built-in `search_web` for general web search queries (unless the user explicitly asks for built-in search).
-   - When `gemini_search` is not available, or returns `[FEATURE_DISABLED]`, use built-in `search_web`.
-3. **YouTube Summary (`gemini_youtube`)**:
-   - When `gemini_youtube` is available under `agy-gemini-app_mcp`, use it to watch, summarize, or analyze public YouTube video URLs.
-   - When `gemini_youtube` is not available, or returns `[FEATURE_DISABLED]`, do not call it; fall back to normal behavior (or tell the user to enable **YouTube Summary** in the Gemini App panel if they explicitly asked to use Gemini App).
-4. **Gemini App Worker Subagent (`gemini-app-worker` / `ask_gemini`)**:
-   - `gemini-app-worker` is always available for delegating heavy code reviews, architecture audits, or long-context analysis to the user's Gemini App quota. It uses the default model configured in the **Gemini App** settings panel (omit `model` unless the user asks for a specific Gemini model).
-5. **Auth & Explicit Requests**:
-   - Never silently fall back to Antigravity's built-in quota if the user explicitly asked to use Gemini App and a feature is disabled or returns `[MCP_AUTH_REQUIRED]`; instead tell them to sign in or toggle the feature in the **Gemini App** panel.
+- **Explicit Gemini App requests override all fallbacks**: if the user explicitly asks to use Gemini App and a tool is absent, disabled, or returns `[FEATURE_DISABLED]` / `[MCP_AUTH_REQUIRED]`, never silently fall back to built-in Antigravity quota — ask the user to sign in or enable the switch in the **Gemini App** panel.
+- `gemini_generate_image`: use instead of built-in `image-generator` for image generation/editing (unless user asks for built-in); when absent or `[FEATURE_DISABLED]`, use `image-generator`.
+- `gemini_search`: use instead of built-in `search_web` (unless user asks for built-in); when absent or `[FEATURE_DISABLED]`, use `search_web`.
+- `gemini_generate_music` (Lyria 3.5 MP3/MP4) & `gemini_generate_video` (Veo 16:9/9:16 MP4, optional reference images; AI Plus/Pro/Ultra): use when available; if absent or `[FEATURE_DISABLED]`, tell the user to enable them in the **Gemini App** panel.
+- `gemini_youtube`: use for public YouTube URLs only when available; otherwise fall back normally (subject to the explicit-request rule above).
+- `gemini-app-worker` / `ask_gemini`: always available for heavy reviews, long-context, PDF, or image analysis on Gemini App quota. Omit `model` unless the user specifies one.

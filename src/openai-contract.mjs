@@ -10,7 +10,7 @@ import { plainObject, protocolError, parseBoundedJson, compileToolPolicy, isComp
 import { stripSchemaAnnotations } from './prompt-tool-schema.mjs';
 import { normalizeChatResponseFormat, normalizeResponsesText, buildStructuredOutputInstruction } from './gateway/structured-output.mjs';
 import { isSafeWebUrl } from './image-url.mjs';
-import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, resolveMaxImages, collectImageInputs } from './image-input.mjs';
+import { MAX_IMAGES, MAX_IMAGE_URL_BYTES, MAX_TOTAL_IMAGE_URL_BYTES, createValidatedImageCache, normalizeImageUrl, normalizeAudioInput, normalizeVideoUrl, normalizeDocumentFile, resolveMaxImages, collectImageInputs } from './image-input.mjs';
 import { RESPONSE_TOOL_IDENTITIES, normalizeResponsesTools, responsesCallFields } from './responses-tool-namespaces.mjs';
 import { toResponsesUsage } from './openai-usage.mjs';
 
@@ -164,6 +164,12 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
     } else if (!responses && part.type === 'video_url') {
       if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
       if (plainObject(part.video_url)) imageSlots.set(part.video_url, { key: 'url', kind: 'media' });
+    } else if (!responses && part.type === 'file') {
+      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
+      if (plainObject(part.file)) imageSlots.set(part.file, { key: 'file_data', kind: 'media' });
+    } else if (responses && part.type === 'input_file') {
+      if (++imageCount > imageLimit) fail('IMAGE_COUNT_EXCEEDED', 413);
+      imageSlots.set(part, { key: 'file_data', kind: 'media' });
     }
   };
   for (const message of Array.isArray(root.messages) ? root.messages.slice(0, MAX_MESSAGES) : []) {
@@ -177,7 +183,7 @@ function requestBudget(root, { maxImages = MAX_IMAGES } = {}) {
     }
   }
   for (const item of Array.isArray(root.input) ? root.input.slice(0, MAX_MESSAGES) : []) {
-    if (item?.type === 'input_image') mark(item, true);
+    if (item?.type === 'input_image' || item?.type === 'input_file') mark(item, true);
     if (item?.role === 'user' && Array.isArray(item.content) && item.content.length <= 1024) for (const part of item.content) mark(part, true);
     if ((item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output') && Array.isArray(item.output) && item.output.length <= 1024) for (const part of item.output) mark(part, true);
     if (plainObject(item) && item.type === 'reasoning') strippedSlots.set(item, 'encrypted_content');
@@ -294,6 +300,24 @@ function content(value, { assistant = false, responses = false, user = false, to
       keys(part.video_url, ['url'], `${prefix}.video_url`);
       return { type: 'video_url', video_url: { url: normalizeVideoUrl(part.video_url.url, imageCache) } };
     }
+    if (!responses && plainObject(part) && part.type === 'file') {
+      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
+      keys(part, ['type', 'file'], prefix);
+      keys(part.file, ['file_data', 'filename'], `${prefix}.file`);
+      return { type: 'file', file: normalizeDocumentFile(part.file, imageCache) };
+    }
+    if (responses && plainObject(part) && part.type === 'input_file') {
+      if (toolOutput) fail('UNSUPPORTED_CONTENT_TYPE');
+      if (!user) fail('UNSUPPORTED_MEDIA_ROLE');
+      keys(part, ['type', 'file_data', 'filename'], prefix);
+      return {
+        type: 'file',
+        file: normalizeDocumentFile(
+          { file_data: part.file_data, ...(part.filename !== undefined ? { filename: part.filename } : {}) },
+          imageCache,
+        ),
+      };
+    }
     if (toolOutput) {
       keys(part, ['type', 'text'], prefix);
       if (part.type !== 'input_text') fail('UNSUPPORTED_CONTENT_TYPE');
@@ -309,7 +333,7 @@ function content(value, { assistant = false, responses = false, user = false, to
     if (part.logprobs !== undefined && part.logprobs !== null && (!Array.isArray(part.logprobs) || part.logprobs.length)) fail('UNSUPPORTED_PARAMETER', 400, `${prefix}.logprobs`);
     return { type: 'text', text: text(part.text) };
   });
-  return parts.some(part => part.type === 'image_url' || part.type === 'input_audio' || part.type === 'video_url') ? parts : parts.map(part => part.text).join('');
+  return parts.some(part => part.type === 'image_url' || part.type === 'input_audio' || part.type === 'video_url' || part.type === 'file') ? parts : parts.map(part => part.text).join('');
 }
 function settings(body, { allowAutoModel = false } = {}) {
   const model = body.model === undefined ? 'gemini-neon' : body.model;
@@ -779,7 +803,7 @@ export function normalizeResponsesRequest(payload, { allowAutoModel = false, max
       flushToolImages();
       hasNormalizedInput = true;
       keys(item, ['type', 'text'], 'input'); messages.push({ role: 'user', content: text(item.text) });
-    } else if (item.type === 'input_image') {
+    } else if (item.type === 'input_image' || item.type === 'input_file') {
       flushToolImages();
       hasNormalizedInput = true;
       messages.push({ role: 'user', content: content([item], { user: true, responses: true, prefix: 'input', imageCache }) });

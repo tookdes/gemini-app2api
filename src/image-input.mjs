@@ -303,6 +303,18 @@ export function validateMediaContainer(bytes, mimeType) {
     if (!isPs && !isTs) fail('INVALID_MEDIA_BYTES');
     return;
   }
+  if (mimeType === 'application/pdf') {
+    if (bytes.length < 24) fail('INVALID_MEDIA_BYTES');
+    const headLen = Math.min(bytes.length, 1024);
+    const head = bytes.toString('latin1', 0, headLen);
+    const headMatch = /%PDF-[12]\.[0-7]/.exec(head);
+    if (!headMatch) fail('INVALID_MEDIA_BYTES');
+    const tailStart = Math.max(0, bytes.length - 4096);
+    const tail = bytes.toString('latin1', tailStart);
+    const eofIdx = tail.lastIndexOf('%%EOF');
+    if (eofIdx < 0 || tailStart + eofIdx <= headMatch.index + headMatch[0].length) fail('INVALID_MEDIA_BYTES');
+    return;
+  }
   fail('UNSUPPORTED_MEDIA_FORMAT');
 }
 function decodeStrictBase64(b64, invalidCode, tooLargeCode) {
@@ -383,6 +395,22 @@ export function createValidatedImageCache() {
       store.set(url, record);
       return { mimeType: record.mimeType, width: record.width, height: record.height, url };
     },
+    encodeDocumentBytes(data, mimeType = 'application/pdf') {
+      if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_MEDIA_BYTES');
+      const ownBytes = Buffer.from(data);
+      const decoded = decodeMediaBytes(ownBytes, mimeType);
+      if (decoded.kind !== 'document') fail('UNSUPPORTED_DOCUMENT_FORMAT');
+      const url = `data:${decoded.mimeType};base64,${ownBytes.toString('base64')}`;
+      if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('MEDIA_TOO_LARGE', 413);
+      const record = Object.freeze({
+        kind: 'document',
+        mimeType: decoded.mimeType,
+        data: ownBytes,
+        url,
+      });
+      store.set(url, record);
+      return { kind: 'document', mimeType: record.mimeType, url };
+    },
   });
   validatedImageCaches.set(handle, store);
   return handle;
@@ -412,7 +440,7 @@ export function decodeMediaBytes(data, mimeType) {
   if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_MEDIA_BYTES');
   if (data.length > MAX_IMAGE_BYTES) fail('MEDIA_TOO_LARGE', 413);
   const kind = attachmentKindForMime(mimeType);
-  if (kind !== 'audio' && kind !== 'video') fail('UNSUPPORTED_MEDIA_FORMAT');
+  if (kind !== 'audio' && kind !== 'video' && kind !== 'document') fail('UNSUPPORTED_MEDIA_FORMAT');
   validateMediaContainer(data, mimeType);
   return { kind, mimeType, data };
 }
@@ -473,6 +501,52 @@ export function decodeVideoDataUrl(url, decodedCache) {
 export function normalizeVideoUrl(url, decodedCache) {
   return decodeVideoDataUrl(url, decodedCache).url;
 }
+export function decodeDocumentDataUrl(url, decodedCache) {
+  if (typeof url !== 'string') fail('INVALID_DOCUMENT_URL');
+  if (!url.startsWith('data:')) fail('UNSUPPORTED_DOCUMENT_URL');
+  if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('MEDIA_TOO_LARGE', 413);
+  const cached = lookupValidatedCache(decodedCache, url, 'document');
+  if (cached) {
+    return { kind: 'document', mimeType: cached.mimeType, data: cached.data, url: cached.url };
+  }
+  const match = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/i.exec(url);
+  if (!match) fail('INVALID_DOCUMENT_DATA_URL');
+  const mimeType = match[1].toLowerCase();
+  if (mimeType !== 'application/pdf') fail('UNSUPPORTED_DOCUMENT_FORMAT');
+  const b64 = match[2];
+  const canonicalUrl = `data:${mimeType};base64,${b64}`;
+  const canonicalCached = canonicalUrl !== url ? lookupValidatedCache(decodedCache, canonicalUrl, 'document') : null;
+  if (canonicalCached) {
+    return { kind: 'document', mimeType: canonicalCached.mimeType, data: canonicalCached.data, url: canonicalCached.url };
+  }
+  const bytes = decodeStrictBase64(b64, 'INVALID_DOCUMENT_DATA_URL', 'MEDIA_TOO_LARGE');
+  const decoded = decodeMediaBytes(bytes, mimeType);
+  const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
+  if (store) {
+    const record = Object.freeze({ kind: 'document', mimeType: decoded.mimeType, data: decoded.data, url: canonicalUrl });
+    if (url.length === canonicalUrl.length) store.set(url, record);
+    store.set(canonicalUrl, record);
+  }
+  return { kind: 'document', mimeType: decoded.mimeType, data: decoded.data, url: canonicalUrl };
+}
+export function normalizeDocumentFile(file, decodedCache) {
+  if (!file || typeof file !== 'object' || Array.isArray(file)) fail('INVALID_DOCUMENT_URL');
+  const decoded = decodeDocumentDataUrl(file.file_data, decodedCache);
+  let filename;
+  if (file.filename !== undefined) {
+    if (
+      typeof file.filename !== 'string' ||
+      !file.filename.trim() ||
+      Buffer.byteLength(file.filename, 'utf8') > 255 ||
+      /[\x00-\x1f\x7f]/u.test(file.filename) ||
+      !file.filename.isWellFormed()
+    ) {
+      fail('INVALID_DOCUMENT_FILENAME');
+    }
+    filename = file.filename.trim();
+  }
+  return { file_data: decoded.url, ...(filename ? { filename } : {}) };
+}
 export function normalizeImageUrl(url, detail, decodedCache) {
   if (detail !== undefined && detail !== 'auto') fail('UNSUPPORTED_IMAGE_DETAIL');
   if (typeof url === 'string' && /^https?:/i.test(url)) return parseRemoteImageUrl(url).href;
@@ -507,7 +581,7 @@ export function collectImageInputs(messages, resolvedImages, decodedCache, maxIm
     if (!Array.isArray(message.content)) return message;
     const content = message.content.map(part => {
       if (part.type === 'text') return part.text;
-      if (part.type !== 'image_url' && part.type !== 'input_audio' && part.type !== 'video_url') fail('UNSUPPORTED_CONTENT_TYPE');
+      if (part.type !== 'image_url' && part.type !== 'input_audio' && part.type !== 'video_url' && part.type !== 'file') fail('UNSUPPORTED_CONTENT_TYPE');
       if (message.role !== 'user') fail(part.type === 'image_url' ? 'UNSUPPORTED_IMAGE_ROLE' : 'UNSUPPORTED_MEDIA_ROLE');
       if (images.length >= limit) fail('IMAGE_COUNT_EXCEEDED', 413);
       let decoded;
@@ -518,8 +592,10 @@ export function collectImageInputs(messages, resolvedImages, decodedCache, maxIm
         decoded = /^https?:/i.test(url) ? { kind: 'image', url: parseRemoteImageUrl(url).href } : (lookupValidatedCache(decodedCache, url) ?? decodeImageDataUrl(url));
       } else if (part.type === 'input_audio') {
         decoded = decodeAudioInput(part.input_audio, decodedCache);
-      } else {
+      } else if (part.type === 'video_url') {
         decoded = decodeVideoDataUrl(part.video_url?.url, decodedCache);
+      } else {
+        decoded = decodeDocumentDataUrl(part.file?.file_data, decodedCache);
       }
       const { data, mimeType, width, height } = decoded;
       const kind = decoded.kind ?? attachmentKindForMime(mimeType) ?? 'image';

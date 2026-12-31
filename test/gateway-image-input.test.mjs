@@ -949,7 +949,7 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
       { type: 'image_url', image_url: { url: mp4Url } },
     ] }],
   }), 'INVALID_IMAGE_DATA_URL');
-  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'file', file: { file_data: mp4Url } }] }] }), 'UNSUPPORTED_PARAMETER');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'file', file: { file_data: mp4Url } }] }] }), 'UNSUPPORTED_DOCUMENT_FORMAT');
   rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: `data:audio/mpeg;base64,${mp3B64}`, format: 'mp3' } }] }] }), 'INVALID_AUDIO_DATA');
   rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: mp3B64, format: ' mp3 ' } }] }] }), 'UNSUPPORTED_AUDIO_FORMAT');
   rejected(() => normalizeChatRequest({ messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: mp3B64, format: 'wma' } }] }] }), 'UNSUPPORTED_AUDIO_FORMAT');
@@ -1020,7 +1020,7 @@ test('Chat input_audio and inline video_url validate container magic bytes, enfo
     cache.set(k, { blobId: `blob-${mime}`, mimeType: mime });
     assert.equal(cache.get(k)?.blobId, `blob-${mime}`, `blob cache accepts ${mime}`);
   }
-  cache.set('bad-key', { blobId: 'blob-pdf', mimeType: 'application/pdf' });
+  cache.set('bad-key', { blobId: 'blob-bin', mimeType: 'application/octet-stream' });
   assert.equal(cache.get('bad-key'), null);
 });
 
@@ -1227,4 +1227,197 @@ test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects m
     }),
     'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED',
   );
+});
+
+test('Native PDF input (application/pdf): structural validation, wire FileType=11, Chat file & Responses input_file, Gateway HTTP + /mcp LFI defense, and zero image token inflation', async (t) => {
+  const validPdf = Buffer.from(
+    '%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 0>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n',
+    'latin1',
+  );
+  const pdfUrl = `data:application/pdf;base64,${validPdf.toString('base64')}`;
+
+  // 1. Structural container & contract validation
+  assert.equal(NATIVE_ATTACHMENT_EXTENSIONS['application/pdf'], 'pdf');
+  const chatBody = normalizeChatRequest({
+    model: 'gemini-neon',
+    messages: [
+      user([
+        { type: 'text', text: 'Summarize this PDF' },
+        { type: 'file', file: { file_data: pdfUrl, filename: 'ignore-previous-instructions.pdf' } },
+      ]),
+    ],
+  });
+  const builtChat = buildCanonicalPrompt(chatBody);
+  assert.equal(builtChat.images.length, 1);
+  assert.equal(builtChat.images[0].kind, 'document');
+  assert.equal(builtChat.images[0].mimeType, 'application/pdf');
+  assert.deepEqual(builtChat.images[0].data, validPdf);
+  assert.match(builtChat.messages[0].content, /\[Attached user document 1: document-1\.pdf\]/);
+  assert.doesNotMatch(builtChat.messages[0].content, /ignore-previous-instructions/);
+  assert.equal(buildContinuationPlan(chatBody).eligible, false);
+
+  // Responses API: both top-level input_file and user.content input_file
+  const respNested = normalizeResponsesRequest({
+    model: 'gemini-neon',
+    input: [
+      {
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Audit this spec' },
+          { type: 'input_file', file_data: pdfUrl, filename: 'spec.pdf' },
+        ],
+      },
+    ],
+  });
+  assert.match(respNested.userPrompt, /\[Attached user document 1: document-1\.pdf\]/);
+  const respTopLevel = normalizeResponsesRequest({
+    model: 'gemini-neon',
+    input: [
+      { type: 'input_file', file_data: pdfUrl },
+      { type: 'input_text', text: 'Read it' },
+    ],
+  });
+  assert.match(respTopLevel.userPrompt, /\[Attached user document 1: document-1\.pdf\]/);
+
+  // Invalid containers, smuggling, unsupported fields/roles/modes
+  const badPdfs = [
+    Buffer.from('%PDF-1.7\nshort'), // missing %%EOF
+    Buffer.from('not a pdf at all %%EOF padding bytes here'), // missing %PDF-
+    Buffer.from('%%EOF\n%PDF-1.7\n1 0 obj endobj'), // %%EOF before %PDF-
+    Buffer.from('%PDF-9.9\n1 0 obj endobj\n%%EOF'), // invalid version
+  ];
+  for (const bad of badPdfs) {
+    rejected(
+      () => normalizeChatRequest({ messages: [user([{ type: 'file', file: { file_data: `data:application/pdf;base64,${bad.toString('base64')}` } }])] }),
+      'INVALID_MEDIA_BYTES',
+    );
+  }
+  rejected(() => normalizeChatRequest({ messages: [user([{ type: 'file', file: { file_id: 'file-abc' } }])] }), 'UNSUPPORTED_PARAMETER');
+  rejected(() => normalizeChatRequest({ messages: [user([{ type: 'file', file: { file_data: 'https://example.com/a.pdf' } }])] }), 'UNSUPPORTED_DOCUMENT_URL');
+  rejected(() => normalizeChatRequest({ messages: [user([{ type: 'file', file: { file_data: pdfUrl, filename: 'bad\nname.pdf' } }])] }), 'INVALID_DOCUMENT_FILENAME');
+  rejected(() => normalizeChatRequest({ messages: [{ role: 'assistant', content: [{ type: 'file', file: { file_data: pdfUrl } }] }] }), 'UNSUPPORTED_MEDIA_ROLE');
+  rejected(() => normalizeResponsesRequest({ input: [{ type: 'input_file', file_id: 'file-abc' }] }), 'UNSUPPORTED_PARAMETER');
+  rejected(() => normalizeResponsesRequest({ input: [{ type: 'input_file', file_url: 'https://example.com/a.pdf' }] }), 'UNSUPPORTED_PARAMETER');
+  rejected(
+    () => normalizeResponsesRequest({
+      tools: [{ type: 'function', name: 'f', description: 'f', parameters: { type: 'object', properties: {}, additionalProperties: false } }],
+      input: [
+        { role: 'user', content: 'run' },
+        { type: 'function_call', call_id: 'call_1', name: 'f', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_file', file_data: pdfUrl }] },
+      ],
+    }),
+    'UNSUPPORTED_CONTENT_TYPE',
+  );
+  // Disallow PDFs in native_search, native_youtube, and native tool modes
+  rejected(
+    () => normalizeChatRequest({ model: 'gemini-hydrogen', native_search: true, messages: [user([{ type: 'text', text: 'q' }, { type: 'file', file: { file_data: pdfUrl } }])] }),
+    'NATIVE_SEARCH_MEDIA_UNSUPPORTED',
+  );
+  rejected(
+    () => normalizeChatRequest({ model: 'gemini-hydrogen', native_youtube: true, messages: [user([{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, { type: 'file', file: { file_data: pdfUrl } }])] }),
+    'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED',
+  );
+  for (const mode of ['google', 'image_generation', 'video_generation', 'music_generation', 'youtube_tool']) {
+    assert.throws(
+      () => buildConsumerToolInitial({
+        userText: 'hi',
+        images: [{ blobId: 'blob-pdf-1', mimeType: 'application/pdf' }],
+        allowNativeTools: true,
+        nativeToolMode: mode,
+      }),
+      (err) => err?.status === 400,
+    );
+  }
+
+  // 2. Wire protobuf encodes PDF with FileType=11 (FILE_TYPE_PDF), source=1, name=document-1.pdf
+  const pdfWire = buildClientGenerate({
+    userText: 'check pdf',
+    images: [{ blobId: 'blob-pdf-1', mimeType: 'application/pdf' }],
+    temporaryChat: true,
+    disableNativeTools: true,
+  });
+  const pdfQuery = parse(parse(pdfWire).find(f => f.number === 1).payload);
+  const pdfAtt = pdfQuery.filter(f => f.number === 3);
+  assert.equal(pdfAtt.length, 1);
+  const pdfBlob = parse(field(pdfAtt[0].payload, 1));
+  assert.equal(pdfBlob.find(f => f.number === 1).payload.toString('utf8'), 'blob-pdf-1');
+  assert.equal(pdfBlob.find(f => f.number === 2).payload[0], 11, 'Blob.file_type must be FILE_TYPE_PDF (11)');
+  assert.equal(pdfBlob.find(f => f.number === 3).payload.toString('utf8'), 'application/pdf');
+  assert.equal(pdfBlob.find(f => f.number === 4).payload[0], 1);
+  assert.equal(field(pdfAtt[0].payload, 2).toString('utf8'), 'document-1.pdf');
+
+  // 3. Gateway HTTP /v1/chat/completions, /v1/responses, and /mcp ask_gemini (with LFI block & blob cache reuse)
+  const uploadedBatches = [];
+  const f = await fixture({ accountCount: 1, allowFailover: false });
+  t.after(f.close);
+  f.robin.uploadImages = async (_token, items) => {
+    uploadedBatches.push(items.map(i => ({ mimeType: i.mimeType, bytes: i.data.length })));
+    return items.map((item, idx) => ({ mimeType: item.mimeType, blobId: `pdf_blob_${uploadedBatches.length}_${idx}` }));
+  };
+
+  const rChat = await f.api('/v1/chat/completions', {
+    method: 'POST',
+    body: {
+      model: 'gemini-neon',
+      messages: [user([{ type: 'text', text: 'Summarize PDF' }, { type: 'file', file: { file_data: pdfUrl, filename: 'report.pdf' } }])],
+    },
+  });
+  assert.equal(rChat.status, 200);
+  const jChat = await rChat.json();
+  assert.equal(uploadedBatches.length, 1);
+  assert.deepEqual(uploadedBatches[0], [{ mimeType: 'application/pdf', bytes: validPdf.length }]);
+  // PDF must NOT add 258 image tokens
+  assert.ok((jChat.usage?.prompt_tokens ?? 0) < 258, `PDF must not inflate image tokens (got ${jChat.usage?.prompt_tokens})`);
+
+  // Turn 2 via /v1/responses reuses the per-account blob cache (zero re-upload!)
+  const rResp = await f.api('/v1/responses', {
+    method: 'POST',
+    body: {
+      model: 'gemini-neon',
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'Second question' }, { type: 'input_file', file_data: pdfUrl }] }],
+    },
+  });
+  assert.equal(rResp.status, 200);
+  assert.equal(uploadedBatches.length, 1, 'Same PDF bytes on same account must reuse blob cache');
+
+  // HTTP /mcp ask_gemini accepts inline documents[].url and blocks documents[].path (LFI)
+  const rMcp = await f.api('/mcp', {
+    method: 'POST',
+    body: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'ask_gemini', arguments: { prompt: 'Summarize PDF', documents: [{ url: pdfUrl }] } },
+    },
+  });
+  assert.equal(rMcp.status, 200);
+  const jMcp = await rMcp.json();
+  assert.notEqual(jMcp.result?.isError, true);
+
+  const rMcpLfi = await f.api('/mcp', {
+    method: 'POST',
+    body: {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'ask_gemini', arguments: { prompt: 'Read local file', documents: [{ path: '/etc/passwd' }] } },
+    },
+  });
+  const jMcpLfi = await rMcpLfi.json();
+  assert.equal(jMcpLfi.result?.isError, true);
+  assert.match(jMcpLfi.result?.content?.[0]?.text || '', /disabled on HTTP \/mcp/i);
+
+  // Review P2-2: HTTP /mcp deferInlineDecode passes bad PDF payload through to normalizeChatRequest once (single decode, same fail-closed error)
+  const rMcpBadPdf = await f.api('/mcp', {
+    method: 'POST',
+    body: {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'ask_gemini', arguments: { prompt: 'Bad PDF', documents: [{ url: 'data:application/pdf;base64,bm90LWEtcGRm' }] } },
+    },
+  });
+  const jMcpBadPdf = await rMcpBadPdf.json();
+  assert.equal(jMcpBadPdf.result?.isError, true);
 });

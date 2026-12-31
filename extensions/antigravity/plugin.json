@@ -1,8 +1,8 @@
 {
   "name": "agy-gemini-app",
   "displayName": "Gemini App Bridge",
-  "version": "0.1.0",
-  "description": "Use your Google Gemini App subscription quota (Gemini 4 Neon, Carbon, Hydrogen, Google Search, vision/GIF, and Nano Banana image generation) inside Antigravity via zero-dependency OAuth HTTP/2, an interactive account & quota panel, and a bundled worker subagent.",
+  "version": "0.2.0",
+  "description": "Use your Google Gemini App subscription quota (Gemini 4 Neon, Carbon, Hydrogen, Google Search, vision/GIF, Nano Banana image generation, Lyria 3.5 music generation, and Veo video generation) inside Antigravity via zero-dependency OAuth HTTP/2, an interactive account & quota panel, and a bundled worker subagent.",
   "author": {
     "name": "ShawTim",
     "url": "https://github.com/ShawTim/gemini-app2api"
@@ -20,6 +20,10 @@
     "vision",
     "image-generation",
     "nano-banana",
+    "music-generation",
+    "lyria",
+    "video-generation",
+    "veo",
     "agy-gemini-app"
   ],
   "logo": "assets/logo.png",

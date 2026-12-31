@@ -1,11 +1,20 @@
 import { EventEmitter } from 'node:events';
 import { MODEL_SPECS, canonicalModel, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.mjs';
-import { decodeImageDataUrl } from '../image-input.mjs';
+import { decodeDocumentDataUrl, decodeImageDataUrl } from '../image-input.mjs';
 import {
   IMAGE_GEN_ASPECT_RATIOS,
   MAX_IMAGE_GEN_REFERENCE_IMAGES,
   normalizeImageGenerationRequest,
 } from './native-image-generation.mjs';
+import {
+  MUSIC_GEN_FORMATS,
+  normalizeMusicGenerationRequest,
+} from './native-music-generation.mjs';
+import {
+  MAX_VIDEO_GEN_REFERENCE_IMAGES,
+  VIDEO_GEN_ASPECT_RATIOS,
+  normalizeVideoGenerationRequest,
+} from './native-video-generation.mjs';
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
   '2025-11-25',
@@ -30,13 +39,28 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
   const imageItemProperties = {
     url: {
       type: 'string',
-      description: 'Inline data:image/(png|jpeg|webp|gif);base64,... URL.',
+      description: 'data:image/(png|jpeg|webp|gif);base64,... URL.',
     },
     ...(allowLocalImagePaths
       ? {
           path: {
             type: 'string',
-            description: 'Local file path to a PNG, JPEG, WebP, or GIF image (up to 20 MiB).',
+            description: 'Local PNG/JPEG/WebP/GIF path (max 20 MiB).',
+          },
+        }
+      : {}),
+  };
+
+  const documentItemProperties = {
+    url: {
+      type: 'string',
+      description: 'data:application/pdf;base64,... URL.',
+    },
+    ...(allowLocalImagePaths
+      ? {
+          path: {
+            type: 'string',
+            description: 'Local PDF path (max 20 MiB).',
           },
         }
       : {}),
@@ -45,8 +69,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
   return Object.freeze([
     {
       name: 'ask_gemini',
-      description:
-        'Ask Google Gemini (512k context Gemini Neon / Carbon / Hydrogen, Flash Lite, or Auto) for a second opinion, code/architecture review, long-document analysis, or multimodal image inspection.',
+      description: 'Ask Gemini (512k Neon/Carbon/Hydrogen, Flash Lite, or Auto) for review, long-context, PDF, or image analysis.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -54,36 +77,48 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
         properties: {
           prompt: {
             type: 'string',
-            description: 'The prompt, question, or content to send to Gemini.',
+            description: 'Prompt or question for Gemini.',
           },
           system: {
             type: 'string',
-            description: 'Optional system instructions to guide Gemini.',
+            description: 'Optional system instructions.',
           },
           model: {
             type: 'string',
             enum: [...models],
             description:
-              'Model ID: gemini-neon (default, highest capability, 512k), gemini-carbon (code and complex work, eligible Google AI Pro / Ultra accounts, 512k), gemini-hydrogen (fast, 512k), gemini-flash-lite (lightweight, 128k)' +
-              (models.includes('gemini-auto') ? ', or gemini-auto (dynamic routing / Free tier).' : '.'),
+              'Model ID (omit to use default): gemini-neon (512k), gemini-carbon (Pro/Ultra, 512k), gemini-hydrogen (fast, 512k), gemini-flash-lite (128k)' +
+              (models.includes('gemini-auto') ? ', gemini-auto (Free/dynamic).' : '.'),
           },
           thinking_level: {
             oneOf: [
               { type: 'integer', minimum: 0, maximum: 2 },
               { type: 'string', enum: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
             ],
-            description: 'Thinking depth: 0/off/minimal, 1/low, or 2/medium/high (default: 2).',
+            description: 'Thinking depth: 0/off/minimal, 1/low, 2/medium/high (default: 2).',
           },
           images: {
             type: 'array',
             maxItems: MAX_MCP_TOOL_IMAGES,
             description: allowLocalImagePaths
-              ? 'Optional images (up to 16 PNG/JPEG/WebP/GIF files or data:image/... URLs).'
-              : 'Optional inline images (up to 16 PNG/JPEG/WebP/GIF data:image/... URLs).',
+              ? 'Optional PNG/JPEG/WebP/GIF files or data URLs (max 16 combined with documents).'
+              : 'Optional inline data:image/... URLs (max 16 combined with documents).',
             items: {
               type: 'object',
               additionalProperties: false,
               properties: imageItemProperties,
+            },
+          },
+          documents: {
+            type: 'array',
+            maxItems: MAX_MCP_TOOL_IMAGES,
+            description: allowLocalImagePaths
+              ? 'Optional PDF files or data:application/pdf;base64,... URLs (max 16 combined with images).'
+              : 'Optional inline data:application/pdf;base64,... URLs (max 16 combined with images).',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: documentItemProperties,
             },
           },
         },
@@ -91,8 +126,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
     },
     {
       name: 'gemini_search',
-      description:
-        'Run a Google Search-grounded query through Gemini Hydrogen (native_search) and return an answer with verified source citations.',
+      description: 'Google Search-grounded query via Gemini Hydrogen with verified source citations.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -100,11 +134,11 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
         properties: {
           query: {
             type: 'string',
-            description: 'Public web search question or topic (max ~16 KiB).',
+            description: 'Public web search query (max ~16 KiB).',
           },
           system: {
             type: 'string',
-            description: 'Optional formatting or conciseness instructions.',
+            description: 'Optional formatting instructions.',
           },
         },
       },
@@ -113,8 +147,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
       ? [
           {
             name: 'gemini_youtube',
-            description:
-              'Watch and analyze a public YouTube video (visuals, audio, transcript, and timestamps) via Gemini native youtube_tool with automatic conversation cleanup.',
+            description: 'Analyze a public YouTube video via Gemini youtube_tool (non-temporary chat; best-effort cleanup).',
             inputSchema: {
               type: 'object',
               additionalProperties: false,
@@ -122,27 +155,27 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
               properties: {
                 url: {
                   type: 'string',
-                  description: 'Public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).',
+                  description: 'Public YouTube URL (watch, youtu.be, shorts, live).',
                 },
                 prompt: {
                   type: 'string',
-                  description: 'Question or analysis request for the video (default: summarize key takeaways with timestamps).',
+                  description: 'Question or analysis request (default: summary with timestamps).',
                 },
                 system: {
                   type: 'string',
-                  description: 'Optional formatting or conciseness instructions.',
+                  description: 'Optional formatting instructions.',
                 },
                 model: {
                   type: 'string',
                   enum: ['gemini-hydrogen', 'gemini-neon'],
-                  description: 'Model ID: gemini-hydrogen (default, fast) or gemini-neon (thinking level 2).',
+                  description: 'gemini-hydrogen (default) or gemini-neon (thinking 2).',
                 },
                 thinking_level: {
                   oneOf: [
                     { type: 'integer', minimum: 0, maximum: 2 },
                     { type: 'string', enum: ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'] },
                   ],
-                  description: 'Thinking depth: 0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.',
+                  description: '0..2 on gemini-hydrogen (default: 1), or 2 on gemini-neon.',
                 },
               },
             },
@@ -151,8 +184,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
       : []),
     {
       name: 'gemini_generate_image',
-      description:
-        'Generate or edit a high-resolution image using Gemini App native Nano Banana (Imagen) with temporaryChat: true (leaves no conversation history). Supports optional reference images for editing and aspect ratios.',
+      description: 'Generate or edit an image via Nano Banana (temporaryChat: true; supports aspect_ratio and reference images).',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -160,19 +192,19 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
         properties: {
           prompt: {
             type: 'string',
-            description: 'Description of the image to generate, or editing instructions when reference `images` are provided.',
+            description: 'Image description or editing instruction.',
           },
           aspect_ratio: {
             type: 'string',
             enum: [...IMAGE_GEN_ASPECT_RATIOS],
-            description: 'Optional output aspect ratio (e.g. "1:1", "16:9", "9:16", "4:3", "3:4").',
+            description: 'Optional aspect ratio (e.g. "1:1", "16:9", "9:16").',
           },
           images: {
             type: 'array',
             maxItems: MAX_IMAGE_GEN_REFERENCE_IMAGES,
             description: allowLocalImagePaths
-              ? `Optional reference images (up to ${MAX_IMAGE_GEN_REFERENCE_IMAGES} PNG/JPEG/WebP/GIF files or data:image/... URLs) for image editing or style reference.`
-              : `Optional reference images (up to ${MAX_IMAGE_GEN_REFERENCE_IMAGES} inline PNG/JPEG/WebP/GIF data:image/... URLs) for image editing or style reference.`,
+              ? `Optional reference images for editing (max ${MAX_IMAGE_GEN_REFERENCE_IMAGES}).`
+              : `Optional inline reference data:image/... URLs (max ${MAX_IMAGE_GEN_REFERENCE_IMAGES}).`,
             items: {
               type: 'object',
               additionalProperties: false,
@@ -183,8 +215,93 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
             ? {
                 output_path: {
                   type: 'string',
-                  description:
-                    'Optional local file path where the generated image should be saved (defaults to a temporary file in the system temp directory).',
+                  description: 'Optional local path to save the image (default: temp dir).',
+                },
+              }
+            : {}),
+        },
+      },
+    },
+    {
+      name: 'gemini_generate_music',
+      description: 'Generate an original MP3/MP4 music track (optional cover art) via Lyria 3.5 (temporaryChat: true).',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['prompt'],
+        properties: {
+          prompt: {
+            type: 'string',
+            description: 'Style, mood, instruments, tempo, or lyrics.',
+          },
+          format: {
+            type: 'string',
+            enum: [...MUSIC_GEN_FORMATS],
+            description: '"mp3" (default) or "mp4" (with cover art).',
+          },
+          include_cover: {
+            type: 'boolean',
+            description: 'Also download 1024x1024 album cover art.',
+          },
+          ...(allowOutputPath
+            ? {
+                output_path: {
+                  type: 'string',
+                  description: 'Optional local path for MP3/MP4 (default: temp dir).',
+                },
+                cover_output_path: {
+                  type: 'string',
+                  description: 'Optional local path for cover art (implies include_cover: true).',
+                },
+              }
+            : {}),
+        },
+      },
+    },
+    {
+      name: 'gemini_generate_video',
+      description: allowOutputPath
+        ? 'Generate a 16:9/9:16 MP4 video with audio via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup).'
+        : 'Generate a 16:9/9:16 MP4 video with audio via Veo (optional reference images; AI Plus/Pro/Ultra; non-temporary chat with best-effort cleanup; HTTP /mcp 5.5 MiB inline cap).',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['prompt'],
+        properties: {
+          prompt: {
+            type: 'string',
+            description: 'Scene, motion, camera, lighting, or audio description.',
+          },
+          aspect_ratio: {
+            type: 'string',
+            enum: [...VIDEO_GEN_ASPECT_RATIOS],
+            description: '"16:9" (default) or "9:16".',
+          },
+          images: {
+            type: 'array',
+            maxItems: MAX_VIDEO_GEN_REFERENCE_IMAGES,
+            description: allowLocalImagePaths
+              ? `Optional reference images for image-to-video (max ${MAX_VIDEO_GEN_REFERENCE_IMAGES}).`
+              : `Optional inline reference data:image/... URLs for image-to-video (max ${MAX_VIDEO_GEN_REFERENCE_IMAGES}).`,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: imageItemProperties,
+            },
+          },
+          include_thumbnail: {
+            type: 'boolean',
+            description: 'Also download the video thumbnail image.',
+          },
+          ...(allowOutputPath
+            ? {
+                output_path: {
+                  type: 'string',
+                  description: 'Optional local path for MP4 (default: temp dir).',
+                },
+                thumbnail_output_path: {
+                  type: 'string',
+                  description: 'Optional local path for thumbnail (implies include_thumbnail: true).',
                 },
               }
             : {}),
@@ -193,8 +310,7 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOut
     },
     {
       name: 'gemini_quota',
-      description:
-        'Check Google Gemini account/pool availability, subscription tier, and saved or live quota windows.',
+      description: 'Check Gemini account availability, tier, and quota windows.',
       inputSchema: {
         type: 'object',
         additionalProperties: false,
@@ -232,7 +348,7 @@ export function formatMcpCitationsMarkdown(annotations) {
   return lines.length ? `\n\n### Sources\n${lines.join('\n')}` : '';
 }
 
-export function normalizeAskGeminiArgs(args, { allowedModels = Object.keys(MODEL_SPECS), loadImages } = {}) {
+export function normalizeAskGeminiArgs(args, { allowedModels = Object.keys(MODEL_SPECS), loadImages, loadDocuments, deferInlineDecode = false } = {}) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
   }
@@ -255,12 +371,30 @@ export function normalizeAskGeminiArgs(args, { allowedModels = Object.keys(MODEL
     });
   }
   const thinkingLevel = normalizeMcpThinkingLevel(args.thinking_level);
-  const imageParts = loadImages ? loadImages(args.images) : loadInlineOnlyImageParts(args.images);
+  if (
+    Array.isArray(args.images) &&
+    Array.isArray(args.documents) &&
+    args.images.length + args.documents.length > MAX_MCP_TOOL_IMAGES
+  ) {
+    throw Object.assign(
+      new Error(`Too many attachments (max ${MAX_MCP_TOOL_IMAGES} combined images and PDF documents)`),
+      { code: 'IMAGE_COUNT_EXCEEDED' },
+    );
+  }
+  const imageParts = loadImages ? loadImages(args.images) : loadInlineOnlyImageParts(args.images, { validate: !deferInlineDecode });
+  const documentParts = loadDocuments ? loadDocuments(args.documents) : loadInlineOnlyDocumentParts(args.documents, { validate: !deferInlineDecode });
+  const attachments = [...imageParts, ...documentParts];
+  if (attachments.length > MAX_MCP_TOOL_IMAGES) {
+    throw Object.assign(
+      new Error(`Too many attachments (max ${MAX_MCP_TOOL_IMAGES} combined images and PDF documents)`),
+      { code: 'IMAGE_COUNT_EXCEEDED' },
+    );
+  }
   const messages = [];
   if (system.trim()) messages.push({ role: 'system', content: system });
   messages.push({
     role: 'user',
-    content: imageParts.length ? [{ type: 'text', text: prompt }, ...imageParts] : prompt,
+    content: attachments.length ? [{ type: 'text', text: prompt }, ...attachments] : prompt,
   });
   return {
     model,
@@ -385,7 +519,7 @@ export function normalizeGeminiGenerateImageArgs(
     }
     rawImages = loadReferenceImages
       ? loadReferenceImages(args.images)
-      : loadInlineOnlyImageParts(args.images).map((part) => part.image_url.url);
+      : loadInlineOnlyImageParts(args.images, { validate: false }).map((part) => part.image_url.url);
   }
   const normalized = normalizeImageGenerationRequest(
     {
@@ -404,7 +538,128 @@ export function normalizeGeminiGenerateImageArgs(
   return { ...normalized, outputPath };
 }
 
-export function loadInlineOnlyImageParts(images) {
+export function normalizeGeminiGenerateMusicArgs(
+  args,
+  {
+    allowOutputPath = false,
+    allowModel = false,
+    allowAutoModel = false,
+    maxPromptBytes,
+    defaultModel = 'lyria',
+  } = {},
+) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
+  }
+  const parseOptionalPath = (raw, fieldName) => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    throw Object.assign(new Error(`\`${fieldName}\` must be a non-empty string`), { code: 'INVALID_ARGUMENTS' });
+  };
+  const outputPath = parseOptionalPath(args.output_path, 'output_path');
+  const coverOutputPath = parseOptionalPath(args.cover_output_path, 'cover_output_path');
+  if ((outputPath || coverOutputPath) && !allowOutputPath) {
+    throw Object.assign(
+      new Error('`output_path` and `cover_output_path` are only supported in local stdio MCP mode, not on HTTP /mcp.'),
+      { code: 'OUTPUT_PATH_DISABLED' },
+    );
+  }
+  const nativeBody = { ...args };
+  delete nativeBody.output_path;
+  delete nativeBody.cover_output_path;
+  if (!allowModel && Object.hasOwn(nativeBody, 'model')) {
+    throw Object.assign(new Error('Unsupported argument "model"'), { code: 'INVALID_ARGUMENTS' });
+  }
+  if (coverOutputPath) {
+    if (nativeBody.include_cover === false) {
+      throw Object.assign(
+        new Error('Cannot specify `cover_output_path` when `include_cover` is false.'),
+        { code: 'INVALID_ARGUMENTS' },
+      );
+    }
+    if (nativeBody.include_cover === undefined || nativeBody.include_cover === null) {
+      nativeBody.include_cover = true;
+    }
+  }
+  const normalized = normalizeMusicGenerationRequest(nativeBody, {
+    defaultModel,
+    allowAutoModel,
+    ...(maxPromptBytes !== undefined ? { maxPromptBytes } : {}),
+  });
+  return { ...normalized, outputPath, coverOutputPath };
+}
+
+export function normalizeGeminiGenerateVideoArgs(
+  args,
+  {
+    allowOutputPath = false,
+    allowModel = false,
+    maxPromptBytes,
+    maxReferenceImages = MAX_VIDEO_GEN_REFERENCE_IMAGES,
+    defaultModel = 'veo',
+    loadReferenceImages,
+  } = {},
+) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
+  }
+  const parseOptionalPath = (raw, fieldName) => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    throw Object.assign(new Error(`\`${fieldName}\` must be a non-empty string`), { code: 'INVALID_ARGUMENTS' });
+  };
+  const outputPath = parseOptionalPath(args.output_path, 'output_path');
+  const thumbnailOutputPath = parseOptionalPath(args.thumbnail_output_path, 'thumbnail_output_path');
+  if ((outputPath || thumbnailOutputPath) && !allowOutputPath) {
+    throw Object.assign(
+      new Error('`output_path` and `thumbnail_output_path` are only supported in local stdio MCP mode, not on HTTP /mcp.'),
+      { code: 'OUTPUT_PATH_DISABLED' },
+    );
+  }
+  const effectiveMaxRefs =
+    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
+      ? Math.min(maxReferenceImages, MAX_VIDEO_GEN_REFERENCE_IMAGES)
+      : MAX_VIDEO_GEN_REFERENCE_IMAGES;
+  const nativeBody = { ...args };
+  delete nativeBody.output_path;
+  delete nativeBody.thumbnail_output_path;
+  if (!allowModel && Object.hasOwn(nativeBody, 'model')) {
+    throw Object.assign(new Error('Unsupported argument "model"'), { code: 'INVALID_ARGUMENTS' });
+  }
+  if (nativeBody.images !== undefined) {
+    if (!Array.isArray(nativeBody.images)) {
+      throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
+    }
+    if (nativeBody.images.length > effectiveMaxRefs) {
+      throw Object.assign(
+        new Error(`Too many reference images (max ${effectiveMaxRefs})`),
+        { code: 'IMAGE_COUNT_EXCEEDED' },
+      );
+    }
+    nativeBody.images = loadReferenceImages
+      ? loadReferenceImages(nativeBody.images)
+      : loadInlineOnlyImageParts(nativeBody.images, { validate: false }).map((part) => part.image_url.url);
+  }
+  if (thumbnailOutputPath) {
+    if (nativeBody.include_thumbnail === false) {
+      throw Object.assign(
+        new Error('Cannot specify `thumbnail_output_path` when `include_thumbnail` is false.'),
+        { code: 'INVALID_ARGUMENTS' },
+      );
+    }
+    if (nativeBody.include_thumbnail === undefined || nativeBody.include_thumbnail === null) {
+      nativeBody.include_thumbnail = true;
+    }
+  }
+  const normalized = normalizeVideoGenerationRequest(nativeBody, {
+    defaultModel,
+    maxReferenceImages: effectiveMaxRefs,
+    ...(maxPromptBytes !== undefined ? { maxPromptBytes } : {}),
+  });
+  return { ...normalized, outputPath, thumbnailOutputPath };
+}
+
+export function loadInlineOnlyImageParts(images, { validate = true } = {}) {
   if (images === undefined) return [];
   if (!Array.isArray(images)) {
     throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
@@ -428,8 +683,50 @@ export function loadInlineOnlyImageParts(images) {
         code: 'INVALID_ARGUMENTS',
       });
     }
-    const decoded = decodeImageDataUrl(item.url.trim());
-    parts.push({ type: 'image_url', image_url: { url: decoded.url, detail: 'auto' } });
+    const rawUrl = item.url.trim();
+    if (!validate && !rawUrl.startsWith('data:')) {
+      throw Object.assign(new Error('Each image entry must specify an inline `data:image/...` `url`'), {
+        code: 'UNSUPPORTED_IMAGE_URL',
+      });
+    }
+    const url = validate ? decodeImageDataUrl(rawUrl).url : rawUrl;
+    parts.push({ type: 'image_url', image_url: { url, detail: 'auto' } });
+  }
+  return parts;
+}
+
+export function loadInlineOnlyDocumentParts(documents, { validate = true } = {}) {
+  if (documents === undefined) return [];
+  if (!Array.isArray(documents)) {
+    throw Object.assign(new Error('`documents` must be an array'), { code: 'INVALID_ARGUMENTS' });
+  }
+  if (documents.length > MAX_MCP_TOOL_IMAGES) {
+    throw Object.assign(new Error(`Too many documents (max ${MAX_MCP_TOOL_IMAGES})`), { code: 'IMAGE_COUNT_EXCEEDED' });
+  }
+  const parts = [];
+  for (const item of documents) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw Object.assign(new Error('Each document entry must be an object with `url`'), { code: 'INVALID_ARGUMENTS' });
+    }
+    if (item.path !== undefined) {
+      throw Object.assign(
+        new Error('Local filesystem `documents[].path` is disabled on HTTP /mcp; pass inline `data:application/pdf;base64,...` in `url` instead.'),
+        { code: 'LOCAL_DOCUMENT_PATH_DISABLED' },
+      );
+    }
+    if (typeof item.url !== 'string' || !item.url.trim()) {
+      throw Object.assign(new Error('Each document entry must specify an inline `data:application/pdf;base64,...` `url`'), {
+        code: 'INVALID_ARGUMENTS',
+      });
+    }
+    const rawUrl = item.url.trim();
+    if (!validate && !rawUrl.startsWith('data:')) {
+      throw Object.assign(new Error('Each document entry must specify an inline `data:application/pdf;base64,...` `url`'), {
+        code: 'UNSUPPORTED_DOCUMENT_URL',
+      });
+    }
+    const url = validate ? decodeDocumentDataUrl(rawUrl).url : rawUrl;
+    parts.push({ type: 'file', file: { file_data: url } });
   }
   return parts;
 }

@@ -1159,10 +1159,19 @@ export function createMcpAuthManager({
           throw err;
         }
         const safeCode = termsFailureCode(err);
-        throw Object.assign(new Error(`Could not submit Gemini Terms of Service acceptance (${safeCode}).`), {
-          code: safeCode,
-          cause: err,
-        });
+        const ev = err?.termsEvidence ?? null;
+        const detailParts = [];
+        if (ev?.operation) detailParts.push(`during ${ev.operation}`);
+        if (Number.isSafeInteger(ev?.rstCode) && ev.rstCode > 0) detailParts.push(`rstCode=${ev.rstCode}`);
+        const detail = detailParts.length ? ` (${safeCode}, ${detailParts.join(', ')})` : ` (${safeCode})`;
+        throw Object.assign(
+          new Error(`Could not submit Gemini Terms of Service acceptance${detail}. Your Google sign-in is still active; if Gemini already works with this account, no action is needed.`),
+          {
+            code: safeCode,
+            ...(ev ? { termsEvidence: ev } : {}),
+            cause: err,
+          },
+        );
       }
     };
     try {
@@ -1440,7 +1449,7 @@ export function createMcpAuthManager({
     return closePendingLoginFlow('LOGIN_CANCELLED');
   }
 
-  async function login({ remote = false, acceptTerms = false, signal, output = process.stderr, input = process.stdin } = {}) {
+  async function login({ remote = false, acceptTerms = true, signal, output = process.stderr, input = process.stdin } = {}) {
     // Fail fast before browser login if authPath points to an unmanaged or external file.
     assertWritableManagedAuthFile(resolvedAuthPath, 'UNSAFE_AUTH_OVERWRITE', 'overwrite', ownerOpts);
     const startFileIdentity = readManagedFileIdentity(resolvedAuthPath, ownerOpts);
@@ -1468,6 +1477,11 @@ export function createMcpAuthManager({
       output.write('\nGoogle Gemini OAuth Sign-In\n');
       output.write('Open this URL in your browser to sign in:\n\n');
       output.write(`  ${authUrl}\n\n`);
+      if (acceptTerms === true) {
+        output.write('Completing sign-in also accepts native Gemini Terms of Service on your behalf (pass --no-accept-terms to opt out).\n\n');
+      } else {
+        output.write('Native Gemini Terms of Service acceptance is disabled (--no-accept-terms).\n\n');
+      }
       if (remote) {
         output.write('After signing in, copy the full localhost redirect URL from your browser address bar and paste it below:\n');
         rl = readline.createInterface({ input, output });

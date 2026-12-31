@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ShawTim/gemini-app2api/main/extensions/antigravity/assets/logo.png" alt="gemini-app-cli" width="112" />
+</p>
+
 # gemini-app-cli
 
 [![npm](https://img.shields.io/npm/v/gemini-app-cli?logo=npm&label=gemini-app-cli)](https://www.npmjs.com/package/gemini-app-cli)
@@ -9,7 +13,7 @@ Use your Google Gemini subscription (**AI Pro**, **AI Ultra**, or **Free**) dire
 - **Validated JSON Schema Structured Outputs** (`--schema <file|json>`)
 - **Opt-in sandboxed read-only workspace harness** (`--tools readonly` / `--tools read,grep,find,ls`) for autonomous multi-turn codebase inspection and reviews
 - **File & multimodal image attachments** (`-f`/`--file`, `-i`/`--image`)
-- **Google Search grounding with verified citations** (`search`), **Nano Banana image generation & editing** (`image`), and **live quota checks** (`quota`)
+- **Google Search grounding with verified citations** (`search`), **Nano Banana image generation & editing** (`image`), **Lyria 3.5 music generation** (`music`), **Veo video generation** (`video`), and **live quota checks** (`quota`)
 
 ## Install
 
@@ -73,6 +77,10 @@ gemini-app image "Minimalist ink drawing of a red panda coding" -a 16:9 -o panda
 gemini-app image -r photo.png "Turn into watercolor style" -o watercolor.jpg
 gemini-app image "App icon of a geometric compass" -o - > icon.jpg
 
+# Native music generation (Lyria 3.5) and video generation (Veo)
+gemini-app music "Upbeat 80s synthwave driving bassline" -o synthwave.mp3
+gemini-app video "Slow cinematic drone shot over misty mountains at sunrise" -a 16:9 -o mountains.mp4
+
 # Check available models and live quota
 gemini-app models
 gemini-app quota
@@ -93,9 +101,11 @@ When `--tools` is enabled (`readonly`, `all`, or a subset of `read,grep,find,ls`
 | `gemini-app ask [options] [prompt...]` | Ask Gemini with optional stdin, `-f`/`--file`, `-i`/`--image`, `--schema`, `--tools`, `--cwd`, `--max-turns`, `--verbose`, `-m`/`--model`, `-s`/`--system`, `--system-file`, `-t`/`--thinking`, `-o`/`--output`, `--stream`/`--no-stream`, `--json`, `--timeout`. |
 | `gemini-app search [options] [query...]` | Run a Google Search-grounded query via Gemini Hydrogen (`native_search`) with optional `-s`/`--system`, `--system-file`, `--no-sources`, `-o`/`--output`, `--json`, `--timeout`. |
 | `gemini-app image [options] [prompt...]` | Generate or edit an image via Gemini Nano Banana with optional `-r`/`--reference` (up to 4), `-a`/`--aspect-ratio`, `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout`. |
+| `gemini-app music [options] [prompt...]` | Generate a full original music track via Gemini Lyria 3.5 with optional `--format <mp3\|mp4>` (default `mp3`), `--cover <path>` (1024×1024 album art), `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout`. |
+| `gemini-app video [options] [prompt...]` | Generate an original MP4 video via Gemini Veo (AI Plus / Pro / Ultra; `veo` / `veo-3` alias the same Auto routing policy) with optional `-a`/`--aspect-ratio <16:9\|9:16>`, `--thumbnail <path>`, `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout` (default `300s`; uses non-temporary conversation for async polling with best-effort `DeleteConversation` cleanup). |
 | `gemini-app quota [--json] [--timeout <sec>]` | Print subscription tier (`Free`, `AI Plus`, `AI Pro`, `AI Ultra`) and remaining quota windows. |
 | `gemini-app models [--json]` | List available models, context windows, and capabilities. |
-| `gemini-app login [--remote] [--accept-terms]` | Sign in via localhost OAuth (or paste redirect URL with `--remote`). |
+| `gemini-app login [--remote] [--no-accept-terms]` | Sign in via localhost OAuth (accepts native Gemini Terms on completion; pass `--no-accept-terms` for sign-in only, or `--remote` to paste redirect URL). |
 | `gemini-app status` | Print auth status and token validity as JSON (exits `0` when ready, `1` when not signed in). |
 | `gemini-app logout [--json]` | Remove locally stored CLI credentials. |
 

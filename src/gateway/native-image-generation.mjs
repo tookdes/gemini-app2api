@@ -8,7 +8,6 @@ import { parse } from '../../native-wire/protobuf.mjs';
 import {
   decodeClientGenerateResponseFields,
   decodeGeneratedImagesDetailed,
-  GATEWAY_USER_AGENT,
 } from '../../native-wire/robin-current.mjs';
 import {
   decodeImageBytes,
@@ -93,6 +92,7 @@ export const IMAGE_GEN_MODEL_SPECS = Object.freeze({
 export const SUPPORTED_IMAGE_GEN_MODELS = Object.freeze(Object.keys(IMAGE_GEN_MODEL_SPECS));
 
 const GENERATED_IMAGE_PATH_RE = /^\/gg-dl\/[A-Za-z0-9_-]{16,1024}(?:=[A-Za-z0-9_-]{1,32})?$/;
+const GENERATED_THUMBNAIL_PATH_RE = /^\/(?:gg-dl|gg)\/[A-Za-z0-9_-]{16,1024}(?:=[A-Za-z0-9_-]{1,32})?$/;
 const ALLOWED_GENERATED_MIMES = new Set(SUPPORTED_IMAGE_MIMES);
 const IMAGE_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/(?:generated_image_content|image_generation_content)\/[^\s]+/gi;
 
@@ -126,13 +126,13 @@ export function resolveImageGenModelSpec(rawModel = 'nano-banana', { allowAutoMo
   return IMAGE_GEN_MODEL_SPECS[key];
 }
 
-function normalizeReferenceImages(rawImages, maxReferenceImages) {
+export function normalizeReferenceImages(rawImages, maxReferenceImages, { mediaLabel = 'image editing' } = {}) {
   if (rawImages === undefined || rawImages === null) return [];
   if (!Array.isArray(rawImages)) {
     reject('INVALID_IMAGE_INPUT', '`images` must be an array of reference images.');
   }
   if (rawImages.length > maxReferenceImages) {
-    reject('IMAGE_COUNT_EXCEEDED', `At most ${maxReferenceImages} reference images are supported for image editing.`, 413);
+    reject('IMAGE_COUNT_EXCEEDED', `At most ${maxReferenceImages} reference images are supported for ${mediaLabel}.`, 413);
   }
   let totalBytes = 0;
   const decoded = [];
@@ -260,15 +260,16 @@ export function normalizeImageGenerationRequest(
   };
 }
 
-export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
+export function classifyNativeTurnEnd(endEvent, { signal, mediaLabel = 'image' } = {}) {
+  const labelCap = mediaLabel.charAt(0).toUpperCase() + mediaLabel.slice(1);
   if (signal?.aborted) {
     const err = fault('REQUEST_CANCELLED', 499);
-    err.publicMessage = 'Image generation request was cancelled.';
+    err.publicMessage = `${labelCap} generation request was cancelled.`;
     return err;
   }
   if (!endEvent) {
     const err = fault('NATIVE_TURN_FAILED', 502);
-    err.publicMessage = 'Upstream Gemini image generation stream ended without a terminal status.';
+    err.publicMessage = `Upstream Gemini ${mediaLabel} generation stream ended without a terminal status.`;
     return err;
   }
   const { httpStatus, grpcStatus } = endEvent;
@@ -276,12 +277,12 @@ export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
 
   if (httpStatus === 429 || grpcStatus === 8) {
     const err = fault('NATIVE_QUOTA_EXHAUSTED', 429);
-    err.publicMessage = 'Google Gemini image generation quota is temporarily exhausted.';
+    err.publicMessage = `Google Gemini ${mediaLabel} generation quota is temporarily exhausted.`;
     return err;
   }
   if (httpStatus === 401 || httpStatus === 403 || grpcStatus === 7 || grpcStatus === 16) {
     const err = fault('NATIVE_PERMISSION_OR_AUTH', 403);
-    err.publicMessage = 'Google rejected OAuth authorization for image generation.';
+    err.publicMessage = `Google rejected OAuth authorization for ${mediaLabel} generation.`;
     return err;
   }
   if (grpcStatus === 9) {
@@ -291,12 +292,12 @@ export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
   }
   if (grpcStatus === 4) {
     const err = fault('NATIVE_TURN_TIMEOUT', 504);
-    err.publicMessage = 'Upstream Gemini image generation timed out (DEADLINE_EXCEEDED).';
+    err.publicMessage = `Upstream Gemini ${mediaLabel} generation timed out (DEADLINE_EXCEEDED).`;
     return err;
   }
   if (grpcStatus === 1) {
     const err = fault('REQUEST_CANCELLED', 499);
-    err.publicMessage = 'Upstream Gemini image generation was cancelled.';
+    err.publicMessage = `Upstream Gemini ${mediaLabel} generation was cancelled.`;
     return err;
   }
   if (httpStatus === 503 || grpcStatus === 14) {
@@ -305,11 +306,11 @@ export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
     return err;
   }
   const err = fault('NATIVE_TURN_FAILED', 502);
-  err.publicMessage = `Upstream Gemini image generation turn failed (HTTP ${httpStatus ?? 'unknown'}, gRPC ${grpcStatus ?? 'unknown'}).`;
+  err.publicMessage = `Upstream Gemini ${mediaLabel} generation turn failed (HTTP ${httpStatus ?? 'unknown'}, gRPC ${grpcStatus ?? 'unknown'}).`;
   return err;
 }
 
-export function validateGeneratedImageUrl(rawUrl) {
+export function validateGeneratedImageUrl(rawUrl, { allowGgPath = false } = {}) {
   if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 2048 || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an invalid generated image URL.', 502);
   }
@@ -319,6 +320,7 @@ export function validateGeneratedImageUrl(rawUrl) {
   } catch {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an unparseable generated image URL.', 502);
   }
+  const pathRe = allowGgPath ? GENERATED_THUMBNAIL_PATH_RE : GENERATED_IMAGE_PATH_RE;
   if (
     parsed.protocol !== 'https:' ||
     parsed.hostname !== 'lh3.googleusercontent.com' ||
@@ -327,7 +329,7 @@ export function validateGeneratedImageUrl(rawUrl) {
     parsed.password !== '' ||
     parsed.search !== '' ||
     parsed.hash !== '' ||
-    !GENERATED_IMAGE_PATH_RE.test(parsed.pathname)
+    !pathRe.test(parsed.pathname)
   ) {
     reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream generated image URL failed strict Google origin verification.', 502);
   }
@@ -342,13 +344,14 @@ export async function downloadGeneratedImage(
     signal,
     timeoutMs = DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
     maxBytes = MAX_GENERATED_IMAGE_BYTES,
+    allowGgPath = false,
     fetchImpl = fetch,
   } = {},
 ) {
   if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
     reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token for generated image download.', 503);
   }
-  const targetUrl = validateGeneratedImageUrl(rawUrl);
+  const targetUrl = validateGeneratedImageUrl(rawUrl, { allowGgPath });
   if (signal?.aborted) {
     reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
   }
@@ -375,7 +378,6 @@ export async function downloadGeneratedImage(
         redirect: 'error',
         headers: {
           authorization: `Bearer ${accessToken}`,
-          'user-agent': GATEWAY_USER_AGENT,
           accept: SUPPORTED_IMAGE_MIMES.join(', '),
         },
         signal: controller.signal,
@@ -487,7 +489,7 @@ export async function downloadGeneratedImage(
   }
 }
 
-function extractClientGeneratePayload(frameBytes) {
+export function extractClientGeneratePayload(frameBytes) {
   let outer;
   try {
     outer = parse(frameBytes);
@@ -507,7 +509,7 @@ function extractClientGeneratePayload(frameBytes) {
   return { status: 'present', payload: inner.payload };
 }
 
-function extractModelDisplayName(fields) {
+export function extractModelDisplayName(fields) {
   const f = fields.find(item => item.number === 52 && item.wire === 2);
   if (!f || !f.payload.length) return null;
   try {
@@ -529,6 +531,7 @@ export async function generateNativeImageAsset(
     timeoutMs = DEFAULT_IMAGE_GEN_TIMEOUT_MS,
     uploadImages = defaultUploadNativeImages,
     openTurn = defaultOpenDirectTurn,
+    onGenerationCommitted,
     now = Date.now,
   } = {},
 ) {
@@ -609,6 +612,9 @@ export async function generateNativeImageAsset(
         if (detailed.malformed) hadMalformedFrame = true;
         if (detailed.images.length > 0) {
           latestImages = detailed.images;
+          if (typeof onGenerationCommitted === 'function') {
+            try { onGenerationCommitted(); } catch {}
+          }
         }
       } else if (ev.type === 'end') {
         endEvent = ev;
@@ -673,6 +679,7 @@ export async function runNativeImageGeneration(
     uploadImages = defaultUploadNativeImages,
     openTurn = defaultOpenDirectTurn,
     downloadImage = downloadGeneratedImage,
+    onGenerationCommitted,
     now = Date.now,
   } = {},
 ) {
@@ -683,6 +690,7 @@ export async function runNativeImageGeneration(
     timeoutMs,
     uploadImages,
     openTurn,
+    onGenerationCommitted,
     now,
   });
 

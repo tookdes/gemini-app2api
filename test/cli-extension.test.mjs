@@ -458,6 +458,7 @@ test('CLI auth isolates owner from mcp-gemini-app: allows read-only reuse but re
   // CLI's own directory creates owner: 'gemini-app-cli' and logs out cleanly
   const cliHome = path.join(dir, 'cli-home');
   const cliEnv = { GEMINI_CLI_HOME: cliHome };
+  let cliTermsCalls = 0;
   const cliAuth = createCliAuthManager({
     env: cliEnv,
     startLoopbackLogin: async () => ({
@@ -470,6 +471,7 @@ test('CLI auth isolates owner from mcp-gemini-app: allows read-only reuse but re
       refreshToken: 'refresh-cli-1',
       expiresInSeconds: 3600,
     }),
+    acceptGoogleMainTerms: async () => { cliTermsCalls++; },
     fetchGoogleSubscription: async () => ({ payload: null }),
   });
 
@@ -477,8 +479,25 @@ test('CLI auth isolates owner from mcp-gemini-app: allows read-only reuse but re
     const cap = makeCapture();
     const code = await runGeminiCli(['login'], { env: cliEnv, authManager: cliAuth, stdout: cap.stdout, stderr: cap.stderr });
     assert.equal(code, 0);
+    assert.equal(cliTermsCalls, 1, 'default gemini-app login accepts native Gemini Terms after upfront disclosure');
+    assert.match(cap.err, /accepts native Gemini Terms of Service/i);
     const saved = JSON.parse(fs.readFileSync(path.join(cliHome, 'auth.json'), 'utf8'));
     assert.equal(saved.owner, CLI_AUTH_OWNER);
+  }
+
+  {
+    const cap = makeCapture();
+    const code = await runGeminiCli(['login', '--no-accept-terms'], { env: cliEnv, authManager: cliAuth, stdout: cap.stdout, stderr: cap.stderr });
+    assert.equal(code, 0);
+    assert.equal(cliTermsCalls, 1, '--no-accept-terms must skip acceptGoogleMainTerms');
+    assert.match(cap.err, /Native Gemini Terms of Service acceptance is disabled/i);
+  }
+
+  {
+    const cap = makeCapture();
+    const code = await runGeminiCli(['login', '--accept-terms', '--no-accept-terms'], { env: cliEnv, authManager: cliAuth, stdout: cap.stdout, stderr: cap.stderr });
+    assert.equal(code, 2);
+    assert.match(cap.err, /Cannot combine --accept-terms and --no-accept-terms/);
   }
 
   // MCP manager treats CLI-owned auth file as external read-only too
@@ -1707,4 +1726,107 @@ test('CLI image generates & edits images (default cwd, -o create-only, -o - raw 
     );
     assert.match(noPrompt.err, /prompt is required/i);
   }
+});
+
+test('CLI ask --pdf and standalone MCP ask_gemini documents load local PDFs safely, refuse symlinks, and guide binary -f to --pdf', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-pdf-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const validPdf = Buffer.from(
+    '%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n',
+    'latin1',
+  );
+  const pdfPath = path.join(dir, 'sample.pdf');
+  fs.writeFileSync(pdfPath, validPdf);
+  const symPath = path.join(dir, 'link.pdf');
+  fs.symlinkSync(pdfPath, symPath);
+
+  const uploaded = [];
+  const makeNativeFrame = (text) => {
+    const str = (n, value) => m(n, Buffer.from(value));
+    const inner = [
+      m(1, Buffer.concat([str(1, 'resp-pdf-1'), m(2, str(1, text))])),
+      v(9, 1),
+      str(30, 'Used 4 Neon High model'),
+      v(41, 3),
+      v(42, 2),
+    ];
+    return m(1003, m(1, Buffer.concat(inner)));
+  };
+  const authManager = {
+    getValidCredential: async () => ({
+      type: 'oauth',
+      refresh: 'r-pdf',
+      access: 'tok-pdf',
+      expires: Date.now() + 60_000,
+      accountEpoch: 1,
+      subscriptionTier: 'pro',
+      subscriptionRpc: 'GetUserStatus',
+    }),
+    status: () => ({ signedIn: true, subscriptionTier: 'pro', subscriptionRpc: 'GetUserStatus' }),
+  };
+  const handlers = createMcpToolHandlers({
+    authManager,
+    uploadImages: async (_tok, items) => {
+      uploaded.push(...items.map((i) => ({ mimeType: i.mimeType, bytes: i.data.length })));
+      return items.map((i, idx) => ({ blobId: `cli-pdf-blob-${idx}`, mimeType: i.mimeType }));
+    },
+    openTurn: (_tok, opts) => {
+      assert.equal(opts.images?.length, 1);
+      assert.equal(opts.images[0].mimeType, 'application/pdf');
+      return {
+        cancel() {},
+        events: (async function* () {
+          yield { type: 'frame', bytes: makeNativeFrame('PDF summary complete.') };
+          yield { type: 'end', httpStatus: 200, grpcStatus: 0 };
+        })(),
+      };
+    },
+  });
+
+  // 1. CLI `gemini-app ask --pdf sample.pdf` uploads application/pdf and succeeds
+  const cap = makeCapture();
+  const code = await runGeminiCli(['ask', '--no-stream', '--pdf', pdfPath, 'Summarize this PDF'], {
+    env: {},
+    cwd: dir,
+    stdin: makeStdin('', { isTTY: true }),
+    stdout: cap.stdout,
+    stderr: cap.stderr,
+    authManager,
+    toolHandlers: handlers,
+  });
+  assert.equal(code, 0, cap.err);
+  assert.match(cap.out, /PDF summary complete/);
+  assert.deepEqual(uploaded, [{ mimeType: 'application/pdf', bytes: validPdf.length }]);
+
+  // 2. Standalone MCP `ask_gemini` with symlink path refuses symlink
+  const symRes = await handlers.callTool('ask_gemini', {
+    prompt: 'Read symlinked PDF',
+    documents: [{ path: symPath }],
+  });
+  assert.equal(symRes.isError, true);
+  assert.match(symRes.content[0].text, /symlink|not found/i);
+
+  // 3. Passing a binary file with NUL bytes to `-f` guides user to `-i` / `--pdf`
+  const binPath = path.join(dir, 'binary.pdf');
+  fs.writeFileSync(binPath, Buffer.concat([validPdf, Buffer.from([0x00, 0x01])]));
+  const capBin = makeCapture();
+  const binCode = await runGeminiCli(['ask', '-f', binPath, 'Read'], {
+    env: {},
+    cwd: dir,
+    stdin: makeStdin('', { isTTY: true }),
+    stdout: capBin.stdout,
+    stderr: capBin.stderr,
+    authManager,
+    toolHandlers: handlers,
+  });
+  assert.equal(binCode, 1);
+  assert.match(capBin.err, /--pdf/);
+
+  // 4. Review P2-3: shared cumulative byteBudget rejects combined image+PDF preload early before reading oversized next file
+  const tightBudget = handlers.createAttachmentByteBudget(validPdf.length + 10);
+  await handlers.loadLocalOrInlineDocumentPartsAsync([{ path: pdfPath }], { byteBudget: tightBudget });
+  await assert.rejects(
+    () => handlers.loadLocalOrInlineDocumentPartsAsync([{ path: pdfPath }], { byteBudget: tightBudget }),
+    (err) => err?.code === 'IMAGES_TOO_LARGE' && err?.status === 413,
+  );
 });

@@ -182,10 +182,13 @@ test('OpenCode auth methods perform real loopback OAuth + scoped exchange for bo
   const hooks = await plugin({});
   assert.equal(hooks.auth.provider, 'gemini-app');
   assert.equal(hooks.auth.methods.length, 2);
+  assert.match(hooks.auth.methods[0].label, /accepts native Gemini Terms/i);
+  assert.match(hooks.auth.methods[1].label, /accepts native Gemini Terms/i);
 
   // 1. Auto localhost loopback method
   const autoFlow = await hooks.auth.methods[0].authorize();
   assert.equal(autoFlow.method, 'auto');
+  assert.match(autoFlow.instructions, /accept native Gemini Terms of Service/i);
   assert.match(autoFlow.url, /^https:\/\/accounts\.google\.com\//);
   const autoUrl = new URL(autoFlow.url);
   const autoRedirect = autoUrl.searchParams.get('redirect_uri');
@@ -202,6 +205,7 @@ test('OpenCode auth methods perform real loopback OAuth + scoped exchange for bo
   // 2. Remote copy-paste code method
   const codeFlow = await hooks.auth.methods[1].authorize();
   assert.equal(codeFlow.method, 'code');
+  assert.match(codeFlow.instructions, /accepts native Gemini Terms of Service/i);
   const codeUrl = new URL(codeFlow.url);
   const codeRedirect = codeUrl.searchParams.get('redirect_uri');
   const codeState = codeUrl.searchParams.get('state');
@@ -209,7 +213,29 @@ test('OpenCode auth methods perform real loopback OAuth + scoped exchange for bo
   assert.equal(codeResult.type, 'success');
   assert.equal(codeResult.refresh, 'oc-refresh-1');
   assert.match(codeResult.access, /^oc-scoped-/);
-  assert.equal(termsCalls, 0, 'OAuth login must not silently accept Gemini ToS without explicit opt-in');
+  assert.equal(termsCalls, 2, 'Default OAuth login accepts native Gemini ToS as disclosed in /connect');
+
+  // 3. Explicit opt-out via GEMINI_OPENCODE_ACCEPT_TERMS=0 skips acceptGoogleMainTerms
+  let optOutTermsCalls = 0;
+  const optOutPlugin = createGeminiAppOpenCodePlugin({
+    env: { GEMINI_OPENCODE_ACCEPT_TERMS: '0' },
+    startLoopbackLogin: (cfg, opts) => realStartLoopbackLogin(cfg, { ...opts, fetchImpl: syntheticFetch }),
+    refreshNativeCredential: (cfg, token, opts) => realRefreshNativeCredential(cfg, token, { ...opts, fetchImpl: syntheticFetch }),
+    acceptGoogleMainTerms: async () => { optOutTermsCalls++; },
+    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    identifyGoogleAccount: async () => ({ email: 'dev@example.invalid' }),
+  });
+  const optOutHooks = await optOutPlugin({});
+  assert.doesNotMatch(optOutHooks.auth.methods[0].label, /accepts native Gemini Terms/i);
+  const optOutFlow = await optOutHooks.auth.methods[1].authorize();
+  assert.match(optOutFlow.instructions, /GEMINI_OPENCODE_ACCEPT_TERMS=0/);
+  const optOutUrl = new URL(optOutFlow.url);
+  const optOutResult = await optOutFlow.callback(
+    `${optOutUrl.searchParams.get('redirect_uri')}?code=optout-code&state=${optOutUrl.searchParams.get('state')}`,
+  );
+  assert.equal(optOutResult.type, 'success');
+  assert.equal(optOutTermsCalls, 0, 'GEMINI_OPENCODE_ACCEPT_TERMS=0 must skip acceptGoogleMainTerms');
 });
 
 test('OpenCode auth.loader returns in-process fetch supporting SSE streaming, tool calls, JSON, usage, refresh, and errors', async () => {
@@ -781,12 +807,14 @@ test('OpenCode V2 plugin registers integration, structuredClone-safe provider, a
   assert.deepEqual(v2Models.map((m) => m.id), Object.keys(MODEL_SPECS));
 
   let seenTokens = [];
+  let v2TermsCalls = 0;
   const plugin = createGeminiAppOpenCodeV2Plugin({
     refreshNativeCredential: async (_cfg, refreshToken) => ({
       accessToken: `access-for-${refreshToken}`,
       refreshToken,
       expiresInSeconds: 3600,
     }),
+    acceptGoogleMainTerms: async () => { v2TermsCalls++; },
     fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
     decodeSubscription: () => ({ tier: 'pro' }),
     identifyGoogleAccount: async () => ({ email: 'v2-user@example.com' }),
@@ -827,13 +855,16 @@ test('OpenCode V2 plugin registers integration, structuredClone-safe provider, a
     assert.equal(methods.length, 1);
     assert.equal(methods[0].method.id, OPENCODE_V2_OAUTH_METHOD_ID);
     assert.equal(methods[0].method.type, 'oauth');
+    assert.match(methods[0].method.label, /accepts native Gemini Terms/i);
 
     // Verify OAuth authorize + remote submit + credential shape + label + refresh
     const authAttempt = await methods[0].authorize({});
     assert.equal(authAttempt.mode, 'auto');
+    assert.match(authAttempt.instructions, /accepts native Gemini Terms of Service/i);
     assert.match(authAttempt.url, /accounts\.google\.com/);
     await authAttempt.submit('http://127.0.0.1:43210/callback?code=v2-code&state=v2');
     const savedCred = await authAttempt.callback;
+    assert.equal(v2TermsCalls, 1, 'OpenCode V2 default OAuth login accepts native Gemini ToS');
     assert.equal(savedCred.type, 'oauth');
     assert.equal(savedCred.methodID, OPENCODE_V2_OAUTH_METHOD_ID);
     assert.equal(savedCred.refresh, 'v2-refresh-1');
@@ -965,12 +996,15 @@ test('OpenCode V2 plugin enforces free-tier model gating and reloads on credenti
 
 test('OpenCode V2: first-time Free OAuth login reloads models and secondary method.refresh does not clobber active tier', async () => {
   let detectedTier = 'free';
+  let freeTermsCalls = 0;
   const plugin = createGeminiAppOpenCodeV2Plugin({
+    env: { GEMINI_OPENCODE_ACCEPT_TERMS: '0' },
     refreshNativeCredential: async (_cfg, refreshToken) => ({
       accessToken: `access-${refreshToken}`,
       refreshToken,
       expiresInSeconds: 3600,
     }),
+    acceptGoogleMainTerms: async () => { freeTermsCalls++; },
     fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
     decodeSubscription: () => ({ tier: detectedTier }),
     identifyGoogleAccount: async () => ({ email: `${detectedTier}@example.com` }),
@@ -994,9 +1028,12 @@ test('OpenCode V2: first-time Free OAuth login reloads models and secondary meth
     // Initially signed out -> all models enabled until Free account connects
     assert.deepEqual(mock.evaluateEnabledModels(), Object.keys(MODEL_SPECS));
     const method = mock.oauthMethods.get(PROVIDER_ID)[0];
+    assert.doesNotMatch(method.method.label, /accepts native Gemini Terms/i);
     const attempt = await method.authorize({});
+    assert.match(attempt.instructions, /GEMINI_OPENCODE_ACCEPT_TERMS=0/);
     await attempt.submit('http://127.0.0.1:43210/callback?code=ok&state=free1');
     const savedFree = await attempt.callback;
+    assert.equal(freeTermsCalls, 0, 'OpenCode V2 GEMINI_OPENCODE_ACCEPT_TERMS=0 must skip acceptGoogleMainTerms');
     assert.equal(savedFree.metadata?.tier, 'free');
 
     // finalizeOAuthCredential must NOT pre-mutate activeTier; when OpenCode saves & emits switched, reload MUST fire
@@ -1571,7 +1608,8 @@ test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_R
     assert.equal(res.headers.get('x-should-retry'), 'false', `${label}: emits x-should-retry: false`);
     const body = await res.json();
     assert.equal(body.error.code, 'NATIVE_PRECONDITION_REQUIRED');
-    assert.match(body.error.message, /GEMINI_OPENCODE_ACCEPT_TERMS=1/);
+    assert.match(body.error.message, /run \/connect again/);
+    assert.match(body.error.message, /GEMINI_OPENCODE_ACCEPT_TERMS/);
     assert.match(body.error.message, /gemini-app\/gemini-auto/);
     if (grpcMessage) {
       assert.match(body.error.message, /upstream:/);
@@ -1619,4 +1657,43 @@ test('OpenCode surfaces sanitized upstream grpc-message on NATIVE_PRECONDITION_R
   assert.match(sseText, /NATIVE_PRECONDITION_REQUIRED/);
   assert.match(sseText, /Midstream precondition for \[email redacted\]/);
   assert.doesNotMatch(sseText, /alice@example\.com/);
+});
+
+test('OpenCode V2: cancelling login during scoped token exchange aborts before submitting Terms acceptance', async () => {
+  let resolveRefresh;
+  let termsCalls = 0;
+  let observedRefreshSignal = null;
+  const plugin = createGeminiAppOpenCodeV2Plugin({
+    startLoopbackLogin: async () => ({
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?state=abort-test',
+      done: Promise.resolve({ refreshToken: 'r-abort-1', expiresInSeconds: 3600 }),
+      close() {},
+    }),
+    refreshNativeCredential: async (_cfg, _refresh, opts) => {
+      observedRefreshSignal = opts?.signal ?? null;
+      return await new Promise((resolve) => { resolveRefresh = resolve; });
+    },
+    acceptGoogleMainTerms: async () => { termsCalls++; },
+    fetchGoogleUsageInfo: async () => ({ payload: Buffer.alloc(0) }),
+    decodeSubscription: () => ({ tier: 'pro' }),
+    identifyGoogleAccount: async () => ({ email: 'abort@example.com' }),
+  });
+
+  const mock = createMockOpenCodeV2Context();
+  const cleanup = await plugin.setup(mock.ctx);
+  try {
+    const method = mock.oauthMethods.get(PROVIDER_ID)[0];
+    const abortCtrl = new AbortController();
+    const attempt = await method.authorize({ signal: abortCtrl.signal });
+    while (!resolveRefresh) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.ok(observedRefreshSignal instanceof AbortSignal, 'refreshNativeCredential must receive loginSignal');
+    abortCtrl.abort(new Error('user cancelled login'));
+    resolveRefresh({ accessToken: 'late-access-token', refreshToken: 'r-abort-1', expiresInSeconds: 3600 });
+    await assert.rejects(attempt.callback, /user cancelled login/);
+    assert.equal(termsCalls, 0, 'cancelled V2 login must not submit native Gemini Terms acceptance');
+  } finally {
+    await cleanup();
+  }
 });

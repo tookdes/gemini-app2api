@@ -75,16 +75,19 @@ test('subscription request uses GetUserStatus with RequestMetadata advertising E
   assert.equal(val, 529);
 });
 
-function transport(emit) {
+function transport(emit, expectedUa = 'node') {
   const state = { connects: 0, requests: 0, cancelled: 0 };
   const request = new EventEmitter(); request.rstCode = 0; request.close = () => state.cancelled++;
   request.end = bytes => { assert.deepEqual(bytes, frameGrpcMessage(buildSubscriptionRequest())); queueMicrotask(() => emit(request)); };
   const client = new EventEmitter(); client.destroy = () => {}; client.close = () => client.emit('close');
-  client.request = headers => { state.requests++; assert.equal(headers[':method'], 'POST'); assert.equal(headers[':path'], SUBSCRIPTION_RPC); assert.equal(headers.authorization, 'Bearer synthetic-token'); assert.equal(headers['user-agent'], 'gemini-app2api/1.0'); return request; };
+  client.request = headers => { state.requests++; assert.equal(headers[':method'], 'POST'); assert.equal(headers[':path'], SUBSCRIPTION_RPC); assert.equal(headers.authorization, 'Bearer synthetic-token'); assert.equal(headers['user-agent'], expectedUa); return request; };
   return { state, connect: origin => { state.connects++; assert.equal(origin, SUBSCRIPTION_ORIGIN); return client; } };
 }
 
-test('read-only status transport requires one complete HTTP200/gRPC0 unary payload', async () => {
+test('read-only status transport requires one complete HTTP200/gRPC0 unary payload', async (ctx) => {
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  delete process.env.GEMINI_USER_AGENT;
+  ctx.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
   const t = transport(r => { r.emit('response', { ':status': 200 }); r.emit('data', frameGrpcMessage(snapshot())); r.emit('trailers', { 'grpc-status': '0' }); r.emit('end'); });
   const result = await fetchGoogleSubscription('synthetic-token', { connect: t.connect });
   assert.equal(decodeSubscription(result.payload).tier, 'pro'); assert.equal(t.state.requests, 1);

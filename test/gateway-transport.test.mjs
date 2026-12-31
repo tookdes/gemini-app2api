@@ -21,6 +21,7 @@ import {
 } from "../src/gateway/native-transport.mjs";
 import {
   resolveOutboundProxy,
+  resolveOutboundUserAgent,
   createConnectTunnel,
   fetchWithProxy,
 } from "../src/gateway/outbound-proxy.mjs";
@@ -48,12 +49,15 @@ async function serverFor(t, handler) {
   return () => http2.connect(`http://127.0.0.1:${server.address().port}`);
 }
 test("product transport sends exactly three native frames and half-closes prompt-only input", async (t) => {
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  delete process.env.GEMINI_USER_AGENT;
+  t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
   let frames,
     ended = false;
   const connect = await serverFor(t, (stream, headers) => {
     assert.equal(headers[":path"], "/assistant.mobile.robin.RobinService/ProcessQuery");
     assert.equal(headers["grpc-timeout"], "180000m");
-    assert.equal(headers["user-agent"], "gemini-app2api/1.0");
+    assert.equal(headers["user-agent"], "node");
     assert.equal(headers["x-client-pctx"], undefined);
     const reader = new GrpcMessageReader();
     frames = [];
@@ -102,7 +106,7 @@ test("product transport sends exactly three native frames and half-closes prompt
   assert.deepEqual(field(template, 13), metadata, "outer and generate metadata must match");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, "1.135.1.1291");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, NATIVE_VERSION);
-  assert.equal(GATEWAY_USER_AGENT, "gemini-app2api/1.0");
+  assert.equal(GATEWAY_USER_AGENT, "node");
   assert.equal(field(field(metadata, 3), 1).toString(), NATIVE_COMPATIBILITY_VERSION);
   assert.equal(number(field(metadata, 4)), 21);
   assert.match(field(metadata, 23).toString(), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -1142,4 +1146,51 @@ test("createConnectTunnel validates https:// proxy TLS against proxy host (DNS +
     }),
     { code: "ERR_TLS_CERT_ALTNAME_INVALID" },
   );
+});
+
+test("resolveOutboundUserAgent defaults to 'node', validates GEMINI_USER_AGENT, and propagates through openDirectTurn + fetchWithProxy (#37)", async (t) => {
+  assert.equal(resolveOutboundUserAgent({}), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "" }), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "   " }), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "  custom-client/2.1  " }), "custom-client/2.1");
+  // Reject header injection / control chars / non-ASCII / >256 bytes and fall back safely
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "bad\r\nX-Injected: 1" }), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "bad\nline" }), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "bad\x00nul" }), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "非ASCII/1.0" }), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "a".repeat(257) }), "node");
+  assert.equal(resolveOutboundUserAgent({ GEMINI_USER_AGENT: "a".repeat(256) }), "a".repeat(256));
+
+  // Direct fetchWithProxy injects default 'node' or GEMINI_USER_AGENT when caller omits user-agent
+  const seenFetchHeaders = [];
+  const mockFetch = async (_url, init) => {
+    seenFetchHeaders.push(init.headers);
+    return new Response("ok", { status: 200 });
+  };
+  await fetchWithProxy("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } }, { env: {}, fetchImpl: mockFetch });
+  await fetchWithProxy("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" } }, { env: { GEMINI_USER_AGENT: "ops-agent/3.0" }, fetchImpl: mockFetch });
+  await fetchWithProxy("https://oauth2.googleapis.com/token", { method: "GET", headers: { "User-Agent": "explicit/9.9" } }, { env: { GEMINI_USER_AGENT: "ops-agent/3.0" }, fetchImpl: mockFetch });
+  assert.equal(seenFetchHeaders[0]["user-agent"], "node");
+  assert.equal(seenFetchHeaders[1]["user-agent"], "ops-agent/3.0");
+  assert.equal(seenFetchHeaders[2]["User-Agent"], "explicit/9.9");
+  assert.equal(seenFetchHeaders[2]["user-agent"], undefined);
+
+  // End-to-end openDirectTurn propagates GEMINI_USER_AGENT override to HTTP/2 headers
+  const prevUa = process.env.GEMINI_USER_AGENT;
+  process.env.GEMINI_USER_AGENT = "ops-h2/4.2";
+  t.after(() => { if (prevUa === undefined) delete process.env.GEMINI_USER_AGENT; else process.env.GEMINI_USER_AGENT = prevUa; });
+  let seenH2Ua = null;
+  const connect = await serverFor(t, (stream, headers) => {
+    seenH2Ua = headers["user-agent"];
+    stream.on("data", () => {});
+    stream.on("end", () => {
+      stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+      stream.on("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+      stream.end(frameGrpcMessage(m(1003, m(1, Buffer.concat([v(9, 1), v(41, 1)])))));
+    });
+  });
+  const turn = openDirectTurn("synthetic-token", { messages: [{ role: "user", content: "hi" }], modeCategory: 1, thinkingLevel: 1 }, { connect });
+  for await (const ev of turn.events) { if (ev.type === "end") break; }
+  turn.cancel();
+  assert.equal(seenH2Ua, "ops-h2/4.2");
 });

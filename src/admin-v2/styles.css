@@ -379,14 +379,15 @@ svg.spark { width: 76px; height: 24px; display: block; }
   color: #7dd3fc;
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: 8px;
   border: 1px solid rgb(255 255 255 / 14%);
   flex-shrink: 0;
   box-shadow: 0 1px 0 inset rgb(255 255 255 / 14%), 0 2px 8px rgb(0 0 0 / 32%);
 }
 .brand-mark svg { width: 16px; height: 16px; }
+.brand-mark img { width: 24px; height: 24px; object-fit: contain; display: block; }
 .brand {
   display: flex;
   gap: 9px;

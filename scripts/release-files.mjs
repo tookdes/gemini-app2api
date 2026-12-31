@@ -51,8 +51,10 @@ const fixed = [
   "src/admin-v2/index.html",
   "src/admin-v2/app.js",
   "src/admin-v2/styles.css",
+  "src/admin-v2/logo.png",
   "native-wire/protobuf.mjs",
   "native-wire/robin-current.mjs",
+  "native-wire/robin-video.mjs",
   "native-wire/consumer-tool-codec.mjs",
   "native-wire/oauth-loopback.mjs",
   "native-wire/test/native-provider.test.mjs",
@@ -406,7 +408,7 @@ export function checkDockerRuntime({
       }
     }
   }
-  for (const name of ["bin/gemini-gateway", "src/gateway-server.mjs", "src/admin-v2/index.html", "src/admin-v2/app.js", "src/admin-v2/styles.css"])
+  for (const name of ["bin/gemini-gateway", "src/gateway-server.mjs", "src/admin-v2/index.html", "src/admin-v2/app.js", "src/admin-v2/styles.css", "src/admin-v2/logo.png"])
     assert(copied.has(name), "Missing Docker runtime asset: " + name);
   for (const [name, origin] of copied) {
     if (!/\.m?js$/.test(name) && name !== "bin/gemini-gateway") continue;

@@ -330,9 +330,7 @@ function expireSession() {
 }
 function brandMark() {
   return el('span', { class: 'brand-mark', 'aria-hidden': true },
-    svg('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.75, 'stroke-linejoin': 'round', 'aria-hidden': true },
-      svg('path', { d: 'M12 3.5L19.5 7.75V16.25L12 20.5L4.5 16.25V7.75L12 3.5Z' }),
-      svg('path', { d: 'M12 8.2L15.6 10.3V14.5L12 16.6L8.4 14.5V10.3L12 8.2Z', fill: 'currentColor', stroke: 'none' })));
+    el('img', { src: './logo.png', alt: '', width: 24, height: 24 }));
 }
 function versionTag() {
   const raw = String(S.overview?.version || '').trim();

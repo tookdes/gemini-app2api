@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ShawTim/gemini-app2api/main/extensions/antigravity/assets/logo.png" alt="opencode-gemini-app" width="112" />
+</p>
+
 # opencode-gemini-app
 
 [![npm](https://img.shields.io/npm/v/opencode-gemini-app?logo=npm&label=opencode-gemini-app)](https://www.npmjs.com/package/opencode-gemini-app)
@@ -65,11 +69,11 @@ The package automatically exposes OpenCode V2's server plugin on `./server` and 
 
 ## Troubleshooting & Terms of Service (`NATIVE_PRECONDITION_REQUIRED`)
 
-- **Native Gemini Terms of Service**: Even if the web app (`https://gemini.google.com/`) works in your browser, Google's native Robin endpoint can require accepting the native main-service terms separately. Sign-in does **not** auto-accept Terms of Service by default. To opt in, start OpenCode with `GEMINI_OPENCODE_ACCEPT_TERMS=1` **before** running `/connect`:
+- **Native Gemini Terms of Service**: Even if the web app (`https://gemini.google.com/`) works in your browser, Google's native Robin endpoint can require accepting the native main-service terms separately. Running `/connect` accepts native Gemini Terms of Service automatically on completion (disclosed in the `/connect` label and instructions, matching `pi-gemini-app` and `openclaw-gemini-app`). If you prefer sign-in only without accepting terms, start OpenCode with `GEMINI_OPENCODE_ACCEPT_TERMS=0` before running `/connect`:
   ```sh
-  GEMINI_OPENCODE_ACCEPT_TERMS=1 opencode
+  GEMINI_OPENCODE_ACCEPT_TERMS=0 opencode
   ```
-  Setting the variable only on a later `opencode run` does not trigger acceptance—you must reconnect via `/connect`.
+  If an already-connected account still hits a terms error, run `/connect` again (or accept terms once in the official Gemini mobile app).
 - **Mode / tier checks**: If an explicit model (`gemini-neon`, `gemini-hydrogen`, `gemini-flash-lite`) fails with `NATIVE_PRECONDITION_REQUIRED`, try `gemini-app/gemini-auto` to distinguish an explicit-mode/subscription restriction from an account-wide precondition. The error response includes Google's sanitized `grpc-message` (when supplied).
 
 ## Disclaimer & License

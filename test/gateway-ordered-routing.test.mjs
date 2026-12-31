@@ -621,3 +621,14 @@ test("strict generation 429: usage lookup is bounded by the turn deadline and pr
   assert.equal(f.app.accounts.quotaPending.size, 0);
   assert.equal((await pool.run(req, chosen)).accountId, A);
 });
+
+test("strict order honors the media route's explicit free-tier exclusion without changing ordinary order", async t => {
+  const { pool, accounts } = poolFor(t);
+  const official = nativeTier => ({ source: "official", provider: "google-robin", rpc: "GetUserStatus", status: "ok", nativeTier });
+  accounts.find(a => a.id === A).subscription = official(1);
+  accounts.find(a => a.id === B).subscription = official(2);
+  const mediaReq = { ...req, model: "gemini-hydrogen" };
+  assert.equal((await pool.run(mediaReq, chosen)).accountId, A);
+  assert.equal((await pool.run({ ...mediaReq, excludeConfirmedFree: true }, chosen)).accountId, B);
+  await assert.rejects(pool.run({ ...mediaReq, excludeConfirmedFree: true, preferredAccountId: A }, chosen), { code: "SESSION_ACCOUNT_UNAVAILABLE" });
+});

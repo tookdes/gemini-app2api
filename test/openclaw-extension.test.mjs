@@ -203,6 +203,7 @@ test('OAuth login supports local browser flow, remote VPS callback flow, scoped 
   assert.equal(openUrls.length, 1);
   assert.equal(openUrls[0], 'https://accounts.google.com/o/oauth2/auth?state=synthetic');
   assert.match(notes[0], /https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?state=synthetic/);
+  assert.match(notes[0], /accepts native Gemini Terms of Service/i);
   assert.equal(notes[0].includes('undefined'), false);
   assert.equal(localRes.profiles[0].profileId, 'gemini-app:dev@example.com');
   assert.equal(localRes.profiles[0].credential.type, 'oauth');

@@ -1,7 +1,7 @@
 {
   "name": "gemini-app-cli",
-  "version": "0.1.10",
-  "description": "Zero-dependency non-interactive Google Gemini CLI (ask, search, quota, models) with JSON Schema structured outputs and an opt-in sandboxed read-only workspace harness (read, grep, find, ls) over native HTTP/2.",
+  "version": "0.1.11",
+  "description": "Zero-dependency non-interactive Google Gemini CLI (ask, search, image, quota, models) with JSON Schema structured outputs and an opt-in sandboxed read-only workspace harness (read, grep, find, ls) over native HTTP/2.",
   "license": "MIT",
   "author": "shawtim",
   "homepage": "https://github.com/ShawTim/gemini-app2api/blob/main/extensions/cli/README.md",

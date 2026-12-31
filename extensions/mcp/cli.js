@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createMcpAuthManager } from './auth.js';
+import { createMcpFeatureSettingsStore, normalizeSettingsProfile } from './settings.js';
 import { createMcpToolHandlers, parseMcpNativeYoutubeEnv } from './tools.js';
 import { createMcpServer, MCP_SERVER_VERSION } from './server.js';
 import { SUBSCRIPTION_LABELS } from '../pi/provider.js';
@@ -10,7 +11,7 @@ const HELP_TEXT = `mcp-gemini-app v${MCP_SERVER_VERSION}
 Zero-dependency native Google Gemini HTTP/2 MCP server (stdio)
 
 Usage:
-  mcp-gemini-app [serve] [--enable-youtube]  Start the MCP server over stdio (default)
+  mcp-gemini-app [serve] [--enable-youtube] [--profile <name>]  Start the MCP server over stdio (default)
   mcp-gemini-app login           Sign in to Google Gemini via localhost OAuth
   mcp-gemini-app login --remote  Headless/VPS sign-in (paste localhost redirect URL)
   mcp-gemini-app login --accept-terms  Explicitly submit Gemini main-service terms acceptance during login
@@ -57,7 +58,8 @@ export async function runMcpCli(
     const acceptTerms = args.includes('--accept-terms');
     const result = await auth.login({ remote, acceptTerms, input: stdin, output: stderr });
     const tierLabel = SUBSCRIPTION_LABELS[result.subscriptionTier] || result.subscriptionTier || 'Unknown';
-    stdout.write(`Signed in to Google Gemini (tier: ${tierLabel}). Credentials saved to ${result.authPath}\n`);
+    const who = result.accountEmail ? ` as ${result.accountEmail}` : '';
+    stdout.write(`Signed in to Google Gemini${who} (tier: ${tierLabel}). Credentials saved to ${result.authPath}\n`);
     return 0;
   }
 
@@ -86,10 +88,30 @@ export async function runMcpCli(
   }
 
   if (command === 'serve') {
-    const enableYoutubeFlag = args.includes('--enable-youtube');
-    const unknownFlags = args.filter((a) => a !== '--enable-youtube');
-    if (unknownFlags.length) {
-      stderr.write(`Unknown option for serve: ${unknownFlags[0]}\nRun \`mcp-gemini-app --help\` for usage.\n`);
+    let enableYoutubeFlag = false;
+    let rawProfile = env.GEMINI_MCP_PROFILE;
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--enable-youtube') {
+        enableYoutubeFlag = true;
+      } else if (arg === '--profile') {
+        if (i + 1 >= args.length || !args[i + 1] || args[i + 1].startsWith('-')) {
+          stderr.write('Missing value for --profile\nRun `mcp-gemini-app --help` for usage.\n');
+          return 2;
+        }
+        rawProfile = args[++i];
+      } else if (arg.startsWith('--profile=')) {
+        rawProfile = arg.slice('--profile='.length);
+      } else {
+        stderr.write(`Unknown option for serve: ${arg}\nRun \`mcp-gemini-app --help\` for usage.\n`);
+        return 2;
+      }
+    }
+    let profile;
+    try {
+      profile = normalizeSettingsProfile(rawProfile);
+    } catch (err) {
+      stderr.write(`${err.message}\n`);
       return 2;
     }
     let enableYoutubeEnv = false;
@@ -100,7 +122,14 @@ export async function runMcpCli(
       return 2;
     }
     const enableYoutube = enableYoutubeFlag || enableYoutubeEnv;
-    const handlers = toolHandlers ?? createMcpToolHandlers({ authManager: auth, enableYoutube });
+    const featureSettings = toolHandlers
+      ? undefined
+      : createMcpFeatureSettingsStore({ profile, youtubeDefault: enableYoutube, env });
+    const handlers = toolHandlers ?? createMcpToolHandlers({
+      authManager: auth,
+      enableYoutube,
+      featureSettings,
+    });
     const server = createMcpServer({ toolHandlers: handlers });
     const runner = server.startStdio({ input: stdin, output: stdout });
     const onSignal = () => runner.stop();

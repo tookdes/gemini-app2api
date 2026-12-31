@@ -53,4 +53,5 @@ oauth-tokens*.json
 # Local private notes
 docs/internal/
 AGENTS.md
+!extensions/antigravity/rules/AGENTS.md
 GEMINI.md

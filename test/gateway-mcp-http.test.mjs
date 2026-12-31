@@ -121,7 +121,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.deepEqual(pingBody.result, {});
 
   const listBody = await (await f.api('/mcp', { method: 'POST', body: { jsonrpc: '2.0', id: 3, method: 'tools/list' } })).json();
-  assert.deepEqual(listBody.result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_quota']);
+  assert.deepEqual(listBody.result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota']);
   // HTTP /mcp must NOT advertise local filesystem path on images schema
   const askSchema = listBody.result.tools.find((x) => x.name === 'ask_gemini').inputSchema;
   assert.equal(Object.hasOwn(askSchema.properties.images.items.properties, 'path'), false);
@@ -258,7 +258,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.equal(bridgeLines.length, 3);
   assert.equal(bridgeLines.find((x) => x.id === 10).result.serverInfo.name, 'gemini-app2api');
   assert.deepEqual(bridgeLines.find((x) => x.id === 11).result, {});
-  assert.deepEqual(bridgeLines.find((x) => x.id === 12).result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_quota']);
+  assert.deepEqual(bridgeLines.find((x) => x.id === 12).result.tools.map((x) => x.name), ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota']);
 
   // 8. maxPromptBytes is enforced on POST /mcp ask_gemini
   f.store.updateSettings({ maxPromptBytes: 64 });
@@ -322,6 +322,18 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
     body: { jsonrpc: '2.0', id: 102, method: 'tools/call', params: { name: 'gemini_quota', arguments: {} } },
   })).json();
   assert.match(rowQuotaBody.result.content[0].text, /1 account\(s\) recorded/);
+
+  // 13. Gateway POST /mcp preserves -32601 Method not found for resources/list and resources/read (standalone UI stays isolated)
+  const gwResList = await (await f.api('/mcp', {
+    method: 'POST',
+    body: { jsonrpc: '2.0', id: 103, method: 'resources/list' },
+  })).json();
+  assert.equal(gwResList.error.code, -32601);
+  const gwResRead = await (await f.api('/mcp', {
+    method: 'POST',
+    body: { jsonrpc: '2.0', id: 104, method: 'resources/read', params: { uri: 'ui://gemini-app/account.html' } },
+  })).json();
+  assert.equal(gwResRead.error.code, -32601);
   assert.doesNotMatch(rowQuotaBody.result.content[0].text, /none recorded yet/);
 
   // 13. bin/gemini-gateway mcp bridge translates notifications/cancelled into HTTP abort cancelling upstream work

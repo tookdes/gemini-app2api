@@ -1,6 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { MODEL_SPECS, canonicalModel, isNativeYoutubeModeAllowed, extractPublicYouTubeVideoId } from '../openai-contract.mjs';
 import { decodeImageDataUrl } from '../image-input.mjs';
+import {
+  IMAGE_GEN_ASPECT_RATIOS,
+  MAX_IMAGE_GEN_REFERENCE_IMAGES,
+  normalizeImageGenerationRequest,
+} from './native-image-generation.mjs';
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
   '2025-11-25',
@@ -21,7 +26,7 @@ export const MCP_THINKING_LEVEL_MAP = Object.freeze({
   xhigh: 2,
 });
 
-export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models = Object.keys(MODEL_SPECS), includeYoutube = false } = {}) {
+export function buildMcpToolDefinitions({ allowLocalImagePaths = false, allowOutputPath = false, models = Object.keys(MODEL_SPECS), includeYoutube = false } = {}) {
   const imageItemProperties = {
     url: {
       type: 'string',
@@ -144,6 +149,48 @@ export function buildMcpToolDefinitions({ allowLocalImagePaths = false, models =
           },
         ]
       : []),
+    {
+      name: 'gemini_generate_image',
+      description:
+        'Generate or edit a high-resolution image using Gemini App native Nano Banana (Imagen) with temporaryChat: true (leaves no conversation history). Supports optional reference images for editing and aspect ratios.',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['prompt'],
+        properties: {
+          prompt: {
+            type: 'string',
+            description: 'Description of the image to generate, or editing instructions when reference `images` are provided.',
+          },
+          aspect_ratio: {
+            type: 'string',
+            enum: [...IMAGE_GEN_ASPECT_RATIOS],
+            description: 'Optional output aspect ratio (e.g. "1:1", "16:9", "9:16", "4:3", "3:4").',
+          },
+          images: {
+            type: 'array',
+            maxItems: MAX_IMAGE_GEN_REFERENCE_IMAGES,
+            description: allowLocalImagePaths
+              ? `Optional reference images (up to ${MAX_IMAGE_GEN_REFERENCE_IMAGES} PNG/JPEG/WebP/GIF files or data:image/... URLs) for image editing or style reference.`
+              : `Optional reference images (up to ${MAX_IMAGE_GEN_REFERENCE_IMAGES} inline PNG/JPEG/WebP/GIF data:image/... URLs) for image editing or style reference.`,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: imageItemProperties,
+            },
+          },
+          ...(allowOutputPath
+            ? {
+                output_path: {
+                  type: 'string',
+                  description:
+                    'Optional local file path where the generated image should be saved (defaults to a temporary file in the system temp directory).',
+                },
+              }
+            : {}),
+        },
+      },
+    },
     {
       name: 'gemini_quota',
       description:
@@ -294,6 +341,69 @@ export function normalizeGeminiYoutubeArgs(args) {
   };
 }
 
+export function normalizeGeminiGenerateImageArgs(
+  args,
+  {
+    allowOutputPath = false,
+    allowAutoModel = false,
+    maxPromptBytes,
+    maxReferenceImages = MAX_IMAGE_GEN_REFERENCE_IMAGES,
+    defaultModel = 'nano-banana',
+    loadReferenceImages,
+  } = {},
+) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw Object.assign(new Error('Invalid arguments object'), { code: 'INVALID_ARGUMENTS' });
+  }
+  const outputPath = args.output_path === undefined || args.output_path === null
+    ? null
+    : typeof args.output_path === 'string' && args.output_path.trim()
+      ? args.output_path.trim()
+      : (() => {
+          throw Object.assign(new Error('`output_path` must be a non-empty string'), { code: 'INVALID_ARGUMENTS' });
+        })();
+  if (outputPath && !allowOutputPath) {
+    throw Object.assign(
+      new Error('`output_path` is only supported in local stdio MCP mode, not on HTTP /mcp.'),
+      { code: 'OUTPUT_PATH_DISABLED' },
+    );
+  }
+  const effectiveMaxRefs =
+    Number.isSafeInteger(maxReferenceImages) && maxReferenceImages > 0
+      ? Math.min(maxReferenceImages, MAX_IMAGE_GEN_REFERENCE_IMAGES)
+      : MAX_IMAGE_GEN_REFERENCE_IMAGES;
+  let rawImages;
+  if (args.images !== undefined) {
+    if (!Array.isArray(args.images)) {
+      throw Object.assign(new Error('`images` must be an array'), { code: 'INVALID_ARGUMENTS' });
+    }
+    if (args.images.length > effectiveMaxRefs) {
+      throw Object.assign(
+        new Error(`Too many reference images (max ${effectiveMaxRefs})`),
+        { code: 'IMAGE_COUNT_EXCEEDED' },
+      );
+    }
+    rawImages = loadReferenceImages
+      ? loadReferenceImages(args.images)
+      : loadInlineOnlyImageParts(args.images).map((part) => part.image_url.url);
+  }
+  const normalized = normalizeImageGenerationRequest(
+    {
+      prompt: args.prompt,
+      model: defaultModel,
+      ...(args.aspect_ratio !== undefined ? { aspect_ratio: args.aspect_ratio } : {}),
+      ...(rawImages !== undefined ? { images: rawImages } : {}),
+    },
+    {
+      maxReferenceImages: effectiveMaxRefs,
+      defaultModel,
+      allowAutoModel,
+      ...(maxPromptBytes !== undefined ? { maxPromptBytes } : {}),
+    },
+  );
+  return { ...normalized, outputPath };
+}
+
 export function loadInlineOnlyImageParts(images) {
   if (images === undefined) return [];
   if (!Array.isArray(images)) {
@@ -333,11 +443,41 @@ export function jsonRpcError(id, code, message) {
 }
 
 export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', version = '1.0.0' } = {}) {
-  if (!toolHandlers || typeof toolHandlers.callTool !== 'function' || !Array.isArray(toolHandlers.tools)) {
-    throw new TypeError('toolHandlers with tools[] and callTool() is required');
+  const hasDynamicTools = typeof toolHandlers?.getTools === 'function';
+  if (
+    !toolHandlers ||
+    typeof toolHandlers.callTool !== 'function' ||
+    (!hasDynamicTools && !Array.isArray(toolHandlers.tools))
+  ) {
+    throw new TypeError('toolHandlers with tools[] (or getTools()) and callTool() is required');
   }
 
+  const resolveTools = () => {
+    const raw = hasDynamicTools ? toolHandlers.getTools() : toolHandlers.tools;
+    return Array.isArray(raw) ? raw : [];
+  };
+  const supportsToolsListChanged = typeof toolHandlers?.onToolsChanged === 'function';
+
   const inflight = new Map();
+  let clientSupportsMcpApps = false;
+
+  function detectMcpAppsCapability(params) {
+    const caps = params?.capabilities;
+    if (!caps || typeof caps !== 'object') return false;
+    const ext = caps.extensions && typeof caps.extensions === 'object' ? caps.extensions : null;
+    const exp = caps.experimental && typeof caps.experimental === 'object' ? caps.experimental : null;
+    return Boolean(
+      (ext && Object.hasOwn(ext, 'io.modelcontextprotocol/ui') && ext['io.modelcontextprotocol/ui']) ||
+      (exp && Object.hasOwn(exp, 'io.modelcontextprotocol/ui') && exp['io.modelcontextprotocol/ui']) ||
+      (ext && Object.hasOwn(ext, 'com.google.antigravity/ui') && ext['com.google.antigravity/ui']) ||
+      (exp && Object.hasOwn(exp, 'com.google.antigravity/ui') && exp['com.google.antigravity/ui']),
+    );
+  }
+
+  function isAppOnlyTool(tool) {
+    const vis = tool?._meta?.ui?.visibility;
+    return Array.isArray(vis) && vis.length > 0 && !vis.includes('model') && vis.includes('app');
+  }
 
   async function handleMessage(message, { signal: outerSignal } = {}) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) {
@@ -363,24 +503,59 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
     }
     if (!hasId) return null;
 
+    const hasResources =
+      Array.isArray(toolHandlers?.resources) &&
+      toolHandlers.resources.length > 0 &&
+      typeof toolHandlers?.readResource === 'function';
+
     if (method === 'initialize') {
       const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion.trim() : '';
       const protocolVersion = SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(requested)
         ? requested
         : DEFAULT_MCP_PROTOCOL_VERSION;
+      clientSupportsMcpApps = detectMcpAppsCapability(params);
       return jsonRpcResult(id, {
         protocolVersion,
-        capabilities: { tools: {} },
+        capabilities: {
+          tools: supportsToolsListChanged ? { listChanged: true } : {},
+          ...(hasResources ? { resources: {} } : {}),
+        },
         serverInfo: { name, version },
       });
     }
 
     if (method === 'ping') return jsonRpcResult(id, {});
-    if (method === 'tools/list') return jsonRpcResult(id, { tools: toolHandlers.tools });
+    if (method === 'tools/list') {
+      const list = resolveTools().filter((tool) => clientSupportsMcpApps || !isAppOnlyTool(tool));
+      return jsonRpcResult(id, { tools: list });
+    }
+
+    if (hasResources && method === 'resources/list') {
+      return jsonRpcResult(id, { resources: toolHandlers.resources });
+    }
+
+    if (hasResources && method === 'resources/read') {
+      const uri = typeof params?.uri === 'string' ? params.uri : '';
+      if (!uri) return jsonRpcError(id, -32602, 'Invalid params: resource `uri` is required');
+      try {
+        const result = await toolHandlers.readResource(uri);
+        if (!result) return jsonRpcError(id, -32002, `Resource not found: ${uri}`);
+        return jsonRpcResult(id, result);
+      } catch (err) {
+        return jsonRpcError(id, -32002, err?.message || `Resource not found: ${uri}`);
+      }
+    }
 
     if (method === 'tools/call') {
       const toolName = typeof params?.name === 'string' ? params.name : '';
       if (!toolName) return jsonRpcError(id, -32602, 'Invalid params: tool `name` is required');
+      const toolDef = resolveTools().find((t) => t.name === toolName) ?? null;
+      if (toolDef && isAppOnlyTool(toolDef) && !clientSupportsMcpApps) {
+        return jsonRpcResult(id, {
+          isError: true,
+          content: [{ type: 'text', text: `Tool \`${toolName}\` is only available from an interactive MCP App UI.` }],
+        });
+      }
       const toolArgs = params?.arguments === undefined ? {} : params.arguments;
       if (!toolArgs || typeof toolArgs !== 'object' || Array.isArray(toolArgs)) {
         return jsonRpcError(id, -32602, 'Invalid params: `arguments` must be an object');
@@ -393,7 +568,10 @@ export function createMcpDispatcher({ toolHandlers, name = 'gemini-app2api', ver
       }
       inflight.set(id, controller);
       try {
-        const result = await toolHandlers.callTool(toolName, toolArgs, { signal: controller.signal });
+        const result = await toolHandlers.callTool(toolName, toolArgs, {
+          signal: controller.signal,
+          clientSupportsMcpApps,
+        });
         if (controller.signal.aborted) return null;
         return jsonRpcResult(id, result);
       } catch (err) {

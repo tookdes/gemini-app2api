@@ -73,6 +73,7 @@ export const productTests = Object.freeze([
   'test/gateway-transport.test.mjs',
   'test/gateway-win32-compat.test.mjs',
   'test/gateway-web-agent.test.mjs',
+  'test/native-image-generation.test.mjs',
   'test/openai-contract.test.mjs',
   'test/admin-v2-static.test.mjs',
   'native-wire/test/native-provider.test.mjs',

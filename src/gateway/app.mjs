@@ -38,10 +38,19 @@ import {
   normalizeAskGeminiArgs,
   normalizeGeminiSearchArgs,
   normalizeGeminiYoutubeArgs,
+  normalizeGeminiGenerateImageArgs,
   formatMcpCitationsMarkdown,
   formatGatewayPoolQuotaSummary,
   jsonRpcError,
 } from './mcp-core.mjs';
+import {
+  normalizeImageGenerationRequest,
+  runNativeImageGeneration,
+  downloadGeneratedImage as defaultDownloadGeneratedImage,
+  MAX_IMAGE_GEN_PROMPT_BYTES,
+  MAX_IMAGE_GEN_REFERENCE_IMAGES,
+  MAX_HTTP_MCP_INLINE_IMAGE_BYTES,
+} from './native-image-generation.mjs';
 const uiRoot = new URL("../admin-v2/", import.meta.url);
 function readPackageVersion() {
   try {
@@ -240,7 +249,7 @@ export function errorPayload(error) {
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason === 'hallucinated_caller_result' ? `${code}: upstream emitted a synthetic caller tool result marker. No tool call was released.`
         : code === 'MALFORMED_TOOL_CALL' && toolProtocolReason ? `${code}: invalid ${toolProtocolReason} layout. No tool call was released.`
         : code === 'UNSUPPORTED_PARAMETER' && param ? `UNSUPPORTED_PARAMETER: ${param}`
-        : code === 'UNSUPPORTED_MODEL' ? 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)'
+        : code === 'UNSUPPORTED_MODEL' ? (typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}` : 'UNSUPPORTED_MODEL: supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite (alias: gemini-argon -> gemini-neon)')
         : code === 'NATIVE_TURN_FAILED' && upstreamMessage ? `NATIVE_TURN_FAILED: ${upstreamMessage}`
         : code === 'NATIVE_CONNECTION_FAILED' && upstreamMessage ? `NATIVE_CONNECTION_FAILED: ${upstreamMessage}`
         : code === 'WEB_AGENT_REQUEST_REJECTED' && upstreamMessage ? `WEB_AGENT_REQUEST_REJECTED: ${upstreamMessage}`
@@ -253,6 +262,7 @@ export function errorPayload(error) {
         : code === 'REQUEST_TOO_LARGE' ? 'REQUEST_TOO_LARGE: Request exceeds the context window payload limit (context_length_exceeded). Compact conversation history or reduce request size.'
         : code === 'NATIVE_YOUTUBE_DISABLED' ? 'NATIVE_YOUTUBE_DISABLED: Native YouTube analysis is disabled in gateway settings. Enable nativeYoutubeEnabled in Admin Settings, set GATEWAY_NATIVE_YOUTUBE=1, or run gemini-gateway native-youtube on.'
         : code === 'NATIVE_YOUTUBE_URL_REQUIRED' ? 'NATIVE_YOUTUBE_URL_REQUIRED: native_youtube requests must include a public YouTube video URL (youtube.com/watch?v=..., youtu.be/..., youtube.com/shorts/..., or youtube.com/live/...).'
+        : typeof error?.publicMessage === 'string' && error.publicMessage.length > 0 ? `${code}: ${error.publicMessage}`
         : code,
       type:
         terminal ? "server_error" : error?.status === 401
@@ -282,6 +292,10 @@ function json(res, value, status = 200, extraHeaders = null) {
 function effectiveMaxImages(settings) {
   const limit = settings?.maxRequestImages;
   return Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
+}
+function effectiveImageGenMaxRefs(settings) {
+  const opMax = effectiveMaxImages(settings);
+  return opMax !== undefined ? Math.min(opMax, MAX_IMAGE_GEN_REFERENCE_IMAGES) : MAX_IMAGE_GEN_REFERENCE_IMAGES;
 }
 async function readJson(req, limit, { distinguishNonObject = false, budget = null } = {}) {
   if (!/^application\/json(?:;|$)/i.test(req.headers["content-type"] ?? ""))
@@ -334,6 +348,7 @@ export function createGateway({
   nativeTaskBridge,
   uploadImages,
   downloadImages,
+  downloadGeneratedImage = defaultDownloadGeneratedImage,
   allowFailover = true,
   allowQuotaFailover = false,
   allowEmptyResponseFailover = false,
@@ -1123,6 +1138,127 @@ export function createGateway({
       resolveInFlight();
     }
   }
+  async function executeImageGeneration(
+    req,
+    res,
+    body,
+    { owner = "api", mcp = false, signal: outerSignal = null, normalized: preNormalized = null } = {},
+  ) {
+    if (closing) throw fault("SERVER_SHUTDOWN", 503);
+    const settings = store.settings();
+    if (active >= settings.maxConcurrent) throw fault("GATEWAY_BUSY", 429);
+    if (!preNormalized && body) assertPromptByteLimit(body);
+    const maxPromptBytes = settings.maxPromptBytes > 0
+      ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
+      : MAX_IMAGE_GEN_PROMPT_BYTES;
+    const normalized = preNormalized ?? normalizeImageGenerationRequest(body, {
+      maxPromptBytes,
+      maxReferenceImages: effectiveImageGenMaxRefs(settings),
+    });
+
+    active++;
+    totalRequests++;
+    let resolveInFlight;
+    const inFlightPromise = new Promise((r) => {
+      resolveInFlight = r;
+    });
+    inFlightTasks.add(inFlightPromise);
+    const controller = new AbortController();
+    controllers.add(controller);
+    const deadlineAt = Date.now() + settings.timeoutMs;
+    const timer = setTimeout(
+      () => controller.abort(fault("NATIVE_TURN_TIMEOUT", 504)),
+      settings.timeoutMs,
+    );
+    const onOuterAbort = () => controller.abort(outerSignal.reason || fault("REQUEST_CANCELLED", 499));
+    if (outerSignal) {
+      if (outerSignal.aborted) onOuterAbort();
+      else outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    const disconnect = () => {
+      if (!res.writableEnded) controller.abort(fault("CLIENT_DISCONNECTED", 499));
+    };
+    req.once("aborted", disconnect);
+    res.once("close", disconnect);
+    if (req.aborted || res.destroyed) disconnect();
+
+    const id = "req_" + crypto.randomUUID().replace(/-/g, "");
+    const at = Date.now();
+    let accountId = null;
+    let status = 200;
+    let errorCode = null;
+    let providerAttempts = 0;
+    if (!mcp && !res.headersSent) {
+      res.setHeader("X-Request-ID", id);
+    }
+
+    try {
+      const output = await pool.run(
+        {
+          owner,
+          signal: controller.signal,
+          model: normalized.modelSpec.routingModel,
+          deadlineAt,
+        },
+        async (acc) => {
+          accountId = acc;
+          providerAttempts++;
+          const accessToken = await accounts.getValidAccessToken(acc);
+          return await runNativeImageGeneration(accessToken, normalized, {
+            signal: controller.signal,
+            deadlineAt,
+            timeoutMs: Math.max(1000, deadlineAt - Date.now()),
+            refreshAccessToken: () => accounts.getValidAccessToken(acc, { forceRefresh: true }),
+            ...(uploadImages ? { uploadImages } : {}),
+            openTurn,
+            downloadImage: downloadGeneratedImage,
+          });
+        },
+      );
+      if (controller.signal.aborted) throw fault("REQUEST_CANCELLED", 499);
+      return output.result;
+    } catch (error) {
+      if (controller.signal.reason?.code === "NATIVE_TURN_TIMEOUT") {
+        error = fault("NATIVE_TURN_TIMEOUT", 504);
+      } else if (controller.signal.reason?.code === "SERVER_SHUTDOWN") {
+        error = fault("SERVER_SHUTDOWN", 503);
+      }
+      status =
+        Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
+          ? error.status
+          : 502;
+      errorCode = errorPayload(error).error.code;
+      totalErrors++;
+      throw error;
+    } finally {
+      active--;
+      if (!active && settingsInvalidationPending) {
+        settingsInvalidationPending = false;
+        provider.sessions?.clear();
+      }
+      admission.pump();
+      controllers.delete(controller);
+      clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+      req.off("aborted", disconnect);
+      res.off("close", disconnect);
+      requests.unshift({
+        id,
+        at,
+        path: mcp ? "/mcp" : "/v1/images/generations",
+        model: normalized.model,
+        accountId,
+        status,
+        durationMs: Math.max(0, Date.now() - at),
+        errorCode,
+        providerAttempts,
+        imageCount: normalized.images.length,
+      });
+      requests.length = Math.min(200, requests.length);
+      inFlightTasks.delete(inFlightPromise);
+      resolveInFlight();
+    }
+  }
   const server = http.createServer(async (req, res) => {
     let reservedBodyBytes = 0;
     let transferredBodyBudget = false;
@@ -1740,6 +1876,31 @@ export function createGateway({
           }
           return await execute(req, res, body, { owner, route, canonical, identity, admissionGrant, continuationPlan: preContinuationPlan });
         }
+        if (req.method === "POST" && p === "/v1/images/generations") {
+          const settings = store.settings();
+          const body = await readJson(req, settings.maxBodyBytes, { budget: bodyBudget });
+          if (req.aborted || res.destroyed) return;
+          assertPromptByteLimit(body);
+          const maxPromptBytes = settings.maxPromptBytes > 0
+            ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
+            : MAX_IMAGE_GEN_PROMPT_BYTES;
+          const normalized = normalizeImageGenerationRequest(body, {
+            maxPromptBytes,
+            maxReferenceImages: effectiveImageGenMaxRefs(settings),
+          });
+          const result = await executeImageGeneration(req, res, body, { owner, normalized });
+          return json(res, {
+            created: result.created,
+            data: result.images.map((img) => ({
+              b64_json: img.data.toString("base64"),
+              mime_type: img.mimeType,
+              width: img.width,
+              height: img.height,
+            })),
+            model: result.model,
+            ...(result.attribution ? { attribution: result.attribution } : {}),
+          });
+        }
         throw fault("UNSUPPORTED_ENDPOINT", 404);
       }
       if (p === "/mcp") {
@@ -1920,6 +2081,53 @@ export function createGateway({
                   },
                 };
               }
+              if (name === "gemini_generate_image") {
+                assertMcpPromptLimit();
+                const settings = store.settings();
+                const maxPromptBytes = settings.maxPromptBytes > 0
+                  ? Math.min(settings.maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
+                  : MAX_IMAGE_GEN_PROMPT_BYTES;
+                const normalized = normalizeGeminiGenerateImageArgs(args, {
+                  allowOutputPath: false,
+                  maxPromptBytes,
+                  maxReferenceImages: effectiveImageGenMaxRefs(settings),
+                });
+                const result = await executeImageGeneration(req, res, null, {
+                  owner,
+                  mcp: true,
+                  signal,
+                  normalized,
+                });
+                const first = result.images[0];
+                if (first.data.length > MAX_HTTP_MCP_INLINE_IMAGE_BYTES) {
+                  const err = fault("MCP_IMAGE_RESPONSE_TOO_LARGE", 502);
+                  err.publicMessage = `Generated image (${first.data.length} bytes) exceeds HTTP /mcp inline delivery limit (${MAX_HTTP_MCP_INLINE_IMAGE_BYTES} bytes).`;
+                  throw err;
+                }
+                const metaLine = [
+                  `Generated image (${first.width}x${first.height}, ${first.mimeType}, ${first.data.length} bytes)`,
+                  result.attribution ? result.attribution : null,
+                ].filter(Boolean).join(" | ");
+                const content = [
+                  { type: "text", text: metaLine },
+                  {
+                    type: "image",
+                    data: first.data.toString("base64"),
+                    mimeType: first.mimeType,
+                  },
+                ];
+                return {
+                  content,
+                  _meta: {
+                    model: result.model,
+                    mimeType: first.mimeType,
+                    width: first.width,
+                    height: first.height,
+                    bytes: first.data.length,
+                    ...(result.attribution ? { attribution: result.attribution } : {}),
+                  },
+                };
+              }
               if (name === "gemini_quota") {
                 const text = formatGatewayPoolQuotaSummary({
                   overviewData: overview(),
@@ -1933,9 +2141,10 @@ export function createGateway({
                 mcpShutdownError = err;
               }
               const code = err?.code ? `[${err.code}] ` : "";
+              const msg = err?.publicMessage || err?.message || "Tool execution failed";
               return {
                 isError: true,
-                content: [{ type: "text", text: `${code}${err?.message || "Tool execution failed"}` }],
+                content: [{ type: "text", text: `${code}${msg}` }],
               };
             }
           },
@@ -1974,7 +2183,7 @@ export function createGateway({
         error.status <= 599
           ? error.status
           : 500;
-      const extraHeaders = status === 413
+      const extraHeaders = status === 413 || error?.generationCommitted === true
         ? { "X-Should-Retry": "false" }
         : (Number.isInteger(error?.retryAfterSeconds) && error.retryAfterSeconds > 0
           ? { "Retry-After": String(error.retryAfterSeconds) }

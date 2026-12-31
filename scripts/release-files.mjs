@@ -11,6 +11,7 @@ export const releaseWalkDirs = [
   "extensions/pi",
   "extensions/openclaw",
   "extensions/mcp",
+  "extensions/antigravity",
   "extensions/opencode",
   "extensions/cli",
   "test/browser",

@@ -59,7 +59,7 @@ function computeBackoffDelayMs(attemptIndex, scheduleMs, jitter, random = Math.r
  * from budget/policy decisions while preserving overlapping retry counters. */
 export function planRetry(failure, ledger, policy, availability) {
   const { error, kind, rawAutomaticKind, verifiedEmpty, explicitQuota, transientQuotaDowngrade = isTransientQuotaDowngrade(error) } = failure;
-  if (error?.responseStarted === true) return { action: 'stop' };
+  if (error?.responseStarted === true || error?.generationCommitted === true) return { action: 'stop' };
   const isToolError = TOOL_ERRORS.has(error?.code);
   const toolProtocolCapped = isToolError && ledger.toolProtocolRecoveries >= 2;
   const automaticKind = policy.allowAutomaticRecovery && !(toolProtocolCapped && rawAutomaticKind === 'tool_protocol')

@@ -1,10 +1,12 @@
 <div align="center">
 
+<img src="extensions/antigravity/assets/logo.png" alt="Gemini App2API" width="120" />
+
 # Gemini App2API
 
 **你的開發工具、你的 Gemini 訂閱帳戶、零依賴原生 HTTP/2。**
 
-透過免伺服器的獨立 In-Process 插件／CLI，或支援多帳戶池化與原生 `POST /mcp` 的純 Node.js 閘道，將你合資格的 Google Gemini 帳戶直接接上 **Pi**、**OpenClaw**、**OpenCode**、**Claude Code**、**Cursor**、**Cline**、**Roo Code**、**Codex CLI**、**MCP 客戶端**、**獨立命令列（CLI）**與官方 OpenAI SDK。
+透過免伺服器的獨立 In-Process 插件／CLI，或支援多帳戶池化、原生 Nano Banana 生圖與 `POST /mcp` 的純 Node.js 閘道，將你合資格的 Google Gemini 帳戶直接接上 **Antigravity**、**Pi**、**OpenClaw**、**OpenCode**、**Claude Code**、**Cursor**、**Cline**、**Roo Code**、**Codex CLI**、**MCP 客戶端**、**獨立命令列（CLI）**與官方 OpenAI SDK。
 
 [![CI](https://github.com/ShawTim/gemini-app2api/actions/workflows/ci.yml/badge.svg)](https://github.com/ShawTim/gemini-app2api/actions/workflows/ci.yml)
 [![pi-gemini-app on npm](https://img.shields.io/npm/v/pi-gemini-app?logo=npm&label=pi-gemini-app)](https://www.npmjs.com/package/pi-gemini-app)
@@ -35,17 +37,18 @@
 
 ![gemini-app2api —— 零依賴原生擴充套件（Pi、OpenClaw、OpenCode、MCP 與 CLI）](docs/assets/extensions-overview.jpg)
 
-<a id="pi-extension"></a><a id="openclaw-plugin"></a><a id="cli-package"></a>
+<a id="antigravity-plugin"></a><a id="pi-extension"></a><a id="openclaw-plugin"></a><a id="cli-package"></a>
 
 | 客戶端 | 安裝／執行指令 | 登入與常用指令 | 套件連結與說明 |
 |---|---|---|---|
+| **Antigravity（`agy-gemini-app`）** | `agy plugin install https://github.com/ShawTim/gemini-app2api/tree/main/extensions/antigravity` *（本地：`agy plugin install ./extensions/antigravity`）* | **Gemini App Bridge** 面板一鍵 **Sign in with Google** · Tool Routing 開關 · `gemini-app-worker` | [說明](extensions/antigravity/README.md) · [MCP 核心](extensions/mcp/README.md) |
 | **Pi / GooeyPi** | `pi install npm:pi-gemini-app` | `/login gemini-app` · `/gemini-quota` | [npm](https://www.npmjs.com/package/pi-gemini-app) · [Pi Packages](https://pi.dev/packages/pi-gemini-app?name=pi-gemini-app) · [說明](extensions/pi/README.md) |
 | **OpenClaw** | `openclaw plugins install openclaw-gemini-app` *（或 `npm:openclaw-gemini-app`）* | `openclaw models auth login --provider gemini-app` · `/usage` | [npm](https://www.npmjs.com/package/openclaw-gemini-app) · [ClawHub](https://clawhub.ai/shawtim/plugins/openclaw-gemini-app) · [說明](extensions/openclaw/README.md) |
 | **OpenCode** | V2：`opencode plugin add opencode-gemini-app`（V1：於 `opencode.json` 加入 `"plugin": ["opencode-gemini-app"]`） | `/connect`（`gemini-app`） | [npm](https://www.npmjs.com/package/opencode-gemini-app) · [說明](extensions/opencode/README.md) |
-| **獨立 MCP（stdio）** | `npx -y mcp-gemini-app` | `npx -y mcp-gemini-app login` · `quota` | [npm](https://www.npmjs.com/package/mcp-gemini-app) · [說明](extensions/mcp/README.md) |
-| **獨立 CLI** | `npm i -g gemini-app-cli` *（或 `npx -y gemini-app-cli ask "..."`）* | `gemini-app login` · `ask` · `search` · `--schema` · `--tools readonly` | [npm](https://www.npmjs.com/package/gemini-app-cli) · [說明](extensions/cli/README.md) · [SKILL](extensions/cli/SKILL.md) |
+| **獨立 MCP（stdio）** | `npx -y mcp-gemini-app` | `npx -y mcp-gemini-app login` · `quota` · 互動 MCP App 面板（`gemini_account`）· `gemini_generate_image` | [npm](https://www.npmjs.com/package/mcp-gemini-app) · [說明](extensions/mcp/README.md) |
+| **獨立 CLI** | `npm i -g gemini-app-cli` *（或 `npx -y gemini-app-cli ask "..."`）* | `gemini-app login` · `ask` · `search` · `image` · `--schema` · `--tools readonly` | [npm](https://www.npmjs.com/package/gemini-app-cli) · [說明](extensions/cli/README.md) · [SKILL](extensions/cli/SKILL.md) |
 
-全部 5 個獨立套件均在進程內以單帳戶 Google OAuth 直連原生 HTTP/2（無需啟動閘道伺服器；支援 `15s` PING 保活、`HTTPS_PROXY`、256 工具宣告、並行多圖上載、免費帳號自動切換 `gemini-auto`）。獨立 CLI（`gemini-app-cli`）專為單次 pipeline、CI 與支援 bash 的 Coding Agent 設計，提供經校驗的 JSON Schema 結構化輸出（`--schema`）、本機檔案／多圖附加（`-f`/`-i`），以及可選的唯讀工作區分析迴圈（`--tools readonly`，支援 `read`/`grep`/`find`/`ls`，零寫檔、零 shell 執行）。
+全部 6 個獨立擴充均以單帳戶 Google OAuth 直連原生 HTTP/2，零第三方執行期依賴（無需啟動閘道伺服器；支援 `15s` PING 保活、`HTTPS_PROXY`、256 工具宣告、並行多圖上載、免費帳號自動切換 `gemini-auto`）。**Antigravity 插件（`agy-gemini-app`）** 提供互動式 MCP App 設定與配額面板、按 profile 隔離的 Tool Routing 開關（Nano Banana 生圖、Google 搜尋、YouTube 摘要）以及內建 `gemini-app-worker` 子代理。獨立 CLI（`gemini-app-cli`）專為單次 pipeline、CI 與支援 bash 的 Coding Agent 設計，提供經校驗的 JSON Schema 結構化輸出（`--schema`）、原生 Nano Banana 生圖／改圖（`image`）、本機檔案／多圖附加（`-f`/`-i`），以及可選的唯讀工作區分析迴圈（`--tools readonly`，支援 `read`/`grep`/`find`/`ls`，零寫檔、零 shell 執行）。
 
 ### 路線 B — 自架多帳戶 OpenAI 相容與 MCP 閘道伺服器
 
@@ -99,7 +102,7 @@ docker run -d --name gemini-app2api --init --restart unless-stopped \
 | **MCP 端點** | `http://127.0.0.1:18989/mcp` *（Streamable HTTP；可於後台 **設定** 一鍵開關；stdio 橋接可用 `bin/gemini-gateway mcp`）* |
 | **API Key** | 於後台 **API keys** 建立的客戶端金鑰 *（同時驗證 `/v1/*` 與 `/mcp`）* |
 | **模型** | `gemini-neon` *（旗艦 Pro；`gemini-argon` 自動別名至此）*、`gemini-carbon` *（Gemini 4 Carbon；符合資格的 Google AI Pro / Ultra 帳戶）*、`gemini-hydrogen` *（高速）*、`gemini-flash-lite`（[參考型號對照](docs/API_SUPPORT.md#reference-model-mapping-and-downstream-catalog-boundary)） |
-| **端點** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /mcp`（[完整規格](docs/API_SUPPORT.md)） |
+| **端點** | `GET /v1/models` · `POST /v1/chat/completions` · `POST /v1/responses` · `POST /v1/images/generations` · `POST /mcp`（[完整規格](docs/API_SUPPORT.md)） |
 
 ```sh
 curl -fsS http://127.0.0.1:18989/v1/chat/completions \
@@ -111,7 +114,7 @@ curl -fsS http://127.0.0.1:18989/v1/chat/completions \
 <details>
 <summary><strong>常用客戶端設定範本 — MCP（Claude Code / Cursor / Windsurf / VS Code）、Codex CLI、Cline / Roo Code、Cherry Studio、OpenAI SDK</strong></summary>
 
-- **MCP 客戶端（Streamable HTTP — Claude Code、Cursor、Windsurf、Cline）** —— 透過閘道多帳戶池提供 `ask_gemini`、`gemini_search`、`gemini_quota` 工具（嚴格 JSON，可於管理台一鍵複製）：
+- **MCP 客戶端（Streamable HTTP — Claude Code、Cursor、Windsurf、Cline）** —— 透過閘道多帳戶池提供 `ask_gemini`、`gemini_search`、`gemini_generate_image`、`gemini_quota` 工具（嚴格 JSON，可於管理台一鍵複製）：
   ```json
   {
     "mcpServers": {
@@ -187,7 +190,7 @@ Gemini AI Pro 帳戶實測 `GetUsageInfo` 參考數據（`neon_pro_policy`，非
 
 **核心亮點：**
 - **穩定傳輸與代理支援：** `15s` HTTP/2 `PING`＋TCP 保活、零依賴 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` 隧道、關機重啟回傳可重試 `503 SERVER_SHUTDOWN`，以及有界自動恢復。
-- **專為長流程 E2E 與 Agent 迴圈打造：** 支援最多 `256` 個工具宣告（`512 KiB` / `16,384` 節點）、結構化輸出（`json_schema` / `json_object`）、可選 `native_search` 網頁引用，以及並行 HTTP/2 多圖上載（安全護欄 `256` 張／單張 `20 MiB`＋同帳號純記憶體 `blobId` 快取）。
+- **專為長流程 E2E 與 Agent 迴圈打造：** 支援最多 `256` 個工具宣告（`512 KiB` / `16,384` 節點）、結構化輸出（`json_schema` / `json_object`）、可選 `native_search` 網頁引用、原生 Nano Banana 生圖與參考圖編輯（`POST /v1/images/generations`、`gemini_generate_image`、`gemini-app image`），以及並行 HTTP/2 多圖上載（安全護欄 `256` 張／單張 `20 MiB`＋同帳號純記憶體 `blobId` 快取）。
 - **零依賴安全與三語後台：** `0700`/`0600` 私密狀態、`scrypt` 密碼雜湊、SHA-256 金鑰庫、CSRF/Origin 防護、`POST /mcp` 一鍵開關與接入範本，以及零提示詞日誌的帳戶 × 模型即時觀測後台（`English` / `繁體中文` / `简体中文`）。
 
 ![Gemini App2API 維運管理台 —— 深色主題（合成示範資料）](docs/assets/admin-v2-demo-dark-desktop.png)
@@ -207,11 +210,12 @@ Gemini AI Pro 帳戶實測 `GetUsageInfo` 參考數據（`neon_pro_policy`，非
 
 | 文件 | 說明 |
 |---|---|
+| [Antigravity 插件（`extensions/antigravity/README.md`）](extensions/antigravity/README.md) | 適用於 Antigravity App、IDE 與 `agy` CLI 的獨立 `agy-gemini-app` 插件（互動 MCP App 面板、Tool Routing 開關、`gemini-app-worker`） |
 | [Pi 擴充套件（`extensions/pi/README.md`）](extensions/pi/README.md) | 適用於 Pi Coding Agent 與 GooeyPi 的獨立 `pi-gemini-app` 插件 |
 | [OpenClaw 插件（`extensions/openclaw/README.md`）](extensions/openclaw/README.md) | 適用於 OpenClaw 與 ClawHub 的獨立 `openclaw-gemini-app` Provider 插件 |
 | [OpenCode 插件（`extensions/opencode/README.md`）](extensions/opencode/README.md) | 適用於 OpenCode（Bun 與 Node）的獨立 `opencode-gemini-app` 原生 Provider 插件 |
-| [MCP 伺服器（`extensions/mcp/README.md`）](extensions/mcp/README.md) | 獨立 stdio MCP 伺服器（`ask_gemini`、`gemini_search`、`gemini_quota`） |
-| [獨立 CLI（`extensions/cli/README.md`）](extensions/cli/README.md) | 非互動式 Unix CLI（`gemini-app-cli`），支援 `--schema`、`-f`/`-i`、`search`、唯讀 `--tools readonly` 與附包 [SKILL.md](extensions/cli/SKILL.md) |
+| [MCP 伺服器（`extensions/mcp/README.md`）](extensions/mcp/README.md) | 獨立 stdio MCP 伺服器（`ask_gemini`、`gemini_search`、`gemini_generate_image`、`gemini_quota`、`gemini_account` MCP App 面板） |
+| [獨立 CLI（`extensions/cli/README.md`）](extensions/cli/README.md) | 非互動式 Unix CLI（`gemini-app-cli`），支援 `--schema`、`-f`/`-i`、`search`、`image`、唯讀 `--tools readonly` 與附包 [SKILL.md](extensions/cli/SKILL.md) |
 | [API 支援規格（`docs/API_SUPPORT.md`）](docs/API_SUPPORT.md) | 端點、工具、結構化輸出、圖片、`native_search` 與錯誤代碼 |
 | [維運指南（`docs/OPERATIONS.md`）](docs/OPERATIONS.md) | `.env` 設定、Docker Compose、TLS 反向代理、`launchd` 與疑難排解 |
 | [完成與失敗語義（`docs/COMPLETION_CONTRACT.md`）](docs/COMPLETION_CONTRACT.md) | 部分輸出保留、零輸出 `GENERATION_FAILED` 與 Agent 迴圈安全 |

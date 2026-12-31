@@ -11,7 +11,16 @@ import {
 } from '../../src/gateway/mcp-core.mjs';
 import { normalizeChatResponseFormat } from '../../src/gateway/structured-output.mjs';
 import { createMcpAuthManager } from '../mcp/auth.js';
-import { createMcpToolHandlers } from '../mcp/tools.js';
+import {
+  createMcpToolHandlers,
+  preflightGeneratedImageOutputPath,
+  saveGeneratedImageFile,
+} from '../mcp/tools.js';
+import {
+  IMAGE_GEN_ASPECT_RATIOS,
+  IMAGE_GEN_MODEL_SPECS,
+  MAX_IMAGE_GEN_REFERENCE_IMAGES,
+} from '../../src/gateway/native-image-generation.mjs';
 import { SUBSCRIPTION_LABELS } from '../pi/provider.js';
 import {
   parseReadonlyToolsFlag,
@@ -41,6 +50,9 @@ const USAGE_ERROR_CODES = new Set([
   'INVALID_RESPONSE_FORMAT',
   'INVALID_YOUTUBE_URL',
   'UNSUPPORTED_NATIVE_YOUTUBE_MODE',
+  'INVALID_ASPECT_RATIO',
+  'INVALID_PROMPT',
+  'INVALID_OUTPUT_PATH',
 ]);
 
 function readCliVersion() {
@@ -54,7 +66,7 @@ function readCliVersion() {
       // Try fallback manifest path.
     }
   }
-  return '0.1.10';
+  return '0.1.11';
 }
 
 export const CLI_VERSION = readCliVersion();
@@ -65,6 +77,7 @@ Zero-dependency one-shot Google Gemini CLI over native HTTP/2
 Usage:
   gemini-app ask [options] [prompt...]     Ask Gemini (supports piped stdin and images)
   gemini-app search [options] [query...]   Google Search-grounded query with citations
+  gemini-app image [options] [prompt...]   Generate or edit images via Nano Banana (2K Pro / 1K Plus)
   gemini-app youtube [options] <url> [prompt...]  Watch & analyze a public YouTube video
   gemini-app quota [--json]                Check subscription tier and remaining quota
   gemini-app models [--json]               List available Gemini models and context windows
@@ -100,6 +113,14 @@ Options for \`search\`:
       --json               Emit structured JSON output with parsed sources
       --timeout <seconds>  Overall timeout in seconds (1..600, default: 180)
 
+Options for \`image\`:
+  -r, --reference <path|url>  Reference PNG/JPEG/WebP/GIF image for editing (repeatable, max 4; alias: -i/--image)
+  -a, --aspect-ratio <ratio>  Aspect ratio: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 4:5, 5:4, 21:9
+  -m, --model <id>            nano-banana (default), gemini-hydrogen, gemini-neon, gemini-auto
+  -o, --output <path>         Save to file (create-only; use \`-o -\` to pipe raw image bytes to stdout)
+      --json                  Emit structured JSON metadata (path, mimeType, width, height, bytes)
+      --timeout <seconds>     Overall timeout in seconds (1..600, default: 180)
+
 Options for \`youtube\`:
   -m, --model <id>         gemini-hydrogen (default, fast) or gemini-neon (level 2)
   -t, --thinking <level>   0..2 or off|none|minimal|low|medium|high|xhigh (default: 1 on Hydrogen, 2 on Neon)
@@ -122,6 +143,8 @@ Examples:
   gemini-app ask --tools readonly --cwd . "Find all places that parse OAuth tokens"
   gemini-app ask -i screenshot.png "What is broken in this layout?"
   gemini-app search --json "Node.js 24 LTS release schedule"
+  gemini-app image "Minimalist mountain wallpaper" -a 16:9 -o wallpaper.jpg
+  gemini-app image "Change background to sunset" -r photo.jpg -o sunset.jpg
 `;
 
 function usageError(message) {
@@ -438,6 +461,10 @@ function parseCommandArgs(command, rawArgs) {
     ['--file', 'file'],
     ['-i', 'image'],
     ['--image', 'image'],
+    ['-r', 'reference'],
+    ['--reference', 'reference'],
+    ['-a', 'aspectRatio'],
+    ['--aspect-ratio', 'aspectRatio'],
     ['--schema', 'schema'],
     ['--tools', 'tools'],
     ['--cwd', 'cwd'],
@@ -455,6 +482,7 @@ function parseCommandArgs(command, rawArgs) {
       'output', 'timeout',
     ]),
     search: new Set(['help', 'json', 'noSources', 'system', 'systemFile', 'output', 'timeout']),
+    image: new Set(['help', 'json', 'model', 'reference', 'image', 'aspectRatio', 'output', 'timeout']),
     youtube: new Set(['help', 'json', 'model', 'thinking', 'system', 'systemFile', 'output', 'timeout']),
     quota: new Set(['help', 'json', 'timeout']),
     models: new Set(['help', 'json']),
@@ -480,12 +508,29 @@ function parseCommandArgs(command, rawArgs) {
       }
       return;
     }
-    if (key === 'image') {
+    if (key === 'image' || key === 'reference') {
       if (!value.trim()) throw usageError(`Option ${rawFlag} requires a non-empty file path or data: URL`);
       opts.images.push(value.trim());
-      if (opts.images.length > MAX_MCP_TOOL_IMAGES) {
-        throw usageError(`Too many --image flags (max ${MAX_MCP_TOOL_IMAGES})`);
+      const maxImages = command === 'image' ? MAX_IMAGE_GEN_REFERENCE_IMAGES : MAX_MCP_TOOL_IMAGES;
+      if (opts.images.length > maxImages) {
+        throw usageError(`Too many ${rawFlag} flags (max ${maxImages})`);
       }
+      return;
+    }
+    if (key === 'aspectRatio') {
+      const normalized = value.trim();
+      if (!IMAGE_GEN_ASPECT_RATIOS.includes(normalized)) {
+        throw usageError(`Unsupported --aspect-ratio "${value}". Supported: ${IMAGE_GEN_ASPECT_RATIOS.join(', ')}`);
+      }
+      opts.aspectRatio = normalized;
+      return;
+    }
+    if (key === 'model' && command === 'image') {
+      const normalized = value.trim();
+      if (!Object.hasOwn(IMAGE_GEN_MODEL_SPECS, normalized)) {
+        throw usageError(`Unsupported image model "${value}". Supported: ${Object.keys(IMAGE_GEN_MODEL_SPECS).join(', ')}`);
+      }
+      opts.model = normalized;
       return;
     }
     if (key === 'tools') {
@@ -657,6 +702,7 @@ export async function runGeminiCli(
   argv = process.argv.slice(2),
   {
     env = process.env,
+    cwd = process.cwd(),
     stdin = process.stdin,
     stdout = process.stdout,
     stderr = process.stderr,
@@ -677,7 +723,7 @@ export async function runGeminiCli(
 
   const command = args.shift();
   const wantsJsonEarly = args.includes('--json');
-  const knownCommands = new Set(['ask', 'search', 'youtube', 'quota', 'models', 'login', 'status', 'logout']);
+  const knownCommands = new Set(['ask', 'search', 'image', 'youtube', 'quota', 'models', 'login', 'status', 'logout']);
   if (!knownCommands.has(command)) {
     emitCliError(
       stderr,
@@ -751,7 +797,8 @@ export async function runGeminiCli(
         output: stderr,
       });
       const tierLabel = SUBSCRIPTION_LABELS[result.subscriptionTier] || result.subscriptionTier || 'Unknown';
-      stdout.write(`Signed in to Google Gemini (tier: ${tierLabel}). Credentials saved to ${result.authPath}\n`);
+      const who = result.accountEmail ? ` as ${result.accountEmail}` : '';
+      stdout.write(`Signed in to Google Gemini${who} (tier: ${tierLabel}). Credentials saved to ${result.authPath}\n`);
       return 0;
     }
 
@@ -1026,6 +1073,76 @@ export async function runGeminiCli(
         writeOutputFileSafe(parsed.output, finalOut);
       } else if (finalOut) {
         stdout.write(finalOut);
+      }
+      return 0;
+    }
+
+    if (command === 'image') {
+      if (parsed.output === '-' && parsed.json) {
+        throw usageError('Cannot combine `-o -` (raw image bytes to stdout) with `--json`');
+      }
+      if (parsed.output === '-' && stdout.isTTY) {
+        throw usageError('Refusing to write raw binary image bytes to a TTY; redirect stdout (e.g. `-o - > image.jpg`) or pass `-o <file>`');
+      }
+      const positionalPrompt = parsed.positionals.join(' ').trim();
+      const pipedPrompt = (await readPipedStdin(stdin, MAX_STDIN_SEARCH_BYTES, { signal: controller.signal })).trim();
+      const prompt = positionalPrompt && pipedPrompt
+        ? `${positionalPrompt}\n\n${pipedPrompt}`
+        : positionalPrompt || pipedPrompt;
+      if (!prompt) {
+        throw usageError('Image prompt is required. Usage: gemini-app image [options] <prompt...>');
+      }
+      if (parsed.output && parsed.output !== '-') {
+        preflightGeneratedImageOutputPath(parsed.output, cwd);
+      }
+      const imageArgs = buildImageArgs(parsed.images);
+      const generated = await handlers.runGeminiGenerateImage(
+        {
+          prompt,
+          ...(parsed.aspectRatio !== undefined ? { aspect_ratio: parsed.aspectRatio } : {}),
+          ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+          ...(imageArgs ? { images: imageArgs } : {}),
+        },
+        {
+          signal: controller.signal,
+          timeoutMs: parsed.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
+        },
+      );
+      if (controller.signal.aborted) {
+        throw Object.assign(new Error('Image generation was cancelled before writing output.'), {
+          code: 'REQUEST_CANCELLED',
+        });
+      }
+      if (parsed.output === '-') {
+        stdout.write(generated.data);
+        return 0;
+      }
+      const savedPath = await saveGeneratedImageFile(
+        generated.data,
+        generated.mimeType,
+        parsed.output || null,
+        cwd,
+        { filenamePrefix: 'gemini-image', createDefaultDirMode: 0o755, baseDir: cwd },
+      );
+      if (parsed.json) {
+        stdout.write(
+          JSON.stringify(
+            {
+              ok: true,
+              path: savedPath,
+              mimeType: generated.mimeType,
+              width: generated.width,
+              height: generated.height,
+              bytes: generated.data.length,
+              model: generated.model,
+              ...(generated.attribution ? { attribution: generated.attribution } : {}),
+            },
+            null,
+            2,
+          ) + '\n',
+        );
+      } else {
+        stdout.write(`${savedPath}\n`);
       }
       return 0;
     }

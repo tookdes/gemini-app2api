@@ -37,11 +37,14 @@ const stringValue = (fields, number) => {
   const value = field(fields, number);
   return value === undefined ? null : utf8.decode(value);
 };
+export const IMAGE_GENERATION_CAPABILITIES = Object.freeze([1, 374, 579]);
+
 /** Native ROBINRequestMetadata subset. No device IDs or hardware attestation. */
-export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false } = {}) {
+export function buildRequestMetadata({ clientType, languageCode, interfaceLanguageCode, clientVersion, clientInstanceId, triggerType, uiSource, clientFunctionCapabilities = false, subscriptionTierCapability = false, imageGenerationCapabilities = false } = {}) {
   if (!Number.isSafeInteger(clientType) || clientType < 0 || clientType > 255) throw new Error('Explicit client type required');
   if (typeof clientFunctionCapabilities !== 'boolean') throw new TypeError('Invalid client-function capabilities');
   if (typeof subscriptionTierCapability !== 'boolean') throw new TypeError('Invalid subscription-tier capability');
+  if (typeof imageGenerationCapabilities !== 'boolean') throw new TypeError('Invalid image-generation capabilities');
   const fields = [];
   if (triggerType !== undefined) {if (!Number.isSafeInteger(triggerType)||triggerType<0)throw new Error('Invalid trigger');fields.push(message(1,varintField(1,triggerType)));}
   if (interfaceLanguageCode !== undefined) fields.push(message(2, string(1, interfaceLanguageCode)));
@@ -50,8 +53,10 @@ export function buildRequestMetadata({ clientType, languageCode, interfaceLangua
   if (languageCode !== undefined) fields.push(string(7, languageCode));
   if (uiSource !== undefined) {if (!Number.isSafeInteger(uiSource)||uiSource<0)throw new Error('Invalid UI source');fields.push(varintField(5,uiSource));}
   // Metadata CapabilityType values (field 6.2), distinct from DesktopInfo capability enum 379.
+  // 1/374/579 = IMAGE_GENERATION / IMAGE_GENERATION_ASPECT_RATIO / IMAGE_GENERATION_GEMPIX2;
   // 529 = ENABLE_USER_SUBSCRIPTION_TIER; 668/669 = CLIENT_TOOLS / ROBIN_OP_CLIENT_FUNCTION_CALL.
   const capabilities = [];
+  if (imageGenerationCapabilities) capabilities.push(...IMAGE_GENERATION_CAPABILITIES);
   if (subscriptionTierCapability) capabilities.push(529);
   if (clientFunctionCapabilities) capabilities.push(668, 669);
   if (capabilities.length) fields.push(message(6, message(2, Buffer.concat(capabilities.map(varint)))));
@@ -103,9 +108,10 @@ function imageAttachments(images) {
  * Model IDs and mode numbers are passed explicitly by caller policy.
  * Built-in tools, overage credits and smart model selection default off.
  */
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true } = {}) {
+export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false } = {}) {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
   if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
+  if (typeof generateMessageTree !== 'boolean') throw new TypeError('Invalid generate message tree flag');
   const fields = [message(1, Buffer.concat([string(1, userText), ...imageAttachments(images)]))];
   if (modelId !== undefined) fields.push(message(3, string(2, modelId)));
   if (identifiers !== undefined) {
@@ -116,6 +122,7 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
     fields.push(message(4, Buffer.concat(ids)));
   }
   fields.push(varintField(5, 1));
+  if (generateMessageTree) fields.push(message(8, varintField(1, 1)));
   if (clientMetadata !== undefined) fields.push(message(13, buildRequestMetadata(clientMetadata)));
   fields.push(varintField(15, disableNativeTools ? 1 : 0));
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
@@ -156,6 +163,115 @@ export function decodeClientGenerateResponseFields(fields, { includeModels = tru
  */
 export function decodeClientGenerateResponse(bytes) {
   return decodeClientGenerateResponseFields(parse(bytes));
+}
+
+function optionalString(fields, number) {
+  const found = fields.find(f => f.number === number && f.wire === 2);
+  if (!found || !found.payload.length) return null;
+  try { return utf8.decode(found.payload); } catch { return null; }
+}
+
+function optionalScalar(fields, number) {
+  const found = fields.find(f => f.number === number && f.wire === 0);
+  if (!found) return null;
+  let value = 0n, shift = 0n;
+  for (const byte of found.payload) {
+    value |= BigInt(byte & 127) << shift;
+    if (!(byte & 128)) return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
+    shift += 7n;
+  }
+  return null;
+}
+
+function parseMessageStrict(bytes) {
+  if (!bytes || !bytes.length) return { fields: [], malformed: false };
+  try { return { fields: parse(bytes), malformed: false }; } catch { return { fields: [], malformed: true }; }
+}
+
+function firstMessageFieldsStrict(fields, number) {
+  const found = fields.find(f => f.number === number && f.wire === 2);
+  return found ? parseMessageStrict(found.payload) : { fields: [], malformed: false };
+}
+
+/** Extract generated images from ClientGenerateResponse -> ModelResponse.message_tree (field 5)
+ * -> MessageNode (field 1) -> ImageGenerationBlock (field 21) -> GeneratedImage (field 1).
+ * Distinguishes absent fields from malformed nested protobuf payloads.
+ */
+export function decodeGeneratedImagesDetailed(fields) {
+  const images = [];
+  const seenUrls = new Set();
+  let malformed = false;
+  for (const model of fields) {
+    if (model.number !== 1 || model.wire !== 2) continue;
+    const modelParsed = parseMessageStrict(model.payload);
+    if (modelParsed.malformed) { malformed = true; continue; }
+    for (const treeField of modelParsed.fields) {
+      if (treeField.number !== 5 || treeField.wire !== 2) continue;
+      const treeParsed = parseMessageStrict(treeField.payload);
+      if (treeParsed.malformed) { malformed = true; continue; }
+      for (const nodeField of treeParsed.fields) {
+        if (nodeField.number !== 1 || nodeField.wire !== 2) continue;
+        const nodeParsed = parseMessageStrict(nodeField.payload);
+        if (nodeParsed.malformed) { malformed = true; continue; }
+        for (const blockField of nodeParsed.fields) {
+          if (blockField.number !== 21 || blockField.wire !== 2) continue;
+          const blockParsed = parseMessageStrict(blockField.payload);
+          if (blockParsed.malformed) { malformed = true; continue; }
+          for (const imgField of blockParsed.fields) {
+            if (imgField.number !== 1 || imgField.wire !== 2) continue;
+            const imgParsed = parseMessageStrict(imgField.payload);
+            if (imgParsed.malformed) { malformed = true; continue; }
+            const img = imgParsed.fields;
+            const payload3 = firstMessageFieldsStrict(img, 3);
+            const content31 = firstMessageFieldsStrict(payload3.fields, 1);
+            const wrap311 = firstMessageFieldsStrict(content31.fields, 1);
+            const asset3114 = firstMessageFieldsStrict(wrap311.fields, 4);
+            const meta314 = firstMessageFieldsStrict(content31.fields, 4);
+            const dims = firstMessageFieldsStrict(asset3114.fields, 16);
+            const fileMeta8 = firstMessageFieldsStrict(img, 8);
+            if (
+              payload3.malformed ||
+              content31.malformed ||
+              wrap311.malformed ||
+              asset3114.malformed ||
+              meta314.malformed ||
+              dims.malformed ||
+              fileMeta8.malformed
+            ) {
+              malformed = true;
+            }
+            const url = optionalString(img, 1) || optionalString(asset3114.fields, 4);
+            if (!url || seenUrls.has(url)) continue;
+            seenUrls.add(url);
+            const mimeType = optionalString(fileMeta8.fields, 12) || optionalString(asset3114.fields, 12);
+            const imageId = optionalString(img, 10) || optionalString(content31.fields, 9);
+            const generator = optionalString(meta314.fields, 19);
+            const width = optionalScalar(dims.fields, 1);
+            const height = optionalScalar(dims.fields, 2);
+            const fileSize = optionalScalar(dims.fields, 3);
+            images.push({
+              url,
+              ...(mimeType ? { mimeType } : {}),
+              ...(imageId ? { imageId } : {}),
+              ...(generator ? { generator } : {}),
+              ...(Number.isSafeInteger(width) && width > 0 ? { width } : {}),
+              ...(Number.isSafeInteger(height) && height > 0 ? { height } : {}),
+              ...(Number.isSafeInteger(fileSize) && fileSize > 0 ? { fileSize } : {}),
+            });
+          }
+        }
+      }
+    }
+  }
+  return { images, malformed };
+}
+
+export function decodeGeneratedImagesFromResponseFields(fields) {
+  return decodeGeneratedImagesDetailed(fields).images;
+}
+
+export function decodeGeneratedImagesFromClientGenerateResponse(bytes) {
+  return decodeGeneratedImagesDetailed(parse(bytes)).images;
 }
 
 /** Extension 1014 wrapper field 1 -> streaming ContinuationIdentifiers

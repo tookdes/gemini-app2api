@@ -1,0 +1,31 @@
+{
+  "name": "agy-gemini-app",
+  "displayName": "Gemini App Bridge",
+  "version": "0.1.0",
+  "description": "Use your Google Gemini App subscription quota (Gemini 4 Neon, Carbon, Hydrogen, Google Search, vision/GIF, and Nano Banana image generation) inside Antigravity via zero-dependency OAuth HTTP/2, an interactive account & quota panel, and a bundled worker subagent.",
+  "author": {
+    "name": "ShawTim",
+    "url": "https://github.com/ShawTim/gemini-app2api"
+  },
+  "homepage": "https://github.com/ShawTim/gemini-app2api",
+  "repository": "https://github.com/ShawTim/gemini-app2api",
+  "license": "MIT",
+  "keywords": [
+    "gemini",
+    "mcp",
+    "mcp-app",
+    "oauth",
+    "quota",
+    "search",
+    "vision",
+    "image-generation",
+    "nano-banana",
+    "agy-gemini-app"
+  ],
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Open the Gemini App panel to sign in and check my live quota",
+    "Use gemini-app-worker to review my current changes with Gemini Neon",
+    "Generate a 16:9 illustration with Nano Banana via Gemini App"
+  ]
+}

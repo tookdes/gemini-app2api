@@ -9,7 +9,7 @@ const directory = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR || os.tmpd
 try {
   assert.equal(selectTests(['--list']), null);
   const files = selectTests(['--run']);
-  assert.equal(files.length, 86); assert.equal(new Set(files).size, files.length);
+  assert.equal(files.length, 88); assert.equal(new Set(files).size, files.length);
   assert.ok(files.includes('test/gateway-native-task.test.mjs'));
   assert.ok(files.includes('test/gateway-ordered-routing.test.mjs'));
   assert.ok(files.includes('test/gateway-web-agent.test.mjs'));

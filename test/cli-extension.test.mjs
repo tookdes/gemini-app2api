@@ -1505,3 +1505,206 @@ test('CLI ask (plain and --tools) defaults confirmed Plus accounts to gemini-hyd
   const unconfirmedPlus = await runCase({ argv: ['ask', 'hello'], subscriptionRpc: null });
   assert.deepEqual(unconfirmedPlus.seenModes, [3]);
 });
+
+test('CLI image generates & edits images (default cwd, -o create-only, -o - raw bytes, -r references, --json, stdin, and usage guards)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-cli-image-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const refPng = path.join(dir, 'ref.png');
+  fs.writeFileSync(refPng, ONE_PIXEL_PNG);
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+
+  const makeBinaryCapture = ({ stdoutIsTTY = false } = {}) => {
+    const outChunks = [];
+    let err = '';
+    const stdout = {
+      isTTY: stdoutIsTTY,
+      write(chunk) {
+        outChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+        return true;
+      },
+    };
+    const stderr = {
+      write(chunk) {
+        err += String(chunk);
+        return true;
+      },
+    };
+    return {
+      stdout,
+      stderr,
+      get outBuf() { return Buffer.concat(outChunks); },
+      get out() { return Buffer.concat(outChunks).toString('utf8'); },
+      get err() { return err; },
+    };
+  };
+
+  const calls = [];
+  const makeImageHandlers = () => ({
+    async runGeminiGenerateImage(args, opts) {
+      calls.push({ args, opts });
+      return {
+        data: fakeJpeg,
+        mimeType: 'image/jpeg',
+        width: 1024,
+        height: 576,
+        model: args.model || 'nano-banana',
+        attribution: 'Generated test image',
+      };
+    },
+    formatError: (e) => e.message,
+  });
+
+  // 1. -o <path> with -r reference image, -a 16:9, -m gemini-neon, --json
+  {
+    const outPath = path.join(dir, 'out-1.jpg');
+    const cap = makeBinaryCapture();
+    const code = await runGeminiCli(
+      ['image', '-r', refPng, '-a', '16:9', '-m', 'gemini-neon', '-o', outPath, '--json', 'Make it watercolor'],
+      {
+        env: {},
+        cwd: dir,
+        stdin: makeStdin('', { isTTY: true }),
+        stdout: cap.stdout,
+        stderr: cap.stderr,
+        toolHandlers: makeImageHandlers(),
+      },
+    );
+    assert.equal(code, 0, cap.err);
+    assert.deepEqual(fs.readFileSync(outPath), fakeJpeg);
+    const parsed = JSON.parse(cap.out);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.path, outPath);
+    assert.equal(parsed.mimeType, 'image/jpeg');
+    assert.equal(parsed.bytes, fakeJpeg.length);
+    assert.equal(parsed.width, 1024);
+    assert.equal(parsed.height, 576);
+    assert.equal(parsed.model, 'gemini-neon');
+    assert.equal(calls.at(-1).args.prompt, 'Make it watercolor');
+    assert.equal(calls.at(-1).args.aspect_ratio, '16:9');
+    assert.deepEqual(calls.at(-1).args.images, [{ path: path.resolve(dir, refPng) }]);
+
+    // Existing file at -o refuses overwrite BEFORE calling runGeminiGenerateImage (0 wasted quota)
+    const callsBeforeExisting = calls.length;
+    const cap2 = makeBinaryCapture();
+    const code2 = await runGeminiCli(
+      ['image', '-o', outPath, 'Second try'],
+      {
+        env: {},
+        cwd: dir,
+        stdin: makeStdin('', { isTTY: true }),
+        stdout: cap2.stdout,
+        stderr: cap2.stderr,
+        toolHandlers: makeImageHandlers(),
+      },
+    );
+    assert.equal(code2, 1);
+    assert.match(cap2.err, /Refusing to overwrite existing file/i);
+    assert.equal(calls.length, callsBeforeExisting, 'Existing -o must fail before invoking image generation');
+  }
+
+  // 2. Default output (no -o) saves create-only in cwd and prints saved file path to stdout
+  {
+    const cap = makeBinaryCapture();
+    const code = await runGeminiCli(['image'], {
+      env: {},
+      cwd: dir,
+      stdin: makeStdin('A geometric compass from stdin\n', { isTTY: false }),
+      stdout: cap.stdout,
+      stderr: cap.stderr,
+      toolHandlers: makeImageHandlers(),
+    });
+    assert.equal(code, 0, cap.err);
+    const savedPath = cap.out.trim();
+    assert.equal(path.dirname(savedPath), dir);
+    assert.match(path.basename(savedPath), /^gemini-image-.*\.jpg$/);
+    assert.deepEqual(fs.readFileSync(savedPath), fakeJpeg);
+    assert.equal(calls.at(-1).args.prompt, 'A geometric compass from stdin');
+  }
+
+  // 3. -o - writes raw binary image bytes directly to stdout
+  {
+    const cap = makeBinaryCapture({ stdoutIsTTY: false });
+    const code = await runGeminiCli(['image', '-o', '-', 'Raw bytes test'], {
+      env: {},
+      cwd: dir,
+      stdin: makeStdin('', { isTTY: true }),
+      stdout: cap.stdout,
+      stderr: cap.stderr,
+      toolHandlers: makeImageHandlers(),
+    });
+    assert.equal(code, 0, cap.err);
+    assert.deepEqual(cap.outBuf, fakeJpeg);
+  }
+
+  // 4. Usage guards (exit 2): -o - on TTY, -o - with --json, >4 references, missing prompt, bad aspect ratio
+  {
+    const ttyCap = makeBinaryCapture({ stdoutIsTTY: true });
+    assert.equal(
+      await runGeminiCli(['image', '-o', '-', 'hi'], {
+        env: {},
+        cwd: dir,
+        stdin: makeStdin('', { isTTY: true }),
+        stdout: ttyCap.stdout,
+        stderr: ttyCap.stderr,
+      }),
+      2,
+    );
+    assert.match(ttyCap.err, /TTY|terminal/i);
+
+    const jsonDashCap = makeBinaryCapture({ stdoutIsTTY: false });
+    assert.equal(
+      await runGeminiCli(['image', '-o', '-', '--json', 'hi'], {
+        env: {},
+        cwd: dir,
+        stdin: makeStdin('', { isTTY: true }),
+        stdout: jsonDashCap.stdout,
+        stderr: jsonDashCap.stderr,
+      }),
+      2,
+    );
+    assert.equal(JSON.parse(jsonDashCap.err).code, 'CLI_USAGE');
+
+    const tooManyRefs = makeBinaryCapture();
+    assert.equal(
+      await runGeminiCli(
+        ['image', '-r', refPng, '-r', refPng, '-r', refPng, '-r', refPng, '-r', refPng, 'hi'],
+        {
+          env: {},
+          cwd: dir,
+          stdin: makeStdin('', { isTTY: true }),
+          stdout: tooManyRefs.stdout,
+          stderr: tooManyRefs.stderr,
+        },
+      ),
+      2,
+    );
+    assert.match(tooManyRefs.err, /max 4/i);
+
+    const badAr = makeBinaryCapture();
+    assert.equal(
+      await runGeminiCli(['image', '-a', '99:1', 'hi'], {
+        env: {},
+        cwd: dir,
+        stdin: makeStdin('', { isTTY: true }),
+        stdout: badAr.stdout,
+        stderr: badAr.stderr,
+      }),
+      2,
+    );
+    assert.match(badAr.err, /aspect/i);
+
+    const noPrompt = makeBinaryCapture();
+    assert.equal(
+      await runGeminiCli(['image'], {
+        env: {},
+        cwd: dir,
+        stdin: makeStdin('', { isTTY: true }),
+        stdout: noPrompt.stdout,
+        stderr: noPrompt.stderr,
+      }),
+      2,
+    );
+    assert.match(noPrompt.err, /prompt is required/i);
+  }
+});

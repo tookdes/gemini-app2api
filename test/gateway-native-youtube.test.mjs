@@ -252,7 +252,7 @@ test("nativeYoutubeEnabled defaults false, blocks /v1/* and /mcp with 403 NATIVE
   assert.equal((await playgroundOff.json()).error.code, "NATIVE_YOUTUBE_DISABLED");
 
   const listOff = await (await f.mcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })).json();
-  assert.deepEqual(listOff.result.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_quota"]);
+  assert.deepEqual(listOff.result.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_generate_image", "gemini_quota"]);
 
   const callOff = await (await f.mcp({
     jsonrpc: "2.0", id: 2, method: "tools/call",
@@ -296,7 +296,7 @@ test("nativeYoutubeEnabled defaults false, blocks /v1/* and /mcp with 403 NATIVE
 
   // 4. MCP tools/list now includes gemini_youtube and tools/call succeeds with cleanup.
   const listOn = await (await f.mcp({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} })).json();
-  assert.deepEqual(listOn.result.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_youtube", "gemini_quota"]);
+  assert.deepEqual(listOn.result.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_youtube", "gemini_generate_image", "gemini_quota"]);
 
   const callOn = await (await f.mcp({
     jsonrpc: "2.0", id: 4, method: "tools/call",
@@ -651,7 +651,7 @@ test("standalone MCP gemini_youtube and CLI youtube run native_youtube with clea
     openTurn,
     deleteConversation,
   });
-  assert.deepEqual(defaultHandlers.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_quota"]);
+  assert.deepEqual(defaultHandlers.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_generate_image", "gemini_quota", "gemini_account", "gemini_account_ui_action"]);
   const disabledMcpRes = await defaultHandlers.callTool("gemini_youtube", { url: "https://youtu.be/f2bpv9mFUeE" });
   assert.equal(disabledMcpRes.isError, true);
   assert.match(disabledMcpRes.content[0].text, /NATIVE_YOUTUBE_DISABLED/);
@@ -664,7 +664,7 @@ test("standalone MCP gemini_youtube and CLI youtube run native_youtube with clea
     deleteConversation,
     enableYoutube: true,
   });
-  assert.deepEqual(handlers.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_youtube", "gemini_quota"]);
+  assert.deepEqual(handlers.tools.map((x) => x.name), ["ask_gemini", "gemini_search", "gemini_youtube", "gemini_generate_image", "gemini_quota", "gemini_account", "gemini_account_ui_action"]);
 
   const mcpRes = await handlers.callTool("gemini_youtube", { url: "https://youtu.be/f2bpv9mFUeE" });
   assert.equal(mcpRes.isError, undefined);

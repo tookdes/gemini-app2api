@@ -9,7 +9,7 @@ Use your Google Gemini subscription (**AI Pro**, **AI Ultra**, or **Free**) dire
 - **Validated JSON Schema Structured Outputs** (`--schema <file|json>`)
 - **Opt-in sandboxed read-only workspace harness** (`--tools readonly` / `--tools read,grep,find,ls`) for autonomous multi-turn codebase inspection and reviews
 - **File & multimodal image attachments** (`-f`/`--file`, `-i`/`--image`)
-- **Google Search grounding with verified citations** (`search`) and **live quota checks** (`quota`)
+- **Google Search grounding with verified citations** (`search`), **Nano Banana image generation & editing** (`image`), and **live quota checks** (`quota`)
 
 ## Install
 
@@ -68,6 +68,11 @@ gemini-app ask -o review.md --tools readonly "Write a concise architecture revie
 gemini-app search "Node.js 24 LTS release schedule"
 gemini-app search --json "latest Playwright release notes"
 
+# Native image generation & reference-image editing (Nano Banana)
+gemini-app image "Minimalist ink drawing of a red panda coding" -a 16:9 -o panda.jpg
+gemini-app image -r photo.png "Turn into watercolor style" -o watercolor.jpg
+gemini-app image "App icon of a geometric compass" -o - > icon.jpg
+
 # Check available models and live quota
 gemini-app models
 gemini-app quota
@@ -87,6 +92,7 @@ When `--tools` is enabled (`readonly`, `all`, or a subset of `read,grep,find,ls`
 |---|---|
 | `gemini-app ask [options] [prompt...]` | Ask Gemini with optional stdin, `-f`/`--file`, `-i`/`--image`, `--schema`, `--tools`, `--cwd`, `--max-turns`, `--verbose`, `-m`/`--model`, `-s`/`--system`, `--system-file`, `-t`/`--thinking`, `-o`/`--output`, `--stream`/`--no-stream`, `--json`, `--timeout`. |
 | `gemini-app search [options] [query...]` | Run a Google Search-grounded query via Gemini Hydrogen (`native_search`) with optional `-s`/`--system`, `--system-file`, `--no-sources`, `-o`/`--output`, `--json`, `--timeout`. |
+| `gemini-app image [options] [prompt...]` | Generate or edit an image via Gemini Nano Banana with optional `-r`/`--reference` (up to 4), `-a`/`--aspect-ratio`, `-m`/`--model`, `-o`/`--output` (create-only path or `-` for raw stdout bytes), `--json`, `--timeout`. |
 | `gemini-app quota [--json] [--timeout <sec>]` | Print subscription tier (`Free`, `AI Plus`, `AI Pro`, `AI Ultra`) and remaining quota windows. |
 | `gemini-app models [--json]` | List available models, context windows, and capabilities. |
 | `gemini-app login [--remote] [--accept-terms]` | Sign in via localhost OAuth (or paste redirect URL with `--remote`). |

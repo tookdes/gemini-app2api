@@ -797,13 +797,13 @@ export class Accounts {
     this.#trackBackground(task);
     return this.#awaitSingleFlight(entry, signal, "SUBSCRIPTION_CANCELLED");
   }
-  async getValidAccessToken(id, { accountTest = false } = {}) {
+  async getValidAccessToken(id, { accountTest = false, forceRefresh = false } = {}) {
     if (this.closed) throw fault("OAUTH_REFRESH_FAILED", 502);
     const a = this.record(id);
     if (!a.enabled && !accountTest) throw fault("ACCOUNT_DISABLED", 503);
     if (a.status === "auth_error") throw fault("NATIVE_PERMISSION_OR_AUTH", 401);
     const current = this.access.get(id);
-    if (current && current.expiresAt > Date.now() + 60000) return current.token;
+    if (!forceRefresh && current && current.expiresAt > Date.now() + 60000) return current.token;
     if (this.pending.has(id)) return this.pending.get(id);
     if (!a.refreshToken) throw fault("ACCOUNT_LOGIN_REQUIRED", 401);
     const baseConfig = this.config(), refreshToken = a.refreshToken;

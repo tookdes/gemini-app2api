@@ -54,13 +54,15 @@ export async function verifyMcpPackageStaging({ baseRoot } = {}) {
     walk(pkgDir);
     assert.deepEqual(actualFiles.sort(), [...expectedFiles].sort());
 
-    // Spawn the unpacked standalone CLI over stdio and verify initialize, tools/list, and ping offline.
+    // Spawn the unpacked standalone CLI over stdio and verify initialize, ping, tools/list, and MCP App resources offline.
     const cliPath = path.join(pkgDir, 'extensions/mcp/cli.js');
     const rpcInput = [
       JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', clientInfo: { name: 'smoke', version: '1' } } }),
       JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
       JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'ui://gemini-app/account.html' } }),
     ].join('\n') + '\n';
 
     const smoke = spawnSync(process.execPath, [cliPath], {
@@ -72,18 +74,26 @@ export async function verifyMcpPackageStaging({ baseRoot } = {}) {
     });
     assert.equal(smoke.status, 0, `Unpacked MCP CLI stdio smoke failed: ${smoke.stderr}`);
     const responses = smoke.stdout.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
-    assert.equal(responses.length, 3);
+    assert.equal(responses.length, 5);
     assert.equal(responses[0].id, 1);
     assert.equal(responses[0].result.protocolVersion, '2025-03-26');
     assert.equal(responses[0].result.serverInfo.name, 'mcp-gemini-app');
     assert.equal(responses[0].result.serverInfo.version, pkg.version);
+    assert.deepEqual(responses[0].result.capabilities, { tools: { listChanged: true }, resources: {} });
     assert.equal(responses[1].id, 2);
     assert.deepEqual(responses[1].result, {});
     assert.equal(responses[2].id, 3);
+    // Plain MCP client (without io.modelcontextprotocol/ui capability) must NOT see app-only UI action tools.
     assert.deepEqual(
       responses[2].result.tools.map((t) => t.name),
-      ['ask_gemini', 'gemini_search', 'gemini_quota'],
+      ['ask_gemini', 'gemini_search', 'gemini_generate_image', 'gemini_quota', 'gemini_account'],
     );
+    assert.equal(responses[3].id, 4);
+    assert.equal(responses[3].result.resources[0]?.uri, 'ui://gemini-app/account.html');
+    assert.equal(responses[3].result.resources[0]?.mimeType, 'text/html;profile=mcp-app');
+    assert.equal(responses[4].id, 5);
+    assert.equal(responses[4].result.contents[0]?.mimeType, 'text/html;profile=mcp-app');
+    assert.match(responses[4].result.contents[0]?.text || '', /ui\/initialize/);
 
     return {
       verified: true,

@@ -1,0 +1,768 @@
+/** Single-source native Gemini App (Nano Banana) image generation & editing runner.
+ * Used by both Gateway POST /v1/images/generations (+ /mcp) and standalone mcp-gemini-app.
+ * Uses temporaryChat: true (zero leftover conversation history), strict origin allowlist,
+ * redirect: 'error' (never leaks OAuth Bearer token), separated generation vs download
+ * retry boundaries, and bounded magic-byte validation.
+ */
+import { parse } from '../../native-wire/protobuf.mjs';
+import {
+  decodeClientGenerateResponseFields,
+  decodeGeneratedImagesDetailed,
+  GATEWAY_USER_AGENT,
+} from '../../native-wire/robin-current.mjs';
+import {
+  decodeImageBytes,
+  decodeImageDataUrl,
+  MAX_TOTAL_IMAGE_BYTES,
+  SUPPORTED_IMAGE_MIMES,
+} from '../image-input.mjs';
+import { PROMPT_MAX_BYTES } from '../openai-contract.mjs';
+import { fault } from './oauth-client-defaults.mjs';
+import { openDirectTurn as defaultOpenDirectTurn } from './native-transport.mjs';
+import { uploadNativeImages as defaultUploadNativeImages } from './image-upload.mjs';
+import { fetchWithProxy } from './outbound-proxy.mjs';
+import { sanitizeUpstreamMessage } from './native-evidence.mjs';
+
+export const MAX_IMAGE_GEN_PROMPT_BYTES = 32 * 1024;
+export const MAX_IMAGE_GEN_REFERENCE_IMAGES = 4;
+export const MAX_GENERATED_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_HTTP_MCP_INLINE_IMAGE_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_IMAGE_GEN_TIMEOUT_MS = 180_000;
+export const DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000;
+
+export const IMAGE_GEN_ASPECT_RATIOS = Object.freeze([
+  '1:1',
+  '16:9',
+  '9:16',
+  '4:3',
+  '3:4',
+  '3:2',
+  '2:3',
+  '4:5',
+  '5:4',
+  '21:9',
+]);
+
+export const OPENAI_IMAGE_SIZE_TO_ASPECT = Object.freeze({
+  '1024x1024': '1:1',
+  '1536x1024': '3:2',
+  '1024x1536': '2:3',
+  '1792x1024': '16:9',
+  '1024x1792': '9:16',
+  auto: null,
+});
+
+export const IMAGE_GEN_MODEL_SPECS = Object.freeze({
+  'nano-banana': Object.freeze({
+    id: 'nano-banana',
+    routingModel: 'gemini-hydrogen',
+    modeCategory: 1,
+    thinkingLevel: 0,
+    smartModelSelection: false,
+  }),
+  'nano-banana-3': Object.freeze({
+    id: 'nano-banana-3',
+    routingModel: 'gemini-hydrogen',
+    modeCategory: 1,
+    thinkingLevel: 0,
+    smartModelSelection: false,
+  }),
+  'gemini-hydrogen': Object.freeze({
+    id: 'gemini-hydrogen',
+    routingModel: 'gemini-hydrogen',
+    modeCategory: 1,
+    thinkingLevel: 0,
+    smartModelSelection: false,
+  }),
+  'gemini-neon': Object.freeze({
+    id: 'gemini-neon',
+    routingModel: 'gemini-neon',
+    modeCategory: 3,
+    thinkingLevel: 2,
+    smartModelSelection: false,
+  }),
+  'gemini-auto': Object.freeze({
+    id: 'gemini-auto',
+    routingModel: 'gemini-auto',
+    modeCategory: null,
+    thinkingLevel: null,
+    smartModelSelection: true,
+  }),
+});
+
+export const SUPPORTED_IMAGE_GEN_MODELS = Object.freeze(Object.keys(IMAGE_GEN_MODEL_SPECS));
+
+const GENERATED_IMAGE_PATH_RE = /^\/gg-dl\/[A-Za-z0-9_-]{16,1024}(?:=[A-Za-z0-9_-]{1,32})?$/;
+const ALLOWED_GENERATED_MIMES = new Set(SUPPORTED_IMAGE_MIMES);
+const IMAGE_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/(?:generated_image_content|image_generation_content)\/[^\s]+/gi;
+
+function isPlainObject(value) {
+  return Boolean(
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(value)),
+  );
+}
+
+function reject(code, message, status = 400, extra = null) {
+  const err = fault(code, status);
+  err.publicMessage = message;
+  if (extra && typeof extra === 'object') Object.assign(err, extra);
+  throw err;
+}
+
+export function resolveImageGenModelSpec(rawModel = 'nano-banana', { allowAutoModel = false } = {}) {
+  const supported = allowAutoModel
+    ? SUPPORTED_IMAGE_GEN_MODELS
+    : SUPPORTED_IMAGE_GEN_MODELS.filter((id) => id !== 'gemini-auto');
+  if (typeof rawModel !== 'string' || !rawModel.trim()) {
+    reject('UNSUPPORTED_MODEL', `Unsupported image generation model. Supported: ${supported.join(', ')}`);
+  }
+  const key = rawModel.trim().toLowerCase();
+  if (!Object.hasOwn(IMAGE_GEN_MODEL_SPECS, key) || (key === 'gemini-auto' && !allowAutoModel)) {
+    reject('UNSUPPORTED_MODEL', `Unsupported image generation model "${rawModel}". Supported: ${supported.join(', ')}`);
+  }
+  return IMAGE_GEN_MODEL_SPECS[key];
+}
+
+function normalizeReferenceImages(rawImages, maxReferenceImages) {
+  if (rawImages === undefined || rawImages === null) return [];
+  if (!Array.isArray(rawImages)) {
+    reject('INVALID_IMAGE_INPUT', '`images` must be an array of reference images.');
+  }
+  if (rawImages.length > maxReferenceImages) {
+    reject('IMAGE_COUNT_EXCEEDED', `At most ${maxReferenceImages} reference images are supported for image editing.`, 413);
+  }
+  let totalBytes = 0;
+  const decoded = [];
+  for (const item of rawImages) {
+    let img;
+    if (typeof item === 'string') {
+      img = decodeImageDataUrl(item.trim());
+    } else if (isPlainObject(item) && Buffer.isBuffer(item.data) && typeof item.mimeType === 'string') {
+      img = decodeImageBytes(item.data, item.mimeType);
+    } else if (isPlainObject(item) && typeof item.url === 'string') {
+      img = decodeImageDataUrl(item.url.trim());
+    } else {
+      reject('INVALID_IMAGE_INPUT', 'Each reference image must be a data:image/... URL or decoded image buffer.');
+    }
+    totalBytes += img.data.length;
+    if (totalBytes > MAX_TOTAL_IMAGE_BYTES) {
+      reject('IMAGES_TOO_LARGE', 'Total reference image bytes exceed the request limit.', 413);
+    }
+    decoded.push({ data: img.data, mimeType: img.mimeType, width: img.width, height: img.height });
+  }
+  return decoded;
+}
+
+export function buildImageGenerationPrompt(prompt, { aspectRatio = null, hasReferenceImages = false } = {}) {
+  const lead = hasReferenceImages
+    ? 'Generate a new edited image based on the attached reference image(s) and this instruction:'
+    : 'Generate an image matching this description:';
+  const ratioLine = aspectRatio ? `\n\nAspect ratio: ${aspectRatio}.` : '';
+  return `${lead}\n\n${prompt}${ratioLine}`;
+}
+
+export function normalizeImageGenerationRequest(
+  body,
+  {
+    maxReferenceImages = MAX_IMAGE_GEN_REFERENCE_IMAGES,
+    maxPromptBytes = MAX_IMAGE_GEN_PROMPT_BYTES,
+    defaultModel = 'nano-banana',
+    allowAutoModel = false,
+  } = {},
+) {
+  if (!isPlainObject(body)) {
+    reject('INVALID_REQUEST_BODY', 'Request body must be a JSON object.');
+  }
+  const effectivePromptLimit =
+    Number.isSafeInteger(maxPromptBytes) && maxPromptBytes > 0
+      ? Math.min(maxPromptBytes, MAX_IMAGE_GEN_PROMPT_BYTES)
+      : MAX_IMAGE_GEN_PROMPT_BYTES;
+  const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  if (!rawPrompt) {
+    reject('INVALID_PROMPT', '`prompt` must be a non-empty string.');
+  }
+  if (!rawPrompt.isWellFormed() || Buffer.byteLength(rawPrompt, 'utf8') > effectivePromptLimit) {
+    reject('PROMPT_TOO_LARGE', `\`prompt\` must be valid UTF-8 and at most ${effectivePromptLimit} bytes.`, 413);
+  }
+
+  const modelSpec = resolveImageGenModelSpec(body.model === undefined ? defaultModel : body.model, { allowAutoModel });
+
+  if (body.n !== undefined && body.n !== null) {
+    if (typeof body.n !== 'number' || !Number.isInteger(body.n) || body.n !== 1) {
+      reject('UNSUPPORTED_IMAGE_COUNT', 'Only `n: 1` is supported per image generation request.');
+    }
+  }
+
+  const responseFormat = body.response_format === undefined || body.response_format === null
+    ? 'b64_json'
+    : body.response_format;
+  if (typeof responseFormat !== 'string') {
+    reject('INVALID_RESPONSE_FORMAT', '`response_format` must be "b64_json".');
+  }
+  if (responseFormat === 'url') {
+    reject(
+      'UNSUPPORTED_RESPONSE_FORMAT',
+      'Only `response_format: "b64_json"` is supported because upstream Google image URLs require OAuth authentication and expire.',
+    );
+  }
+  if (responseFormat !== 'b64_json') {
+    reject('INVALID_RESPONSE_FORMAT', 'Unsupported `response_format`; expected "b64_json".');
+  }
+
+  let sizeAspect = null;
+  if (body.size !== undefined && body.size !== null && body.size !== '') {
+    if (typeof body.size !== 'string' || !Object.hasOwn(OPENAI_IMAGE_SIZE_TO_ASPECT, body.size.trim().toLowerCase())) {
+      reject(
+        'INVALID_IMAGE_SIZE',
+        `Unsupported \`size\`. Supported: ${Object.keys(OPENAI_IMAGE_SIZE_TO_ASPECT).join(', ')} (or use \`aspect_ratio\`).`,
+      );
+    }
+    sizeAspect = OPENAI_IMAGE_SIZE_TO_ASPECT[body.size.trim().toLowerCase()];
+  }
+
+  let explicitAspect = null;
+  if (body.aspect_ratio !== undefined && body.aspect_ratio !== null && body.aspect_ratio !== '') {
+    if (typeof body.aspect_ratio !== 'string' || !IMAGE_GEN_ASPECT_RATIOS.includes(body.aspect_ratio.trim())) {
+      reject(
+        'INVALID_ASPECT_RATIO',
+        `Unsupported \`aspect_ratio\`. Supported: ${IMAGE_GEN_ASPECT_RATIOS.join(', ')}.`,
+      );
+    }
+    explicitAspect = body.aspect_ratio.trim();
+  }
+
+  if (sizeAspect && explicitAspect && sizeAspect !== explicitAspect) {
+    reject('CONFLICTING_ASPECT_RATIO', `\`size\` (${body.size}) conflicts with \`aspect_ratio\` (${explicitAspect}).`);
+  }
+
+  const aspectRatio = explicitAspect || sizeAspect || null;
+  const referenceImages = normalizeReferenceImages(body.images, maxReferenceImages);
+  const effectivePrompt = buildImageGenerationPrompt(rawPrompt, {
+    aspectRatio,
+    hasReferenceImages: referenceImages.length > 0,
+  });
+  if (Buffer.byteLength(effectivePrompt, 'utf8') > PROMPT_MAX_BYTES) {
+    reject('PROMPT_TOO_LARGE', 'Encoded image generation prompt exceeds native wire input budget.', 413);
+  }
+
+  return {
+    prompt: rawPrompt,
+    effectivePrompt,
+    model: modelSpec.id,
+    modelSpec,
+    aspectRatio,
+    n: 1,
+    responseFormat: 'b64_json',
+    images: referenceImages,
+  };
+}
+
+export function classifyNativeTurnEnd(endEvent, { signal } = {}) {
+  if (signal?.aborted) {
+    const err = fault('REQUEST_CANCELLED', 499);
+    err.publicMessage = 'Image generation request was cancelled.';
+    return err;
+  }
+  if (!endEvent) {
+    const err = fault('NATIVE_TURN_FAILED', 502);
+    err.publicMessage = 'Upstream Gemini image generation stream ended without a terminal status.';
+    return err;
+  }
+  const { httpStatus, grpcStatus } = endEvent;
+  if (httpStatus === 200 && grpcStatus === 0) return null;
+
+  if (httpStatus === 429 || grpcStatus === 8) {
+    const err = fault('NATIVE_QUOTA_EXHAUSTED', 429);
+    err.publicMessage = 'Google Gemini image generation quota is temporarily exhausted.';
+    return err;
+  }
+  if (httpStatus === 401 || httpStatus === 403 || grpcStatus === 7 || grpcStatus === 16) {
+    const err = fault('NATIVE_PERMISSION_OR_AUTH', 403);
+    err.publicMessage = 'Google rejected OAuth authorization for image generation.';
+    return err;
+  }
+  if (grpcStatus === 9) {
+    const err = fault('NATIVE_PRECONDITION_REQUIRED', 400);
+    err.publicMessage = 'Google returned a precondition failure (FAILED_PRECONDITION).';
+    return err;
+  }
+  if (grpcStatus === 4) {
+    const err = fault('NATIVE_TURN_TIMEOUT', 504);
+    err.publicMessage = 'Upstream Gemini image generation timed out (DEADLINE_EXCEEDED).';
+    return err;
+  }
+  if (grpcStatus === 1) {
+    const err = fault('REQUEST_CANCELLED', 499);
+    err.publicMessage = 'Upstream Gemini image generation was cancelled.';
+    return err;
+  }
+  if (httpStatus === 503 || grpcStatus === 14) {
+    const err = fault('NATIVE_UPSTREAM_UNAVAILABLE', 503);
+    err.publicMessage = 'Upstream Google Gemini service is temporarily unavailable.';
+    return err;
+  }
+  const err = fault('NATIVE_TURN_FAILED', 502);
+  err.publicMessage = `Upstream Gemini image generation turn failed (HTTP ${httpStatus ?? 'unknown'}, gRPC ${grpcStatus ?? 'unknown'}).`;
+  return err;
+}
+
+export function validateGeneratedImageUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl || rawUrl.length > 2048 || /[\s\x00-\x1f\x7f]/.test(rawUrl)) {
+    reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an invalid generated image URL.', 502);
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream returned an unparseable generated image URL.', 502);
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname !== 'lh3.googleusercontent.com' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== '' ||
+    !GENERATED_IMAGE_PATH_RE.test(parsed.pathname)
+  ) {
+    reject('UNSAFE_GENERATED_IMAGE_URL', 'Upstream generated image URL failed strict Google origin verification.', 502);
+  }
+  const fullPath = parsed.pathname.includes('=') ? parsed.pathname : `${parsed.pathname}=s0`;
+  return `https://lh3.googleusercontent.com${fullPath}`;
+}
+
+export async function downloadGeneratedImage(
+  rawUrl,
+  accessToken,
+  {
+    signal,
+    timeoutMs = DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
+    maxBytes = MAX_GENERATED_IMAGE_BYTES,
+    fetchImpl = fetch,
+  } = {},
+) {
+  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
+    reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token for generated image download.', 503);
+  }
+  const targetUrl = validateGeneratedImageUrl(rawUrl);
+  if (signal?.aborted) {
+    reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499);
+  }
+  const boundedTimeoutMs = Math.max(1, Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS);
+
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal.reason || new Error('Aborted'));
+  signal?.addEventListener('abort', onAbort, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error('Generated image download timed out'));
+  }, boundedTimeoutMs);
+  timer.unref?.();
+
+  let response = null;
+  let reader = null;
+  let completed = false;
+  try {
+    response = await fetchWithProxy(
+      targetUrl,
+      {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          'user-agent': GATEWAY_USER_AGENT,
+          accept: SUPPORTED_IMAGE_MIMES.join(', '),
+        },
+        signal: controller.signal,
+      },
+      { fetchImpl },
+    );
+
+    if (response.status === 401 || response.status === 403) {
+      reject(
+        'GENERATED_IMAGE_DOWNLOAD_AUTH',
+        'Google rejected OAuth authorization while downloading the generated image.',
+        502,
+        { downloadAuthStatus: response.status, generationCommitted: true },
+      );
+    }
+    if (response.status !== 200) {
+      reject(
+        'GENERATED_IMAGE_DOWNLOAD_FAILED',
+        `Failed to download generated image (upstream HTTP ${response.status}).`,
+        502,
+        { generationCommitted: true },
+      );
+    }
+
+    const rawCt = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (rawCt && !ALLOWED_GENERATED_MIMES.has(rawCt)) {
+      reject('UNSUPPORTED_IMAGE_FORMAT', `Upstream returned unsupported image MIME type (${rawCt}).`, 502, {
+        generationCommitted: true,
+      });
+    }
+
+    const declaredLen = response.headers.get('content-length');
+    if (declaredLen !== null && (!/^\d+$/.test(declaredLen) || Number(declaredLen) > maxBytes)) {
+      reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${maxBytes}-byte safety limit.`, 502, {
+        generationCommitted: true,
+      });
+    }
+
+    const chunks = [];
+    let total = 0;
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      reject('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Upstream generated image response did not expose a readable stream.', 502, {
+        generationCommitted: true,
+      });
+    }
+    reader = response.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        reject('GENERATED_IMAGE_TOO_LARGE', `Generated image exceeds the ${maxBytes}-byte safety limit.`, 502, {
+          generationCommitted: true,
+        });
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+
+    if (total === 0) {
+      reject('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Upstream returned an empty generated image payload.', 502, {
+        generationCommitted: true,
+      });
+    }
+    const bytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+    let decoded;
+    try {
+      decoded = decodeImageBytes(bytes, rawCt || undefined);
+    } catch {
+      reject('UNSUPPORTED_IMAGE_FORMAT', 'Downloaded generated image failed magic-byte/header validation.', 502, {
+        generationCommitted: true,
+      });
+    }
+    completed = true;
+    return {
+      data: decoded.data,
+      mimeType: decoded.mimeType,
+      width: decoded.width,
+      height: decoded.height,
+    };
+  } catch (err) {
+    if (err?.code && err?.status) throw err;
+    if (signal?.aborted) reject('REQUEST_CANCELLED', 'Image download was cancelled.', 499, { generationCommitted: true });
+    if (timedOut) {
+      reject('GENERATED_IMAGE_DOWNLOAD_TIMEOUT', 'Timed out downloading generated image from Google.', 504, {
+        generationCommitted: true,
+      });
+    }
+    reject('GENERATED_IMAGE_DOWNLOAD_FAILED', 'Failed to download generated image from Google.', 502, {
+      generationCommitted: true,
+    });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+    if (!completed) {
+      try {
+        if (reader) {
+          reader.cancel().catch(() => {});
+        } else if (response?.body && !response.bodyUsed && typeof response.body.cancel === 'function') {
+          response.body.cancel().catch(() => {});
+        }
+      } catch {}
+      if (!controller.signal.aborted) {
+        try { controller.abort(); } catch {}
+      }
+    }
+    try { reader?.releaseLock?.(); } catch {}
+  }
+}
+
+function extractClientGeneratePayload(frameBytes) {
+  let outer;
+  try {
+    outer = parse(frameBytes);
+  } catch {
+    return { status: 'malformed', payload: null };
+  }
+  const ext1003 = outer.find(f => f.number === 1003 && f.wire === 2);
+  if (!ext1003 || !ext1003.payload.length) return { status: 'absent', payload: null };
+  let wrapper;
+  try {
+    wrapper = parse(ext1003.payload);
+  } catch {
+    return { status: 'malformed', payload: null };
+  }
+  const inner = wrapper.find(f => f.number === 1 && f.wire === 2);
+  if (!inner || !inner.payload.length) return { status: 'absent', payload: null };
+  return { status: 'present', payload: inner.payload };
+}
+
+function extractModelDisplayName(fields) {
+  const f = fields.find(item => item.number === 52 && item.wire === 2);
+  if (!f || !f.payload.length) return null;
+  try {
+    return f.payload.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** Phase 1: Upload reference images (if any) and run the native ProcessQuery image-generation turn.
+ * Once this resolves, upstream generation is committed and MUST NOT be replayed on download errors.
+ */
+export async function generateNativeImageAsset(
+  accessToken,
+  normalizedRequest,
+  {
+    signal,
+    deadlineAt,
+    timeoutMs = DEFAULT_IMAGE_GEN_TIMEOUT_MS,
+    uploadImages = defaultUploadNativeImages,
+    openTurn = defaultOpenDirectTurn,
+    now = Date.now,
+  } = {},
+) {
+  if (typeof accessToken !== 'string' || !accessToken || /\s/.test(accessToken)) {
+    reject('NATIVE_CREDENTIAL_REQUIRED', 'Missing OAuth access token.', 503);
+  }
+  if (signal?.aborted) {
+    reject('REQUEST_CANCELLED', 'Image generation was cancelled.', 499);
+  }
+  const effectiveDeadlineAt = Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
+  const remainingMs = () => Math.floor(effectiveDeadlineAt - now());
+  if (remainingMs() <= 0) {
+    reject('NATIVE_TURN_TIMEOUT', 'Image generation deadline expired before starting.', 504);
+  }
+
+  let uploadedImages = [];
+  if (Array.isArray(normalizedRequest.images) && normalizedRequest.images.length > 0) {
+    const uploadTimeoutMs = Math.max(1, Math.min(remainingMs(), 60_000));
+    uploadedImages = await uploadImages(accessToken, normalizedRequest.images, {
+      ...(signal ? { signal } : {}),
+      timeoutMs: uploadTimeoutMs,
+    });
+  }
+
+  const turnRemaining = remainingMs();
+  if (turnRemaining <= 0) {
+    reject('NATIVE_TURN_TIMEOUT', 'Image generation deadline expired after uploading reference images.', 504);
+  }
+
+  const { modeCategory, thinkingLevel, smartModelSelection } = normalizedRequest.modelSpec;
+  const turn = openTurn(accessToken, {
+    messages: [{ role: 'user', content: normalizedRequest.effectivePrompt }],
+    images: uploadedImages,
+    modeCategory,
+    thinkingLevel,
+    smartModelSelection,
+    temporaryChat: true,
+    allowNativeTools: true,
+    nativeToolMode: 'image_generation',
+    timeoutMs: Math.max(1, Math.min(turnRemaining, 600_000)),
+    signal,
+  });
+
+  let latestImages = [];
+  let latestText = '';
+  let attribution = null;
+  let modelDisplayName = null;
+  let endEvent = null;
+  let hadMalformedFrame = false;
+
+  try {
+    for await (const ev of turn.events) {
+      if (ev.type === 'frame') {
+        const extracted = extractClientGeneratePayload(ev.bytes);
+        if (extracted.status === 'malformed') {
+          hadMalformedFrame = true;
+          continue;
+        }
+        if (extracted.status !== 'present') continue;
+        let fields;
+        try {
+          fields = parse(extracted.payload);
+        } catch {
+          hadMalformedFrame = true;
+          continue;
+        }
+        try {
+          const decoded = decodeClientGenerateResponseFields(fields);
+          if (decoded.attribution) attribution = decoded.attribution;
+          const text = decoded.models?.[0]?.text;
+          if (typeof text === 'string' && text.length) latestText = text;
+        } catch {
+          hadMalformedFrame = true;
+        }
+        const displayName = extractModelDisplayName(fields);
+        if (displayName) modelDisplayName = displayName;
+        const detailed = decodeGeneratedImagesDetailed(fields);
+        if (detailed.malformed) hadMalformedFrame = true;
+        if (detailed.images.length > 0) {
+          latestImages = detailed.images;
+        }
+      } else if (ev.type === 'end') {
+        endEvent = ev;
+      }
+    }
+  } catch (err) {
+    if (latestImages.length > 0 && err && typeof err === 'object') {
+      err.generationCommitted = true;
+    }
+    throw err;
+  } finally {
+    try { turn.cancel?.(); } catch {}
+  }
+
+  const terminalError = classifyNativeTurnEnd(endEvent, { signal });
+  if (terminalError) {
+    if (latestImages.length > 0 && typeof terminalError === 'object') {
+      terminalError.generationCommitted = true;
+    }
+    throw terminalError;
+  }
+
+  if (!latestImages.length) {
+    if (hadMalformedFrame) {
+      reject(
+        'NATIVE_IMAGE_RESPONSE_INVALID',
+        'Upstream Gemini response contained a malformed image-generation protobuf payload.',
+        502,
+      );
+    }
+    const cleanedText = sanitizeUpstreamMessage(
+      latestText.replace(IMAGE_PLACEHOLDER_RE, '').trim(),
+    );
+    const reason = cleanedText
+      ? `Gemini did not produce an image: ${cleanedText}`
+      : 'Gemini completed the turn without producing a generated image.';
+    reject('IMAGE_GENERATION_NO_IMAGE', reason, cleanedText ? 422 : 502);
+  }
+
+  return {
+    created: Math.floor(now() / 1000),
+    model: normalizedRequest.model,
+    attribution: attribution || (modelDisplayName ? `Used ${modelDisplayName} model` : null),
+    modelDisplayName: modelDisplayName || null,
+    assets: latestImages,
+  };
+}
+
+/** Orchestrates Phase 1 (generation) and Phase 2 (same-account download with optional
+ * download-only OAuth refresh retry so a committed generation is never replayed).
+ */
+export async function runNativeImageGeneration(
+  accessToken,
+  normalizedRequest,
+  {
+    signal,
+    deadlineAt,
+    timeoutMs = DEFAULT_IMAGE_GEN_TIMEOUT_MS,
+    downloadTimeoutMs = DEFAULT_GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
+    maxBytes = MAX_GENERATED_IMAGE_BYTES,
+    refreshAccessToken,
+    uploadImages = defaultUploadNativeImages,
+    openTurn = defaultOpenDirectTurn,
+    downloadImage = downloadGeneratedImage,
+    now = Date.now,
+  } = {},
+) {
+  const effectiveDeadlineAt = Number.isFinite(deadlineAt) ? deadlineAt : now() + timeoutMs;
+  const generated = await generateNativeImageAsset(accessToken, normalizedRequest, {
+    signal,
+    deadlineAt: effectiveDeadlineAt,
+    timeoutMs,
+    uploadImages,
+    openTurn,
+    now,
+  });
+
+  const selected = generated.assets[0];
+  const computeDownloadBudget = () => {
+    const left = Math.floor(effectiveDeadlineAt - now());
+    if (left <= 0) {
+      reject('GENERATED_IMAGE_DOWNLOAD_TIMEOUT', 'Image generation deadline expired before download completed.', 504, {
+        generationCommitted: true,
+      });
+    }
+    return Math.max(1, Math.min(left, downloadTimeoutMs));
+  };
+
+  let downloaded;
+  try {
+    downloaded = await downloadImage(selected.url, accessToken, {
+      signal,
+      timeoutMs: computeDownloadBudget(),
+      maxBytes,
+    });
+  } catch (err) {
+    const isDownloadAuth =
+      err?.code === 'GENERATED_IMAGE_DOWNLOAD_AUTH' ||
+      (err?.code === 'NATIVE_PERMISSION_OR_AUTH' && err?.generationCommitted === true);
+    if (isDownloadAuth && typeof refreshAccessToken === 'function' && !signal?.aborted) {
+      let freshToken;
+      try {
+        freshToken = await refreshAccessToken();
+      } catch {
+        reject(
+          'GENERATED_IMAGE_DOWNLOAD_FAILED',
+          'Image was generated, but refreshing OAuth authorization for download failed.',
+          502,
+          { generationCommitted: true },
+        );
+      }
+      try {
+        downloaded = await downloadImage(selected.url, freshToken, {
+          signal,
+          timeoutMs: computeDownloadBudget(),
+          maxBytes,
+        });
+      } catch (retryErr) {
+        if (retryErr?.code === 'GENERATED_IMAGE_DOWNLOAD_AUTH') {
+          reject(
+            'GENERATED_IMAGE_DOWNLOAD_FAILED',
+            'Image was generated, but Google rejected OAuth authorization on download retry.',
+            502,
+            { generationCommitted: true },
+          );
+        }
+        throw retryErr;
+      }
+    } else if (isDownloadAuth) {
+      reject(
+        'GENERATED_IMAGE_DOWNLOAD_FAILED',
+        'Image was generated, but Google rejected OAuth authorization while downloading the image.',
+        502,
+        { generationCommitted: true },
+      );
+    } else {
+      throw err;
+    }
+  }
+
+  return {
+    created: generated.created,
+    model: generated.model,
+    attribution: generated.attribution,
+    modelDisplayName: generated.modelDisplayName,
+    images: [
+      {
+        data: downloaded.data,
+        mimeType: downloaded.mimeType,
+        width: downloaded.width,
+        height: downloaded.height,
+        ...(selected.imageId ? { imageId: selected.imageId } : {}),
+        ...(selected.generator ? { generator: selected.generator } : {}),
+      },
+    ],
+  };
+}

@@ -1,10 +1,20 @@
+export const DEFAULT_MAX_PROMPT_TOOLS = 256;
+export const MIN_PROMPT_TOOLS = 1;
+export const MAX_PROMPT_TOOLS = 512;
+export const DEFAULT_MAX_TOOL_DECLARATION_BYTES = 512 * 1024;
+export const MIN_TOOL_DECLARATION_BYTES = 16 * 1024;
+export const MAX_TOOL_DECLARATION_BYTES = 1024 * 1024;
+export const MAX_TOOL_DECLARATION_NODES = 32768;
+export const GATEWAY_MAX_TOOLS_ENV = 'GATEWAY_MAX_TOOLS';
+export const GATEWAY_MAX_TOOL_DECLARATION_BYTES_ENV = 'GATEWAY_MAX_TOOL_DECLARATION_BYTES';
+
 export const PROMPT_TOOL_LIMITS = Object.freeze({
   bytes: 256 * 1024,
-  declarationBytes: 512 * 1024,
+  declarationBytes: DEFAULT_MAX_TOOL_DECLARATION_BYTES,
   depth: 16,
   nodes: 4096,
-  declarationNodes: 16384,
-  tools: 256,
+  declarationNodes: Math.floor(DEFAULT_MAX_TOOL_DECLARATION_BYTES / 32),
+  tools: DEFAULT_MAX_PROMPT_TOOLS,
   work: 65536,
 });
 const LIMITS = PROMPT_TOOL_LIMITS;
@@ -13,6 +23,56 @@ function error(code, message = code, status = 400, param = null) {
   const e = new Error(message); e.code = code; e.status = status;
   if (param !== null) e.param = param;
   return e;
+}
+
+function parseBoundedIntEnv(raw, min, max, errorCode) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw error(errorCode);
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) throw error(errorCode);
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw error(errorCode);
+  return parsed;
+}
+
+export function parseMaxToolsEnv(raw) {
+  return parseBoundedIntEnv(raw, MIN_PROMPT_TOOLS, MAX_PROMPT_TOOLS, 'INVALID_MAX_TOOLS');
+}
+
+export function parseMaxToolDeclarationBytesEnv(raw) {
+  return parseBoundedIntEnv(raw, MIN_TOOL_DECLARATION_BYTES, MAX_TOOL_DECLARATION_BYTES, 'INVALID_MAX_TOOL_DECLARATION_BYTES');
+}
+
+export function resolvePromptToolLimits(options = undefined) {
+  if (options === undefined || options === null) return LIMITS;
+  if (options === LIMITS) return LIMITS;
+  if (typeof options !== 'object' || Array.isArray(options)) throw error('INVALID_TOOL_LIMITS');
+  const rawTools = options.maxTools !== undefined ? options.maxTools : options.tools;
+  const rawBytes = options.maxDeclarationBytes !== undefined ? options.maxDeclarationBytes : options.declarationBytes;
+  const tools = rawTools === undefined ? DEFAULT_MAX_PROMPT_TOOLS : rawTools;
+  const declarationBytes = rawBytes === undefined ? DEFAULT_MAX_TOOL_DECLARATION_BYTES : rawBytes;
+  if (!Number.isSafeInteger(tools) || tools < MIN_PROMPT_TOOLS || tools > MAX_PROMPT_TOOLS) {
+    throw error('INVALID_MAX_TOOLS');
+  }
+  if (!Number.isSafeInteger(declarationBytes) || declarationBytes < MIN_TOOL_DECLARATION_BYTES || declarationBytes > MAX_TOOL_DECLARATION_BYTES) {
+    throw error('INVALID_MAX_TOOL_DECLARATION_BYTES');
+  }
+  if (tools === LIMITS.tools && declarationBytes === LIMITS.declarationBytes) return LIMITS;
+  const declarationNodes = Math.min(MAX_TOOL_DECLARATION_NODES, Math.floor(declarationBytes / 32));
+  return Object.freeze({
+    ...LIMITS,
+    tools,
+    declarationBytes,
+    declarationNodes,
+  });
+}
+
+export function resolvePromptToolLimitsEnv(env = {}) {
+  const src = env && typeof env === 'object' ? env : {};
+  const maxTools = parseMaxToolsEnv(src[GATEWAY_MAX_TOOLS_ENV]);
+  const maxDeclarationBytes = parseMaxToolDeclarationBytesEnv(src[GATEWAY_MAX_TOOL_DECLARATION_BYTES_ENV]);
+  return resolvePromptToolLimits({ maxTools, maxDeclarationBytes });
 }
 const declaration = (message) => error('INVALID_TOOL_DECLARATION', message);
 const badSchema = (message) => error('UNSUPPORTED_TOOL_SCHEMA', message);
@@ -240,17 +300,18 @@ function deepFreeze(value) {
   return value;
 }
 
-export function compilePromptTools(tools = []) {
+export function compilePromptTools(tools = [], toolLimits = undefined) {
   if (!Array.isArray(tools)) throw declaration('Tools must be an array');
-  if (tools.length > LIMITS.tools) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.count');
+  const limits = toolLimits === undefined ? LIMITS : resolvePromptToolLimits(toolLimits);
+  if (tools.length > limits.tools) throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.count');
   const state = { nodes: 0 };
   jsonTree(tools, state, 0, new Set(), LIMITS.depth * 3 + 4, {
-    maxNodes: LIMITS.declarationNodes,
-    maxBytes: LIMITS.declarationBytes,
+    maxNodes: limits.declarationNodes,
+    maxBytes: limits.declarationBytes,
     paramPrefix: 'tools',
   });
   let text; try { text = JSON.stringify(tools); } catch { throw declaration('Tools are not JSON serializable'); }
-  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > LIMITS.declarationBytes) {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > limits.declarationBytes) {
     throw error('TOOL_SIZE_LIMIT', 'TOOL_SIZE_LIMIT', 400, 'tools.bytes');
   }
   const out = new Map();

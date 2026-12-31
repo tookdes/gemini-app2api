@@ -1,5 +1,5 @@
 import { CANONICAL_BUILT } from "../openai-contract.mjs";
-import { buildContinuationPlan } from "./continuation-cache.mjs";
+import { buildContinuationPlan, COMMIT_REJECTION_REASONS } from "./continuation-cache.mjs";
 
 export const GATEWAY_PRE_OUTPUT_CONTINUATION_FALLBACK_CODES = Object.freeze(new Set([
   "CONTINUATION_STALE_HANDLE",
@@ -28,6 +28,17 @@ export function parseOptInBooleanEnv(value) {
 export function resolveOptInBoolean(explicitConfig, envValue) {
   if (typeof explicitConfig === "boolean") return explicitConfig;
   return parseOptInBooleanEnv(envValue);
+}
+
+export function parseOptOutBooleanEnv(value) {
+  if (typeof value !== "string") return true;
+  const raw = value.trim().toLowerCase();
+  return raw !== "0" && raw !== "false";
+}
+
+export function resolveOptOutBoolean(explicitConfig, envValue) {
+  if (typeof explicitConfig === "boolean") return explicitConfig;
+  return parseOptOutBooleanEnv(envValue);
 }
 
 /**
@@ -64,6 +75,8 @@ export function createContinuationTurn({
   let winningAccountId = null;
   let cachedPromptChars = 0;
   let lookupRecorded = false;
+  let lastCommitRejection = null;
+  let commitSettled = false;
 
   if (active) {
     if (!continuationPlan?.eligible) {
@@ -102,6 +115,12 @@ export function createContinuationTurn({
     },
     get usedDelta() {
       return winningUsedDelta;
+    },
+
+    // Fixed-string reason the post-delivery commit was refused (null when it committed
+    // or when prefix caching never ran for this request). Never carries content.
+    get commitRejection() {
+      return lastCommitRejection;
     },
 
     async runAttempt({
@@ -247,45 +266,63 @@ export function createContinuationTurn({
     },
 
     commit(result, { incomplete = false } = {}) {
-      if (!active || signal?.aborted || incomplete || !result) {
+      const reject = (reason) => {
+        lastCommitRejection = COMMIT_REJECTION_REASONS.has(reason) ? reason : "no_handle";
+        cache?.recordCommitRejection?.(lastCommitRejection);
+        return false;
+      };
+      const refuse = (reason) => {
         if (lease && !leaseSettled) {
           lease.invalidate();
           leaseSettled = true;
         }
-        return false;
+        return reject(reason);
+      };
+      // `bypass` requests were never eligible, and `!active` covers a disabled cache and
+      // non-public surfaces: neither is a commit refusal worth counting.
+      if (!active || status === "bypass" || commitSettled) return false;
+      commitSettled = true;
+      if (signal?.aborted || incomplete || !result) return refuse(signal?.aborted ? "aborted" : "incomplete");
+      const deltaArmed = Boolean(winningUsedDelta && lease && !leaseSettled);
+      const seedArmed = Boolean(winningShouldSeed && winningSeedGuard && winningAccountId);
+      // Check the armed state first: a recovery retry or account-switched fallback runs
+      // with captureContinuation false, which used to be miscounted as "no_handle".
+      if (!deltaArmed && !seedArmed) return refuse("seed_not_armed");
+      if (!isEnabled()) return refuse("disabled");
+      if (!result.continuationHandle) {
+        return refuse(
+          typeof result.continuationHandleRejection === "string" && result.continuationHandleRejection
+            ? result.continuationHandleRejection
+            : "no_handle",
+        );
       }
       const nextPrefixHash = continuationPlan?.computeNextPrefixHash({
         role: "assistant",
         content: result.content ?? "",
         tool_calls: result.calls ?? [],
       });
-      if (result.continuationHandle && nextPrefixHash && isEnabled()) {
-        if (winningUsedDelta && lease && !leaseSettled) {
-          const ok = lease.commit({
-            nextPrefixHash,
-            nextContBytes: result.continuationHandle.bytes,
-            nextConvId: result.continuationHandle.conversationId,
-            savedWireBytes: winningSavedWireBytes,
-          });
-          leaseSettled = true;
-          return ok;
-        }
-        if (winningShouldSeed && winningSeedGuard && winningAccountId) {
-          return cache.commitSeed({
-            owner,
-            partition,
-            accountId: winningAccountId,
-            nextPrefixHash,
-            contBytes: result.continuationHandle.bytes,
-            convId: result.continuationHandle.conversationId,
-            guard: winningSeedGuard,
-          });
-        }
-      } else if (lease && !leaseSettled) {
-        lease.invalidate();
+      if (!nextPrefixHash) return refuse("no_next_hash");
+      if (deltaArmed) {
+        const ok = lease.commit({
+          nextPrefixHash,
+          nextContBytes: result.continuationHandle.bytes,
+          nextConvId: result.continuationHandle.conversationId,
+          savedWireBytes: winningSavedWireBytes,
+          onReject: reject,
+        });
         leaseSettled = true;
+        return ok;
       }
-      return false;
+      return cache.commitSeed({
+        owner,
+        partition,
+        accountId: winningAccountId,
+        nextPrefixHash,
+        contBytes: result.continuationHandle.bytes,
+        convId: result.continuationHandle.conversationId,
+        guard: winningSeedGuard,
+        onReject: reject,
+      });
     },
 
     dispose() {

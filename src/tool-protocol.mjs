@@ -148,9 +148,9 @@ function readOnlyRegistry(map) {
  * PI unions, lengths, arrays, free objects and local definition refs are supported.
  * Strict is an inert client hint; caller execution and tool-choice checks remain.
  */
-export function compileToolPolicy(tools = [], choice = 'auto') {
+export function compileToolPolicy(tools = [], choice = 'auto', toolLimits = undefined) {
   let registry;
-  try { registry = compilePromptTools(tools); }
+  try { registry = compilePromptTools(tools, toolLimits); }
   catch (error) { throw protocolError(error.code || 'INVALID_TOOLS', 400, error.param ?? null); }
   let forced = null;
   if (plainObject(choice)) {

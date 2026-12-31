@@ -13,6 +13,7 @@ import {
 } from "./gateway/state.mjs";
 import { createGateway, parseProbeHosts, parseChatStreamThoughtsEnv } from "./gateway/app.mjs";
 import { resolveNativeSearchMaxPromptBytes } from "./openai-contract.mjs";
+import { resolvePromptToolLimitsEnv } from "./prompt-tool-schema.mjs";
 import { loadLocalEnvironment } from "./gateway/environment.mjs";
 import { parseRoutingAccountIds, parseAccountOrder } from './gateway/routing-policy.mjs';
 import { HTTP2_PING_INTERVAL_ENV, parseHttp2PingIntervalEnv } from './gateway/native-transport.mjs';
@@ -52,6 +53,7 @@ try {
   const queueMaxPendingDefault = parseQueueMaxPendingEnv(process.env.GATEWAY_QUEUE_MAX_PENDING);
   const downgradeBackoffRetriesDefault = parseDowngradeBackoffRetriesEnv(process.env.GATEWAY_DOWNGRADE_BACKOFF_RETRIES);
   const nativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES);
+  const toolLimits = resolvePromptToolLimitsEnv(process.env);
   store = new StateStore({
     nativeYoutubeDefault,
     prefixCacheDefault,
@@ -125,7 +127,7 @@ try {
   const automaticRecovery = process.env.GATEWAY_AUTOMATIC_RECOVERY;
   if (automaticRecovery !== undefined && !['0', '1'].includes(automaticRecovery)) throw fault('INVALID_AUTOMATIC_RECOVERY');
   const chatStreamThoughts = parseChatStreamThoughtsEnv(process.env.GATEWAY_CHAT_STREAM_THOUGHTS);
-  // Fail fast on an invalid HTTP/2 keepalive or prefix-cache capacity override.
+  // Fail fast on invalid HTTP/2 keepalive or prefix-cache capacity overrides.
   parseHttp2PingIntervalEnv(process.env[HTTP2_PING_INTERVAL_ENV]);
   const prefixCacheLimits = resolvePrefixCacheLimitsEnv(process.env);
   store.ensureInitialized();
@@ -146,6 +148,7 @@ try {
     nativeSearchMaxPromptBytes,
     chatStreamThoughts,
     prefixCacheLimits,
+    toolLimits,
   });
   const origin = await app.listen(settings);
   let stopping = false;

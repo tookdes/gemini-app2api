@@ -58,8 +58,8 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
           ]),
         ),
         v(9, 1),
-        str(30, 'Used 4 Hydrogen model'),
-        v(41, 1),
+        str(30, 'Used auto model selection'),
+        v(41, 6),
         v(42, 1),
         m(8, m(2, Buffer.concat([str(1, 'google'), v(3, 4)]))),
       ]),
@@ -172,7 +172,7 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.equal(lfiBody.result.isError, true);
   assert.match(lfiBody.result.content[0].text, /LOCAL_IMAGE_PATH_DISABLED/);
 
-  // 5. gemini_search routes native_search through Gateway pool using gemini-hydrogen and formats verified Markdown sources
+  // 5. gemini_search routes native_search through Gateway pool using gemini-auto and formats verified Markdown sources
   let seenSearchOpts = null;
   f.robin.openTurn = (_token, opts) => {
     seenSearchOpts = opts;
@@ -196,8 +196,11 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   });
   const searchBody = await searchRes.json();
   assert.equal(searchBody.result.isError, undefined, searchBody.result.content?.[0]?.text);
-  assert.equal(seenSearchOpts.modeCategory, 1);
-  assert.equal(seenSearchOpts.thinkingLevel, 1);
+  assert.equal(seenSearchOpts.modeCategory, null);
+  assert.equal(seenSearchOpts.thinkingLevel, null);
+  assert.equal(seenSearchOpts.smartModelSelection, true);
+  assert.equal(seenSearchOpts.temporaryChat, true);
+  assert.equal(searchBody.result._meta.model, 'gemini-auto');
   assert.equal(seenSearchOpts.allowNativeTools, true);
   assert.match(searchBody.result.content[0].text, /Grounded gateway answer\./);
   assert.match(searchBody.result.content[0].text, /### Sources/);
@@ -370,6 +373,29 @@ test('Gateway POST /mcp enforces API key auth, Streamable HTTP lifecycle, LFI bl
   assert.equal(sc.tiers[0].windows[2].avgRemainingPercent, 75);
   assert.equal(sc.tiers[1].windows[0].avgRemainingPercent, 100);
   assert.equal(JSON.stringify(sc).includes('@'), false);
+
+  // 12b. Disabled accounts are excluded from gemini_quota totals, tiers, and quota snapshots
+  f.store.data.accounts[1].enabled = false;
+  f.store.save();
+  try {
+    const disabledQuotaBody = await (await f.api('/mcp', {
+      method: 'POST',
+      body: { jsonrpc: '2.0', id: 1021, method: 'tools/call', params: { name: 'gemini_quota', arguments: {} } },
+    })).json();
+    const dsc = disabledQuotaBody.result.structuredContent;
+    assert.equal(dsc.totalAccounts, 1);
+    assert.equal(dsc.eligibleAccounts, 1);
+    assert.equal(dsc.snapshotCount, 1);
+    assert.deepEqual(dsc.tiers.map((t) => t.tier), ['pro']);
+    assert.equal(dsc.tiers[0].accountCount, 1);
+    assert.equal(dsc.tiers[0].windows[0].avgRemainingPercent, 90);
+    assert.match(disabledQuotaBody.result.content[0].text, /Eligible accounts: 1 \/ 1 total/);
+    assert.match(disabledQuotaBody.result.content[0].text, /1 account\(s\) recorded/);
+    assert.doesNotMatch(disabledQuotaBody.result.content[0].text, /\bplus\b/i);
+  } finally {
+    f.store.data.accounts[1].enabled = true;
+    f.store.save();
+  }
 
   // 13. Gateway POST /mcp preserves -32601 Method not found for resources/list and resources/read (standalone UI stays isolated)
   const gwResList = await (await f.api('/mcp', {

@@ -6,9 +6,10 @@
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { parse } from '../native-wire/protobuf.mjs';
-import { decodeClientGenerateResponseFields, decodeContinuationResponse } from '../native-wire/robin-current.mjs';
+import { decodeClientGenerateResponseFields, decodeContinuationResponse, inspectNativeToolReports } from '../native-wire/robin-current.mjs';
 import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, createToolCallSplitter, validateToolCompletion } from './tool-protocol.mjs';
-import { temporaryChatForAccountModel, MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
+import { resolvePromptToolLimits } from './prompt-tool-schema.mjs';
+import { temporaryChatForAccountModel, MODEL_ALIASES, MODEL_ATTRIBUTION, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, ATTRIBUTION_TESTS, PROMPT_MAX_BYTES, CANONICAL_BUILT, requiresAttribution, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse, temporaryChatForMode } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
 import { safeNativeEvidence } from './gateway/native-evidence.mjs';
 import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
@@ -37,9 +38,7 @@ const failWithEvidence = (code, evidence) => {
   throw Object.assign(protocolError(code, 502), { nativeEvidence: evidence });
 };
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-const HYDROGEN_ATTRIBUTION = /\bhydrogen\b/i;
-const NEON_ATTRIBUTION = /\bneon\b/i;
-const CARBON_ATTRIBUTION = /\bcarbon\b/i;
+
 const ASYNC_DEEP_THINK_PLACEHOLDER_RE = /^\s*I'm on it\.\s*Responses with Deep Think can take some time, so check back in a bit\.\s*https?:\/\/googleusercontent\.com\/agentic_processing_chip\/\d+\s*$/i;
 const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
 const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
@@ -101,21 +100,29 @@ function one(fields, number) {
   if (found.length > 1) fail('INVALID_NATIVE_RESPONSE');
   return found[0];
 }
-function extractContinuationHandle(bytes) {
-  if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) return null;
+// Bounded, privacy-safe classification of why a 1014 continuation handle was
+// unusable. Long conversations grow the opaque payload past the 4 KiB cap, which
+// used to look exactly like "the upstream sent no handle at all" (seeds stay 0).
+function decodeContinuationHandle(bytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) return { handle: null, reason: null };
   let outer;
-  try { outer = parse(bytes); } catch { return null; }
+  try { outer = parse(bytes); } catch { return { handle: null, reason: null }; }
   const ext = outer.find(field => field.number === 1014 && field.wire === 2);
-  if (!ext) return null;
+  if (!ext) return { handle: null, reason: null };
   let decoded;
-  try { decoded = decodeContinuationResponse(ext.payload); } catch { return null; }
-  if (!decoded || !decoded.conversationId || !Buffer.isBuffer(decoded.bytes)) return null;
-  if (decoded.conversationId.length > MAX_CONVERSATION_ID_LENGTH || decoded.bytes.length === 0 || decoded.bytes.length > MAX_CONTINUATION_BYTES) {
-    return null;
+  try { decoded = decodeContinuationResponse(ext.payload); } catch { return { handle: null, reason: 'malformed_handle' }; }
+  if (!decoded || !Buffer.isBuffer(decoded.bytes)) return { handle: null, reason: 'malformed_handle' };
+  if (typeof decoded.conversationId !== 'string' || decoded.conversationId.length === 0 || decoded.conversationId.length > MAX_CONVERSATION_ID_LENGTH) {
+    return { handle: null, reason: 'invalid_conv_id' };
   }
-  return { conversationId: decoded.conversationId, bytes: decoded.bytes };
+  if (decoded.bytes.length === 0) return { handle: null, reason: 'malformed_handle' };
+  if (decoded.bytes.length > MAX_CONTINUATION_BYTES) return { handle: null, reason: 'handle_too_large' };
+  return { handle: { conversationId: decoded.conversationId, bytes: decoded.bytes }, reason: null };
 }
-function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false } = {}) {
+function extractContinuationHandle(bytes) {
+  return decodeContinuationHandle(bytes).handle;
+}
+function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false, nativeToolTurn = false } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(parse(bytes), 1003);
   if (!wrapper) return null; // Opaque continuation handles deliberately ignored.
@@ -131,6 +138,13 @@ function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = fals
   }
   const info = decodeClientGenerateResponseFields(fields, { includeModels: false });
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
+  // Search/YouTube inspect typed reports in their buffered wrapper. Ordinary
+  // turns permit no native invocations, including when using caller functions.
+  if (!nativeToolTurn && fields.some(f => f.number === 6 || f.number === 8)) {
+    let unexpected = true;
+    try { unexpected = inspectNativeToolReports(fields).unexpected > 0; } catch {}
+    if (unexpected) fail('UNSUPPORTED_NATIVE_TOOL_REPORT');
+  }
   for (const n of [9, 11]) {
     const flag = one(fields, n);
     if (flag && (flag.wire !== 0 || flag.payload.length !== 1 || flag.payload[0] > 1)) fail('INVALID_NATIVE_RESPONSE');
@@ -205,6 +219,8 @@ const validateIdleMs = (value, name) => {
 };
 const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
 export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
+// Only the internal Search/YouTube transport wrapper owns report classification.
+export const INSPECTED_TOOL_REPORTS = Symbol('inspectedToolReports');
 
 export class NativeDirectProvider {
   constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, nativeTaskBridge = null, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
@@ -287,9 +303,16 @@ export class NativeDirectProvider {
   async runTurn(accountId, canonicalChatBody, onDelta = () => {}, context = {}) {
     const timeoutMs = context.timeoutMs ?? this.timeoutMs;
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) fail('INVALID_TIMEOUT', 400);
+    const resolvedContextToolLimits = context.toolLimits === undefined ? undefined : resolvePromptToolLimits(context.toolLimits);
+    const effectiveToolLimits = resolvedContextToolLimits ?? canonicalChatBody?.[CANONICAL_BUILT]?.toolLimits;
+    const preToolLimitsMatch =
+      resolvedContextToolLimits === undefined ||
+      (canonicalChatBody?.[CANONICAL_BUILT]?.toolLimits?.tools === resolvedContextToolLimits.tools &&
+        canonicalChatBody?.[CANONICAL_BUILT]?.toolLimits?.declarationBytes === resolvedContextToolLimits.declarationBytes);
     const body =
       context.preNormalized === true &&
       canonicalChatBody?.[CANONICAL_BUILT]?.allowAutoModel === this.allowAutoModel &&
+      preToolLimitsMatch &&
       (!canonicalChatBody.native_search ||
         context.nativeSearchMaxPromptBytes === undefined ||
         canonicalChatBody?.[CANONICAL_BUILT]?.nativeSearchMaxPromptBytes === context.nativeSearchMaxPromptBytes)
@@ -297,11 +320,14 @@ export class NativeDirectProvider {
         : normalizeChatRequest(canonicalChatBody, {
             allowAutoModel: this.allowAutoModel,
             ...(context.nativeSearchMaxPromptBytes !== undefined ? { nativeSearchMaxPromptBytes: context.nativeSearchMaxPromptBytes } : {}),
+            ...(effectiveToolLimits !== undefined ? { toolLimits: effectiveToolLimits } : {}),
             ...(context.imageCache ? { _imageCache: context.imageCache } : {}),
           });
     if (body.native_search) return this.runNativeSearch(accountId, body, onDelta, { ...context, timeoutMs });
     if (body.native_youtube) return this.runNativeTool(accountId, body, onDelta, { ...context, timeoutMs });
-    const temporaryChat = temporaryChatForAccountModel(this.authManager.record?.(accountId), body.model);
+    const temporaryChat = typeof this.authManager.record === "function"
+      ? temporaryChatForAccountModel(this.authManager.record(accountId), body.model)
+      : this.nativeTaskBridge ? true : temporaryChatForMode(MODEL_MODES[body.model]);
     // Native Tasks enables Google's native tools; never grant that capability
     // in an ordinary conversation. Caller functions still use the prompt bridge.
     if (temporaryChat && this.nativeTaskBridge?.canHandle(body) && typeof context.owner === 'string' && context.owner) {
@@ -356,8 +382,9 @@ export class NativeDirectProvider {
     if (allowTextSnapshotReplacement && body.tools.length) fail('NATIVE_TEXT_SNAPSHOT_TOOLS_FORBIDDEN', 400);
     const built = body[CANONICAL_BUILT];
     const effectiveSearchMaxBytes = context.nativeSearchMaxPromptBytes ?? built?.nativeSearchMaxPromptBytes;
-    const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice);
-    let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy, undefined, effectiveSearchMaxBytes);
+    const effectiveToolLimits = context.toolLimits ?? built?.toolLimits;
+    const policy = isCompiledToolPolicy(built?.policy) ? built.policy : compileToolPolicy(body.tools, body.tool_choice, effectiveToolLimits);
+    let { messages, images } = built ?? buildCanonicalPrompt(body, undefined, undefined, policy, undefined, effectiveSearchMaxBytes, effectiveToolLimits);
     const continuationRequest = context.continuation && Buffer.isBuffer(context.continuation.bytes) && typeof context.continuation.expectedConvId === 'string' && context.continuation.expectedConvId.length > 0
       ? context.continuation
       : null;
@@ -375,7 +402,8 @@ export class NativeDirectProvider {
     } else {
       messages = appendRecovery(messages);
     }
-    const isAutoModel = this.allowAutoModel && body.model === 'gemini-auto';
+    const autoSearch = Boolean(body.native_search) && body.model === 'gemini-auto';
+    const isAutoModel = (this.allowAutoModel || autoSearch) && body.model === 'gemini-auto';
     const modeCategory = isAutoModel ? null : MODEL_MODES[body.model];
     const modeMatches = mode => isAutoModel
       ? (mode === null || (Number.isSafeInteger(mode) && mode >= 0 && mode <= 64))
@@ -396,19 +424,19 @@ export class NativeDirectProvider {
     context.signal?.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), timeoutMs);
     const bounded = promise => Promise.race([promise, deadline]);
-    const requiresHydrogen = body.model === 'gemini-hydrogen';
-    const requiresNeon = body.model === 'gemini-neon';
-    const requiresCarbon = body.model === 'gemini-carbon';
+    // Attribution requirements are declared once in openai-contract (mode-1 Helium and its
+    // level-pinned gemini-helium-low variant share the same FAST attribution check).
+    const requiredAttribution = requiresAttribution(body.model) ? ATTRIBUTION_TESTS[MODEL_ATTRIBUTION[body.model]] : null;
     let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
     const includeThoughts = context.includeThoughts === true && !body.native_search && !body.native_youtube;
     let reasoningContent = '', thoughtSnapshot = '', reasoningBytes = 0, sentReasoningLength = 0, thoughtEmissionDisabled = false, thoughtWrapped12_1_1 = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
-    const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
+    const attributionMatches = value => requiredAttribution === null || requiredAttribution(value);
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
-    let capturedContinuation = null, observed1003ConvId = null, convIdConflict = false;
+    let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, convIdConflict = false, continuationHandleRejection = null;
     let continuationVerified = !continuationRequest;
     let emptyResponseReason = null, outputObserved = false, responseLimitReason = null, outputFailureReason = null;
     let firstVerifiedTextMarked = false;
@@ -760,8 +788,16 @@ export class NativeDirectProvider {
           }
           phase = 'decode';
           if (captureContinuation) {
-            const ext1014 = extractContinuationHandle(event.bytes);
+            const decoded1014 = decodeContinuationHandle(event.bytes);
+            const ext1014 = decoded1014.handle;
+            if (decoded1014.reason) {
+              // A frame carrying an unusable 1014 must fail closed: never keep an earlier
+              // cursor when the upstream has moved on to a handle we cannot store.
+              continuationHandleRejection = decoded1014.reason;
+              capturedContinuation = null;
+            }
             if (ext1014) {
+              continuationHandleRejection = null;
               if (continuationRequest) {
                 if (ext1014.conversationId !== continuationRequest.expectedConvId) {
                   try { turn?.cancel(); } catch {}
@@ -769,13 +805,17 @@ export class NativeDirectProvider {
                 }
                 continuationVerified = true;
               }
-              if (capturedContinuation && capturedContinuation.conversationId !== ext1014.conversationId) {
+              // Track the id separately from capturedContinuation: an unusable 1014 in
+              // between two valid ones clears the captured handle but must not hide the
+              // conversation switch.
+              if (observed1014ConvId && observed1014ConvId !== ext1014.conversationId) {
                 convIdConflict = true;
               }
+              observed1014ConvId = ext1014.conversationId;
               capturedContinuation = ext1014;
             }
           }
-          const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1 });
+          const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1, nativeToolTurn: turn[INSPECTED_TOOL_REPORTS] === true });
           if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
           if (captureContinuation && info?.conversationId) {
             if (continuationRequest) {
@@ -816,8 +856,8 @@ export class NativeDirectProvider {
           }
           // Final generate evidence must name the requested mode unless auto selection is enabled.
           // Prior proven rejection is sticky; an unresolved zero is not a proven downgrade.
-          if (!isAutoModel) {
-            if (observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;
+          if (!isAutoModel || autoSearch) {
+            if (!isAutoModel && observedMode !== null && observedMode !== 0 && observedMode !== modeCategory) downgrade = true;
             if (info.fallback === 1 || (info.downgradeReason !== null && info.downgradeReason !== undefined && info.downgradeReason !== 0)) downgrade = true;
           }
           if (info.thinkingLevel !== null && info.thinkingLevel !== undefined) {
@@ -1141,6 +1181,17 @@ export class NativeDirectProvider {
         capturedContinuation !== null &&
         (!observed1003ConvId || observed1003ConvId === capturedContinuation.conversationId) &&
         (!continuationRequest || (continuationVerified && continuationRequest.expectedConvId === capturedContinuation.conversationId));
+      // A valid 1014 handle can still be withheld locally (suppressed trailing output,
+      // conversation-id conflict, or a non-wire-end finish). Naming that keeps
+      // "Google sent no handle" distinct from "we declined to commit it".
+      const withheldHandleRejection =
+        cleanWireComplete || continuationHandleRejection || !capturedContinuation
+          ? continuationHandleRejection
+          : convIdConflict || (observed1003ConvId && observed1003ConvId !== capturedContinuation.conversationId)
+            ? 'conv_mismatch'
+            : outputSuppressed
+              ? 'output_suppressed'
+              : 'incomplete';
       const result = {
         ...identity,
         resolvedModeCategory: observedMode,
@@ -1152,6 +1203,7 @@ export class NativeDirectProvider {
         thinkingLevel: observedThinking,
         continued: Boolean(continuationRequest),
         ...(cleanWireComplete ? { continuationHandle: { conversationId: capturedContinuation.conversationId, bytes: Buffer.from(capturedContinuation.bytes) } } : {}),
+        ...(!cleanWireComplete && withheldHandleRejection ? { continuationHandleRejection: withheldHandleRejection } : {}),
       };
       const effort = body.reasoning_effort ?? body.reasoning?.effort;
       if (effort !== undefined) result.requestedReasoningEffort = effort;
@@ -1171,7 +1223,8 @@ export class NativeDirectProvider {
       note('provider_success');
       return result;
     } catch (error) {
-      const modeVerified = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
+      const toolRejected = error?.code === 'UNSUPPORTED_NATIVE_TOOL_REPORT' || error?.code === 'UNSUPPORTED_NATIVE_TOOL_EVENT';
+      const modeVerified = !toolRejected && !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
       // Only an accepted snapshot may authorize releasing held tool calls; a rejected
       // frame (wrong identity or failed rebase) must never promote old draft calls.
       const snapshotAccepted = !['NON_MONOTONIC_NATIVE_RESPONSE', 'INVALID_NATIVE_RESPONSE'].includes(error?.code);

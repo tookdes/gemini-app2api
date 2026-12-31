@@ -24,7 +24,8 @@ const BL = "boq_gemini-web-uiserver_20261120.16_p0";
 const SIG = "2//jkyLeqbh5nmFyM/1TSaWdaQv9jYNtCq858xN60Xi+M=";
 const CAPS = [4,33,22,6,16,19,20,38];
 const MODE = {
-  "gemini-hydrogen":["MODE_CATEGORY_FAST",1],
+  "gemini-helium":["MODE_CATEGORY_FAST",1],
+  "gemini-helium-low":["MODE_CATEGORY_FAST",1],
   "gemini-neon":["MODE_CATEGORY_PRO",3],
   "gemini-carbon":["MODE_CATEGORY_ULTRA",8],
   "gemini-flash-lite":["MODE_CATEGORY_FLASH_LITE",6],
@@ -43,7 +44,7 @@ export function isAcceptableResolvedMode(requestedMode, observedMode) {
 function webModeEvidence(summary, requested) {
   const observed = MODE_NUM[summary.resolvedModeCategory] ?? null;
   const families = [...new Set((summary.modelAttributionName || "").toLowerCase()
-    .match(/\b(?:neon|hydrogen|carbon|flash[- ]?lite)\b/g)?.map(v => v.replace(/[- ]/g, "")) ?? [])];
+    .match(/\b(?:neon|hydrogen|helium|carbon|flash[- ]?lite)\b/g)?.map(v => v === "helium" ? "hydrogen" : v.replace(/[- ]/g, "")) ?? [])];
   const expected = { 1: "hydrogen", 3: "neon", 8: "carbon", 6: "flashlite" }[observed];
   const valid = isAcceptableResolvedMode(requested, observed)
     && families.every(family => family === expected);

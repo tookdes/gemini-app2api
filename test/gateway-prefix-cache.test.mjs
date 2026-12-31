@@ -21,6 +21,7 @@ import {
   resolvePrefixCacheLimits,
   resolvePrefixCacheLimitsEnv,
 } from "../src/gateway/continuation-cache.mjs";
+import { createContinuationTurn } from "../src/gateway/continuation-turn.mjs";
 import { lengthDelimited as m, varintField as v } from "../native-wire/protobuf.mjs";
 
 const contFrame = (convId, token = "tok_opaque_1") =>
@@ -54,7 +55,7 @@ function gateControl() {
   return { promise, release };
 }
 
-test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precedence, and toggles live via Admin API", async (t) => {
+test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE=0 opt-out precedence, and toggles live via Admin API", async (t) => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "g2a-pc-state-"));
   fs.chmodSync(dir, 0o700);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -64,11 +65,11 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
   assert.equal(parsePrefixCacheEnv("0"), false);
   assert.throws(() => parsePrefixCacheEnv("yes"), { code: "INVALID_PREFIX_CACHE" });
 
-  const sEnv = new StateStore({ directory: dir, prefixCacheDefault: true });
-  assert.equal(sEnv.settings().prefixCacheEnabled, true);
-  assert.equal(Object.hasOwn(sEnv.data.settings, "prefixCacheEnabled"), false);
-  sEnv.updateSettings({ prefixCacheEnabled: false });
+  const sEnv = new StateStore({ directory: dir, prefixCacheDefault: false });
   assert.equal(sEnv.settings().prefixCacheEnabled, false);
+  assert.equal(Object.hasOwn(sEnv.data.settings, "prefixCacheEnabled"), false);
+  sEnv.updateSettings({ prefixCacheEnabled: true });
+  assert.equal(sEnv.settings().prefixCacheEnabled, true);
 
   const f = await fixture({ accountCount: 1 });
   t.after(f.close);
@@ -79,7 +80,6 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
   assert.equal(bad.status, 400);
   assert.equal((await bad.json()).error.code, "INVALID_SETTINGS");
 
-  // Default OFF: no X-Gemini-Prefix-Cache header, never passes continuation.
   const seen = [];
   f.robin.openTurn = (_token, opts) => {
     seen.push(opts);
@@ -103,26 +103,39 @@ test("prefixCacheEnabled defaults OFF, respects GATEWAY_PREFIX_CACHE env precede
   assert.equal(f.app.overview().prefixCache.enabled, false);
   assert.equal(f.app.overview().prefixCache.entries, 0);
 
-  // Toggle ON live via Admin API.
-  const onPatch = await f.admin("settings", { method: "PATCH", body: { prefixCacheEnabled: true } });
-  assert.equal(onPatch.status, 200);
-  assert.equal((await onPatch.json()).prefixCacheEnabled, true);
+  // Explicit opt-in: seeds immediately.
+  f.store.updateSettings({ prefixCacheEnabled: true });
   assert.equal(f.app.overview().prefixCache.enabled, true);
-
   const r1 = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Seed turn" }] });
   assert.equal(r1.status, 200);
   assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
   assert.equal(f.app.overview().prefixCache.entries, 1);
 
-  // Toggle OFF live -> clears in-memory cursors immediately.
+  // Toggle OFF live -> clears in-memory cursors immediately and stops capturing.
   const offPatch = await f.admin("settings", { method: "PATCH", body: { prefixCacheEnabled: false } });
   assert.equal(offPatch.status, 200);
+  assert.equal((await offPatch.json()).prefixCacheEnabled, false);
+  assert.equal(f.app.overview().prefixCache.enabled, false);
   assert.equal(f.app.overview().prefixCache.entries, 0);
+
+  // store:false is irrelevant while the toggle is off: still no capture, no header.
+  const offAgain = await sendChat(f, { model: "gemini-neon", store: false, messages: [{ role: "user", content: "Hi" }] });
+  assert.equal(offAgain.status, 200);
+  assert.equal(offAgain.headers.get("x-gemini-prefix-cache"), null);
+  assert.equal(seen[2].continuation, undefined);
+  assert.equal(f.app.overview().prefixCache.entries, 0);
+
+  // Toggle back ON live via Admin API.
+  const onPatch = await f.admin("settings", { method: "PATCH", body: { prefixCacheEnabled: true } });
+  assert.equal(onPatch.status, 200);
+  assert.equal((await onPatch.json()).prefixCacheEnabled, true);
+  assert.equal(f.app.overview().prefixCache.enabled, true);
 });
 
-test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, keeps full prompt_tokens + cached_tokens across Chat/Responses & stream/buffered", async (t) => {
+test("multi-turn seed -> delta hit sends only delta with persisted (non-temporary) chat, keeps full prompt_tokens + cached_tokens across Chat/Responses & stream/buffered", async (t) => {
   const f = await fixture({ accountCount: 1 });
   t.after(f.close);
+  assert.equal((await f.admin("accounts/acc-0", { method: "PATCH", body: { manualModelTemporaryChat: false } })).status, 200);
   f.store.updateSettings({ prefixCacheEnabled: true });
 
   const calls = [];
@@ -161,7 +174,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   const j1 = await r1.json();
   assert.equal(j1.choices[0].message.content, "Reply #1");
   assert.equal(j1.usage.prompt_tokens_details, undefined);
-  assert.equal(calls[0].temporaryChat, true);
+  assert.equal(calls[0].temporaryChat, false);
   assert.equal(calls[0].hasContinuation, false);
   assert.ok(calls[0].wireText.includes(bigSystem));
 
@@ -180,7 +193,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   assert.equal(r2.headers.get("x-gemini-prefix-cache"), "hit");
   const j2 = await r2.json();
   assert.equal(j2.choices[0].message.content, "Reply #2");
-  assert.equal(calls[1].temporaryChat, true);
+  assert.equal(calls[1].temporaryChat, false);
   assert.equal(calls[1].hasContinuation, true);
   assert.ok(!calls[1].wireText.includes(bigSystem), "Delta wire prompt must NOT resend full system ledger");
   assert.ok(calls[1].wireText.includes("Second question"));
@@ -245,7 +258,7 @@ test("multi-turn seed -> delta hit sends only delta with temporaryChat:true, kee
   assert.equal(hit.headers.get("x-gemini-prefix-cache"), "hit");
   assert.match(await hit.text(), /"cached_tokens":\s*[1-9]\d*/);
   assert.ok(!calls[5].wireText.includes(bigSystem));
-  assert.equal(calls[5].temporaryChat, true);
+  assert.equal(calls[5].temporaryChat, false);
   assert.equal(calls[5].hasContinuation, true);
 
   // The opt-in is only for the cursor. Neither endpoint may accept storage.
@@ -1774,4 +1787,759 @@ test("switching temporary mode never reuses the previous Robin prefix; same-mode
   await set(true);
   await run(true,false);
   await run(true,true);
+
+});
+
+test("seed rejection names a fixed reason in the request record and aggregate stats (missing / oversized 1014 handle)", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  // Turn 1: upstream never emits a 1014 continuation handle -> successful reply, no seed.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: responseFrame("No handle reply", { convId: "c_nohandle_1", completed: true }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+
+  const r1 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [{ role: "user", content: "First question" }],
+  });
+  assert.equal(r1.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 0);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "no_handle");
+  assert.deepEqual(f.app.overview().prefixCache.commitRejections, { no_handle: 1 });
+
+  // Turn 2: continuation handle present but over the 4096-byte cap -> handle_too_large.
+  const huge = "H".repeat(5000);
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame("c_huge_1", huge) };
+        yield { type: "frame", bytes: responseFrame("Huge handle reply", { convId: "c_huge_1", completed: true }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+
+  const r2 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [{ role: "user", content: "Second question" }],
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 0);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "handle_too_large");
+  assert.deepEqual(f.app.overview().prefixCache.commitRejections, { no_handle: 1, handle_too_large: 1 });
+
+  // A later turn with a valid handle still seeds, and successful turns carry no rejection.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame("c_ok_1", "tok_ok_1") };
+        yield { type: "frame", bytes: responseFrame("Fine reply", { convId: "c_ok_1", completed: true }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const r3 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [{ role: "user", content: "Third question" }],
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(f.app.overview().prefixCache.seeds, 1);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, undefined);
+});
+
+test("commitSeed rejects with a bounded reason and never leaks handle bytes or ids", () => {
+  const cache = new ContinuationCache({ maxEntries: 4, maxEntriesPerOwner: 2 });
+  const owner = "owner_test_1";
+  const guard = cache.captureGuard(owner, "acc_1");
+  const reasons = [];
+  const onReject = (reason) => reasons.push(reason);
+
+  // Missing / oversized handle and missing prefix hash / identity.
+  assert.equal(cache.commitSeed({ owner, partition: "", accountId: "acc_1", nextPrefixHash: "h1", contBytes: Buffer.alloc(0), convId: "c1", guard, onReject }), false);
+  assert.equal(cache.commitSeed({ owner, partition: "", accountId: "acc_1", nextPrefixHash: "h1", contBytes: Buffer.alloc(4097), convId: "c1", guard, onReject }), false);
+  assert.equal(cache.commitSeed({ owner, partition: "", accountId: "acc_1", nextPrefixHash: null, contBytes: Buffer.from("x"), convId: "c1", guard, onReject }), false);
+  assert.equal(cache.commitSeed({ owner: "", partition: "", accountId: null, nextPrefixHash: "h1", contBytes: Buffer.from("x"), convId: "c1", guard, onReject }), false);
+  // Stale guard (owner epoch bumped by revoke).
+  cache.evictByOwner(owner);
+  assert.equal(cache.commitSeed({ owner, partition: "", accountId: "acc_1", nextPrefixHash: "h1", contBytes: Buffer.from("x"), convId: "c1", guard, onReject }), false);
+  assert.deepEqual(reasons, ["no_handle", "handle_too_large", "no_next_hash", "no_identity", "guard_invalid"]);
+
+  // Valid seed succeeds and records nothing.
+  const okGuard = cache.captureGuard(owner, "acc_1");
+  assert.equal(cache.commitSeed({ owner, partition: "", accountId: "acc_1", nextPrefixHash: "h1", contBytes: Buffer.from("x"), convId: "c_ok", guard: okGuard, onReject }), true);
+  assert.equal(reasons.length, 5);
+  // Owner capacity 2: further distinct cursors evict the oldest instead of rejecting.
+  assert.equal(cache.commitSeed({ owner, partition: "", accountId: "acc_1", nextPrefixHash: "h2", contBytes: Buffer.from("x"), convId: "c_ok2", guard: okGuard, onReject }), true);
+  assert.equal(cache.commitSeed({ owner, partition: "", accountId: "acc_1", nextPrefixHash: "h3", contBytes: Buffer.from("x"), convId: "c_ok3", guard: okGuard, onReject }), true);
+  // Unknown reasons are dropped, never surfaced.
+  cache.recordCommitRejection("../../../etc/passwd");
+  assert.equal(cache.snapshot({ enabled: true }).commitRejections, undefined);
+});
+
+test("lease.commit names the specific refusal reason instead of collapsing to lease_stale", () => {
+  let now = 1_000_000;
+  const cache = new ContinuationCache({
+    maxEntries: 16,
+    maxEntriesPerOwner: 16,
+    idleTtlMs: 10_000,
+    maxAgeMs: 10_000,
+    maxTurnsPerConversation: 8,
+    now: () => now,
+  });
+  const avail = new Set(["acc-1"]);
+  let n = 0;
+  const seed = () => {
+    n++;
+    assert.equal(cache.commitSeed({ owner: "k1", partition: "", accountId: "acc-1", nextPrefixHash: `ph${n}`, contBytes: Buffer.from(`b${n}`), convId: `cv${n}`, enabledEpoch: cache.epoch }), true);
+    return { hash: `ph${n}`, convId: `cv${n}` };
+  };
+  const leaseOf = (s) => cache.acquireLease({ owner: "k1", partition: "", prefixHash: s.hash, availableAccountIds: avail });
+  const expectReject = (lease, args, reason) => {
+    const reasons = [];
+    const ok = lease.commit({ onReject: (r) => reasons.push(r), ...args });
+    assert.equal(ok, false);
+    assert.deepEqual(reasons, [reason]);
+  };
+
+  let s = seed();
+  expectReject(leaseOf(s), { nextPrefixHash: "px", nextContBytes: Buffer.from("bx"), nextConvId: "other" }, "conv_mismatch");
+  s = seed();
+  expectReject(leaseOf(s), { nextPrefixHash: "px", nextContBytes: Buffer.alloc(4097, 1), nextConvId: s.convId }, "handle_too_large");
+  s = seed();
+  expectReject(leaseOf(s), { nextPrefixHash: "px", nextContBytes: Buffer.from("bx"), nextConvId: "" }, "invalid_conv_id");
+  s = seed();
+  expectReject(leaseOf(s), { nextPrefixHash: "", nextContBytes: Buffer.from("bx"), nextConvId: s.convId }, "no_next_hash");
+
+  // A lease whose entry was cleared or evicted while outstanding is genuinely stale
+  // (every epoch-bumping API also deletes the entry), never "handle" reasons.
+  s = seed();
+  let lease = leaseOf(s);
+  cache.clear();
+  expectReject(lease, { nextPrefixHash: "px", nextContBytes: Buffer.from("bx"), nextConvId: s.convId }, "lease_stale");
+
+  s = seed();
+  lease = leaseOf(s);
+  cache.evictByOwner("k1");
+  expectReject(lease, { nextPrefixHash: "px", nextContBytes: Buffer.from("bx"), nextConvId: s.convId }, "lease_stale");
+
+  // Successful commit, then any second commit on the same lease object.
+  s = seed();
+  lease = leaseOf(s);
+  assert.equal(lease.commit({ nextPrefixHash: `ph${n}_next`, nextContBytes: Buffer.from("bx"), nextConvId: s.convId }), true);
+  // A lease is single-use: a second commit is a no-op, not a new rejection.
+  const spare = [];
+  assert.equal(lease.commit({ nextPrefixHash: "px", nextContBytes: Buffer.from("bx"), nextConvId: s.convId, onReject: (r) => spare.push(r) }), false);
+  assert.deepEqual(spare, []);
+
+  // expired: commit after maxAgeMs.
+  s = seed();
+  lease = leaseOf(s);
+  now += 20_000;
+  expectReject(lease, { nextPrefixHash: "px", nextContBytes: Buffer.from("bx"), nextConvId: s.convId }, "expired");
+});
+
+test("withheld handles name conv_mismatch, and a recovery retry names seed_not_armed", async (t) => {
+  // 1) A 1014 handle that conflicts with the 1003 conversationId is reported as conv_mismatch.
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame("c_1014_mismatch") };
+        yield { type: "frame", bytes: responseFrame("Mismatch reply", { convId: "c_1003_mismatch" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const mismatch = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Mismatch turn" }] });
+  assert.equal(mismatch.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 0);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "conv_mismatch");
+
+  // 2) Recovery retry (invalid tool JSON) runs with capture disabled: the refusal is
+  // seed_not_armed, not a missing 1014 handle.
+  const r = await fixture({ accountCount: 1, allowAutomaticRecovery: true });
+  t.after(r.close);
+  r.store.updateSettings({ prefixCacheEnabled: true });
+  let attempt = 0;
+  r.robin.openTurn = () => {
+    attempt++;
+    const n = attempt;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "frame", bytes: contFrame("c_recovered_1", "tok_recovered_1") };
+          yield {
+            type: "frame",
+            bytes: responseFrame(
+              n === 1 ? '```tool_call\n{"name":"ping","arguments":{bad}}\n```' : '```tool_call\n{"name":"ping","arguments":{}}\n```',
+              { convId: "c_recovered_1" },
+            ),
+          };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+  const recovered = await sendChat(r, {
+    model: "gemini-neon",
+    tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {}, additionalProperties: false } } }],
+    messages: [{ role: "user", content: "Run ping" }],
+  });
+  assert.equal(recovered.status, 200);
+  assert.equal(attempt, 2);
+  const row = r.app.overview().requests[0];
+  assert.equal(r.app.overview().prefixCache.seeds, 0);
+  assert.equal(row.prefixCacheCommitRejection, "seed_not_armed");
+  assert.deepEqual(r.app.overview().prefixCache.commitRejections, { seed_not_armed: 1 });
+});
+
+test("bypassed turns record no rejection, and undecodable or over-long 1014 handles are named", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  // 1) response_format bypasses the prefix cache: never counted as a commit refusal.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame("c_bypass_turn") };
+        yield { type: "frame", bytes: responseFrame('{"ok":true}', { convId: "c_bypass_turn" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const bypassed = await sendChat(f, {
+    model: "gemini-neon",
+    response_format: { type: "json_object" },
+    messages: [{ role: "user", content: "Return json" }],
+  });
+  assert.equal(bypassed.status, 200);
+  const overview = f.app.overview();
+  assert.equal(overview.prefixCache.bypasses, 1);
+  assert.equal(overview.requests[0].prefixCacheCommitRejection, undefined);
+  assert.equal(overview.prefixCache.commitRejections, undefined);
+
+  // 2) 1014 without a conversationId -> undecodable handle -> malformed_handle, no seed.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: m(1014, m(1, m(2, Buffer.from("tok_without_conv")))) };
+        yield { type: "frame", bytes: responseFrame("Undecodable handle reply", { convId: "c_undecodable_1" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const undecodable = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Undecodable handle" }] });
+  assert.equal(undecodable.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 0);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "malformed_handle");
+
+  // 3) conversationId over the 256-char cap -> invalid_conv_id.
+  const longConvId = "c".repeat(300);
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame(longConvId) };
+        yield { type: "frame", bytes: responseFrame("Long conv id reply", { convId: longConvId }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const longId = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Long conv id" }] });
+  assert.equal(longId.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 0);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "invalid_conv_id");
+});
+
+test("multiple 1014 frames: an unusable handle fails closed, and a later valid handle still seeds", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  // 1) valid conv_A -> oversized 1014 -> the turn must not seed the earlier cursor.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame("c_multi_a") };
+        yield { type: "frame", bytes: contFrame("c_multi_a", "H".repeat(5000)) };
+        yield { type: "frame", bytes: responseFrame("Oversized second handle", { convId: "c_multi_a" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const oversized = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Two 1014 frames, second oversized" }] });
+  assert.equal(oversized.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 0);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "handle_too_large");
+
+  // 2) unusable 1014 followed by a valid one -> the later handle supersedes and seeds.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: m(1014, m(1, m(2, Buffer.from("tok_no_conv")))) };
+        yield { type: "frame", bytes: contFrame("c_multi_b") };
+        yield { type: "frame", bytes: responseFrame("Good second handle", { convId: "c_multi_b" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const recovered = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Two 1014 frames, second valid" }] });
+  assert.equal(recovered.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 1);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, undefined);
+
+  // 3) valid conv_A -> unusable 1014 -> valid conv_B: the conversation switch is still a
+  // conflict even though the captured handle was cleared in between.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame("c_multi_c1") };
+        yield { type: "frame", bytes: m(1014, m(1, m(2, Buffer.from("tok_no_conv_2")))) };
+        yield { type: "frame", bytes: contFrame("c_multi_c2") };
+        yield { type: "frame", bytes: responseFrame("Switched conv", { convId: "c_multi_c2" }) };
+        yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+      },
+    },
+    cancel() {},
+  });
+  const switched = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Conversation switch mid-turn" }] });
+  assert.equal(switched.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 1);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "conv_mismatch");
+});
+
+test("complete_grace names incomplete, delta-hit rejection surfaces end-to-end, and repeat commit() is a no-op", async (t) => {
+  const f = await fixture({ accountCount: 1 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+  f.app.provider.postCompleteGraceMs = 30;
+
+  // 1) Valid 1014 + completed=true, stream never sends { type: "end" } -> complete_grace -> incomplete.
+  f.robin.openTurn = () => ({
+    events: {
+      async *[Symbol.asyncIterator]() {
+        yield { type: "frame", bytes: contFrame("c_grace_inc", "tok_grace_1") };
+        yield { type: "frame", bytes: responseFrame("Grace reply", { convId: "c_grace_inc", completed: true }) };
+        await new Promise(() => {});
+      },
+    },
+    cancel() {},
+  });
+  const graceRes = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Grace turn" }] });
+  assert.equal(graceRes.status, 200);
+  assert.equal(f.app.overview().prefixCache.seeds, 0);
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "incomplete");
+  assert.equal(f.app.overview().prefixCache.commitRejections.incomplete, 1);
+
+  // 2) Delta-hit path rejection: turn 1 seeds, turn 2 hits delta and gets oversized 1014 -> handle_too_large.
+  const ledger = "Hit-path rejection padding: " + "P".repeat(4000);
+  let turnNum = 0;
+  f.robin.openTurn = () => {
+    turnNum++;
+    const n = turnNum;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "frame", bytes: contFrame("c_hit_rej", n === 1 ? "tok_1" : "H".repeat(5000)) };
+          yield { type: "frame", bytes: responseFrame(`Hit-path reply #${n}`, { convId: "c_hit_rej", completed: true }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+  const t1 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: ledger },
+      { role: "user", content: "Turn 1" },
+    ],
+  });
+  assert.equal(t1.status, 200);
+  assert.equal(t1.headers.get("x-gemini-prefix-cache"), "seed");
+  assert.equal(f.app.overview().prefixCache.seeds, 1);
+
+  const t2 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "system", content: ledger },
+      { role: "user", content: "Turn 1" },
+      { role: "assistant", content: "Hit-path reply #1" },
+      { role: "user", content: "Turn 2" },
+    ],
+  });
+  assert.equal(t2.status, 200);
+  assert.equal(t2.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.equal(f.app.overview().requests[0].prefixCacheCommitRejection, "handle_too_large");
+  assert.equal(f.app.overview().prefixCache.commitRejections.handle_too_large, 1);
+
+  // 3) Double commit() on a settled turn is a silent no-op (never records bogus seed_not_armed).
+  const cache = new ContinuationCache({ maxEntries: 8, maxEntriesPerOwner: 4 });
+  const plan = buildContinuationPlan({
+    model: "gemini-neon",
+    messages: [{ role: "user", content: "Hello" }],
+  });
+  const turn = createContinuationTurn({
+    cache,
+    enabled: true,
+    isEnabled: () => true,
+    canonical: { model: "gemini-neon", messages: [{ role: "user", content: "Hello" }] },
+    plan,
+    owner: "k_repeat",
+  });
+  await turn.runAttempt({
+    accountId: "acc_1",
+    dispatch: async () => ({ content: "Hi", calls: [], continuationHandle: { conversationId: "c_rep", bytes: Buffer.from("tok") } }),
+  });
+  assert.equal(turn.commit({ content: "Hi", calls: [], continuationHandle: { conversationId: "c_rep", bytes: Buffer.from("tok") } }), true);
+  assert.equal(turn.commit({ content: "Hi", calls: [], continuationHandle: { conversationId: "c_rep", bytes: Buffer.from("tok") } }), false);
+  assert.equal(turn.commitRejection, null);
+  assert.equal(cache.snapshot({ enabled: true }).commitRejections, undefined);
+});
+
+test("admission queue prefers the prefix-cache cursor account over a stale session affinity", async (t) => {
+  const f = await fixture({ accountCount: 2, queueWaitMs: 5000, queueMaxPending: 16 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  const seen = [];
+  f.robin.openTurn = (_token, opts) => {
+    const idx = seen.length + 1;
+    seen.push({ hasContinuation: Buffer.isBuffer(opts.continuation), wireText: opts.messages.map(m => m.content).join("\n") });
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          // A delta continuation must echo the lease's conversation id.
+          const convId = Buffer.isBuffer(opts.continuation) ? "c_adm_1" : `c_adm_${idx}`;
+          yield { type: "frame", bytes: contFrame(convId, `tok_adm_${idx}`) };
+          yield { type: "frame", bytes: responseFrame(`Admission reply #${idx}`, { convId }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  const session = { "X-Session-ID": "admission_affinity" };
+  const convA = [{ role: "user", content: "Conversation A first question" }];
+
+  // Turn 1: conversation A seeds its cursor on whichever account the pool picks.
+  const r1 = await sendChat(f, { model: "gemini-neon", messages: convA }, session);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  const cursorAccount = f.app.overview().requests[0].accountId;
+
+  // Another conversation in the same session runs on the other account (cursor account
+  // temporarily disabled), so the session hint now points away from conversation A's cursor.
+  f.store.data.accounts.find((a) => a.id === cursorAccount).enabled = false;
+  const r2 = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Conversation B first question" }] }, session);
+  assert.equal(r2.status, 200);
+  const otherAccount = f.app.overview().requests[0].accountId;
+  assert.notEqual(otherAccount, cursorAccount);
+  f.store.data.accounts.find((a) => a.id === cursorAccount).enabled = true;
+
+  // Turn 3: conversation A's next turn must use the cursor's account and hit (delta),
+  // not the session hint's account (full replay miss) now that admission is engaged.
+  const r3 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [...convA, { role: "assistant", content: "Admission reply #1" }, { role: "user", content: "Conversation A second question" }],
+  }, session);
+  assert.equal(r3.status, 200);
+  assert.equal(f.app.overview().requests[0].accountId, cursorAccount);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "hit");
+  assert.equal(seen.at(-1).hasContinuation, true);
+});
+
+test("admission queue falls back to the session affinity account when the prefix-cache cursor account is busy", async (t) => {
+  const f = await fixture({ accountCount: 3, queueWaitMs: 5000, queueMaxPending: 16 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  const seen = [];
+  f.robin.openTurn = (_token, opts) => {
+    const idx = seen.length + 1;
+    seen.push({ hasContinuation: Buffer.isBuffer(opts.continuation) });
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          const convId = Buffer.isBuffer(opts.continuation) ? "c_fb_1" : `c_fb_${idx}`;
+          yield { type: "frame", bytes: contFrame(convId, `tok_fb_${idx}`) };
+          yield { type: "frame", bytes: responseFrame(`Fallback reply #${idx}`, { convId }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  const session = { "X-Session-ID": "admission_fallback" };
+  const convA = [{ role: "user", content: "Conversation A first question" }];
+
+  // Turn 1: conversation A seeds its cursor on whichever account the pool picks.
+  const r1 = await sendChat(f, { model: "gemini-neon", messages: convA }, session);
+  assert.equal(r1.status, 200);
+  assert.equal(r1.headers.get("x-gemini-prefix-cache"), "seed");
+  const cursorAccount = f.app.overview().requests[0].accountId;
+
+  // Occupy both execution slots of the cursor account through real reservations, so it
+  // is unavailable to the router (no store mutation, no continuation-cache eviction).
+  const held = [];
+  t.after(() => { for (const reservation of held) reservation.release(); });
+  for (let i = 0; i < 2; i++) {
+    const reservation = f.app.pool.reserveSlot("gemini-neon", { preferredAccountId: cursorAccount });
+    assert.equal(reservation?.accountId, cursorAccount);
+    held.push(reservation);
+  }
+
+  // Conversation B in the same session runs elsewhere, so remembered session affinity
+  // now points away from conversation A's cursor account.
+  const r2 = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Conversation B first question" }] }, session);
+  assert.equal(r2.status, 200);
+  const affinityAccount = f.app.overview().requests[0].accountId;
+  assert.notEqual(affinityAccount, cursorAccount);
+  const failoversBefore = f.app.pool.failovers.length;
+
+  // Turn 3: conversation A's cursor account is still busy, so the admission hint must
+  // degrade to the remembered session affinity account (pool fallback preference)
+  // rather than an arbitrary tier / rotation pick.
+  const r3 = await sendChat(f, {
+    model: "gemini-neon",
+    messages: [...convA, { role: "assistant", content: "Fallback reply #1" }, { role: "user", content: "Conversation A second question" }],
+  }, session);
+  assert.equal(r3.status, 200);
+  assert.equal(f.app.overview().requests[0].accountId, affinityAccount);
+  assert.equal(r3.headers.get("x-gemini-prefix-cache"), "miss");
+  assert.equal(seen.at(-1).hasContinuation, false);
+  // Honouring the fallback preference is not a routing deviation: no extra failover event.
+  assert.equal(f.app.pool.failovers.length, failoversBefore);
+});
+
+test("ContinuationCache snapshot purges expired entries, aggregates per-account counts, and returns clear() count", () => {
+  let now = 1_000_000;
+  const cache = new ContinuationCache({ now: () => now, idleTtlMs: 10_000, maxAgeMs: 60_000 });
+
+  assert.equal(cache.commitSeed({ owner: "owner-1", partition: "p1", accountId: "acc-0", nextPrefixHash: "h_a1", contBytes: Buffer.from("tok_a1"), convId: "c_a1", enabledEpoch: cache.epoch }), true);
+  assert.equal(cache.commitSeed({ owner: "owner-1", partition: "p1", accountId: "acc-0", nextPrefixHash: "h_a2", contBytes: Buffer.from("tok_a2"), convId: "c_a2", enabledEpoch: cache.epoch }), true);
+  assert.equal(cache.commitSeed({ owner: "owner-1", partition: "p1", accountId: "acc-1", nextPrefixHash: "h_b1", contBytes: Buffer.from("tok_b1"), convId: "c_b1", enabledEpoch: cache.epoch }), true);
+
+  // Advance a1 by 1 turn so turns differ across entries, then lease a1 so available/leased split is exercised.
+  const firstLease = cache.acquireLease({ owner: "owner-1", partition: "p1", prefixHash: "h_a1" });
+  assert.ok(firstLease);
+  assert.equal(firstLease.commit({ nextPrefixHash: "h_a1_t2", nextContBytes: Buffer.from("tok_a1_t2"), nextConvId: "c_a1" }), true);
+  const leased = cache.acquireLease({ owner: "owner-1", partition: "p1", prefixHash: "h_a1_t2" });
+  assert.ok(leased);
+
+  // includeAccounts: false omits accounts array (keeps /overview and /diagnostics contract unchanged).
+  const basic = cache.snapshot({ enabled: true });
+  assert.equal(basic.accounts, undefined);
+  assert.equal(basic.entries, 3);
+  assert.equal(basic.available, 2);
+  assert.equal(basic.leased, 1);
+  assert.equal(basic.available + basic.leased, basic.entries);
+  assert.equal(basic.idleTtlMs, 10_000);
+  assert.equal(basic.maxAgeMs, 60_000);
+
+  // includeAccounts: true returns sorted per-account aggregates matching global totals.
+  const detailed = cache.snapshot({ enabled: true, includeAccounts: true });
+  assert.deepEqual(detailed.accounts, [
+    { accountId: "acc-0", entries: 2, available: 1, leased: 1, turns: 3 },
+    { accountId: "acc-1", entries: 1, available: 1, leased: 0, turns: 1 },
+  ]);
+
+  // Advance past idle TTL: snapshot() must eagerly purge expired non-leased entries before reporting.
+  now += 15_000;
+  const afterExpiry = cache.snapshot({ enabled: true, includeAccounts: true });
+  assert.equal(afterExpiry.entries, 1);
+  assert.equal(afterExpiry.available, 0);
+  assert.equal(afterExpiry.leased, 1);
+  assert.deepEqual(afterExpiry.accounts, [
+    { accountId: "acc-0", entries: 1, available: 0, leased: 1, turns: 2 },
+  ]);
+
+  // clear() returns exact evicted count.
+  assert.equal(cache.clear(), 1);
+  assert.equal(cache.clear(), 0);
+  assert.equal(cache.snapshot({ enabled: true, includeAccounts: true }).entries, 0);
+});
+
+test("Admin /admin/api/prefix-cache inspect & manual clear: per-account isolation, leased safety, validation, CSRF, and zero convId leakage", async (t) => {
+  const f = await fixture({ accountCount: 3 });
+  t.after(f.close);
+  f.store.updateSettings({ prefixCacheEnabled: true });
+
+  let seq = 0;
+  let gateForNextTurn = null;
+  let releaseGate = null;
+  const openTurnCalls = [];
+  f.robin.openTurn = (_token, opts) => {
+    const idx = ++seq;
+    const match = Buffer.isBuffer(opts.continuation) ? opts.continuation.toString("utf8").match(/c_secret_conv_\d+/) : null;
+    const convId = match ? match[0] : `c_secret_conv_${idx}`;
+    openTurnCalls.push({ idx, hasContinuation: Buffer.isBuffer(opts.continuation) });
+    const myGate = gateForNextTurn;
+    gateForNextTurn = null;
+    return {
+      events: {
+        async *[Symbol.asyncIterator]() {
+          if (myGate) await myGate;
+          yield { type: "frame", bytes: contFrame(convId, `tok_secret_${idx}`) };
+          yield { type: "frame", bytes: responseFrame(`Reply #${idx}`, { convId }) };
+          yield { type: "end", httpStatus: 200, grpcStatus: 0 };
+        },
+      },
+      cancel() {},
+    };
+  };
+
+  // Unauthenticated access rejected with 401.
+  const unauthGet = await fetch(`${f.base}/admin/api/prefix-cache`);
+  assert.equal(unauthGet.status, 401);
+  const unauthClear = await fetch(`${f.base}/admin/api/prefix-cache/clear`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: f.base },
+    body: JSON.stringify({ scope: "all" }),
+  });
+  assert.equal(unauthClear.status, 401);
+
+  // Missing CSRF rejected with 403.
+  const noCsrf = await fetch(`${f.base}/admin/api/prefix-cache/clear`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: f.cookie, Origin: f.base },
+    body: JSON.stringify({ scope: "all" }),
+  });
+  assert.equal(noCsrf.status, 403);
+
+  // Seed two conversations on two distinct accounts by temporarily disabling the others during seed.
+  const setEnabled = (id, enabled) => {
+    const a = f.store.data.accounts.find((x) => x.id === id);
+    a.enabled = enabled;
+    a.status = enabled ? "ready" : "disabled";
+    f.store.save();
+  };
+  setEnabled("acc-1", false);
+  setEnabled("acc-2", false);
+  const rSeed0 = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Hello acc-0" }] });
+  assert.equal(rSeed0.status, 200);
+  assert.equal(rSeed0.headers.get("x-gemini-prefix-cache"), "seed");
+
+  setEnabled("acc-0", false);
+  setEnabled("acc-1", true);
+  const rSeed1 = await sendChat(f, { model: "gemini-neon", messages: [{ role: "user", content: "Hello acc-1" }] });
+  assert.equal(rSeed1.status, 200);
+  assert.equal(rSeed1.headers.get("x-gemini-prefix-cache"), "seed");
+
+  // Re-enable all 3 accounts (acc-2 stays at 0 entries).
+  setEnabled("acc-0", true);
+  setEnabled("acc-2", true);
+
+  // Inspect GET /admin/api/prefix-cache: shows all 3 pool accounts and never leaks convId/tokens.
+  const getRes = await f.admin("prefix-cache");
+  assert.equal(getRes.status, 200);
+  const pc = await getRes.json();
+  const rawText = JSON.stringify(pc);
+  assert.doesNotMatch(rawText, /c_secret_conv|tok_secret|prefixHash|contBytes|@/);
+  assert.equal(pc.enabled, true);
+  assert.equal(pc.entries, 2);
+  assert.equal(pc.available, 2);
+  assert.equal(pc.leased, 0);
+  assert.equal(pc.accounts.length, 3);
+  const byId = new Map(pc.accounts.map((a) => [a.accountId, a]));
+  assert.equal(byId.get("acc-0").entries, 1);
+  assert.equal(byId.get("acc-1").entries, 1);
+  assert.equal(byId.get("acc-2").entries, 0);
+
+  // Strict scope/accountId validation (never treats missing accountId as "all").
+  for (const [badBody, expectedCode] of [
+    [{}, "INVALID_PREFIX_CACHE_CLEAR"],
+    [{ scope: "invalid" }, "INVALID_PREFIX_CACHE_CLEAR"],
+    [{ scope: "all", accountId: "acc-0" }, "INVALID_PREFIX_CACHE_CLEAR"],
+    [{ scope: "account" }, "INVALID_PREFIX_CACHE_CLEAR"],
+    [{ scope: "account", accountId: "" }, "INVALID_PREFIX_CACHE_CLEAR"],
+    [{ scope: "account", accountId: "../bad" }, "INVALID_PREFIX_CACHE_CLEAR"],
+    [{ scope: "all", extra: true }, "UNSUPPORTED_PARAMETER"],
+  ]) {
+    const res = await f.admin("prefix-cache/clear", { method: "POST", body: badBody });
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(badBody)}`);
+    const err = await res.json();
+    assert.equal(err.error.code, expectedCode);
+  }
+
+  // Unknown accountId returns 404.
+  const notFound = await f.admin("prefix-cache/clear", { method: "POST", body: { scope: "account", accountId: "acc-does-not-exist" } });
+  assert.equal(notFound.status, 404);
+  assert.equal((await notFound.json()).error.code, "ACCOUNT_NOT_FOUND");
+
+  // Clear ONLY acc-0: zero Google RPCs fired, acc-1 stays intact!
+  const callsBeforeClear = openTurnCalls.length;
+  const clearOne = await f.admin("prefix-cache/clear", { method: "POST", body: { scope: "account", accountId: "acc-0" } });
+  assert.equal(clearOne.status, 200);
+  const clearOneJson = await clearOne.json();
+  assert.equal(clearOneJson.ok, true);
+  assert.equal(clearOneJson.scope, "account");
+  assert.equal(clearOneJson.accountId, "acc-0");
+  assert.equal(clearOneJson.cleared, 1);
+  assert.equal(clearOneJson.prefixCache.entries, 1);
+  assert.equal(openTurnCalls.length, callsBeforeClear);
+  assert.equal(f.app.overview().audit[0].action, "prefix_cache.cleared");
+  assert.equal(f.app.overview().audit[0].target, "acc-0");
+
+  // Leased safety: start a turn-2 hit on acc-1 that stays in-flight, clear acc-1 while leased,
+  // verify the in-flight request still completes 200 OK AND does not resurrect the cleared entry.
+  const gate = gateControl();
+  gateForNextTurn = gate.promise;
+  releaseGate = gate.release;
+  const inFlightPromise = sendChat(f, {
+    model: "gemini-neon",
+    messages: [
+      { role: "user", content: "Hello acc-1" },
+      { role: "assistant", content: "Reply #2" },
+      { role: "user", content: "Follow up on acc-1" },
+    ],
+  });
+  // Wait until the turn-2 request enters openTurn (entry is now leased).
+  while (openTurnCalls.length === callsBeforeClear) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const midSnap = await (await f.admin("prefix-cache")).json();
+  assert.equal(midSnap.entries, 1);
+  assert.equal(midSnap.leased, 1);
+  assert.equal(midSnap.available, 0);
+
+  // Clear all while acc-1 is leased: succeeds without aborting in-flight request.
+  const clearAll = await f.admin("prefix-cache/clear", { method: "POST", body: { scope: "all" } });
+  assert.equal(clearAll.status, 200);
+  const clearAllJson = await clearAll.json();
+  assert.equal(clearAllJson.scope, "all");
+  assert.equal(clearAllJson.cleared, 1);
+  assert.equal(clearAllJson.prefixCache.entries, 0);
+  assert.equal(f.app.overview().audit[0].action, "prefix_cache.cleared");
+  assert.equal(f.app.overview().audit[0].target, "all");
+
+  // Release the in-flight request: must still finish 200 OK, and late commit must NOT resurrect entry.
+  releaseGate();
+  const inFlightRes = await inFlightPromise;
+  assert.equal(inFlightRes.status, 200);
+  assert.equal(inFlightRes.headers.get("x-gemini-prefix-cache"), "hit");
+  const afterSnap = await (await f.admin("prefix-cache")).json();
+  assert.equal(afterSnap.entries, 0);
 });

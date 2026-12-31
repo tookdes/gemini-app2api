@@ -74,6 +74,8 @@ export function hasCanonicalBase64Tail(b64) {
   return sextet >= 0 && (sextet & 0x03) === 0;
 }
 // Structural checks only: the gateway never decompresses or renders caller images.
+// Returns [width, height, canonicalEnd] so harmless vendor metadata trailing a
+// valid PNG/JPEG/WebP container can be stripped cleanly before canonicalization.
 function dimensions(bytes, mimeType) {
   if (mimeType === 'image/png') {
     if (bytes.length < 57 || !bytes.subarray(0, 8).equals(pngMagic) || bytes.readUInt32BE(8) !== 13 || bytes.toString('latin1', 12, 16) !== 'IHDR') fail('INVALID_IMAGE_BYTES');
@@ -86,26 +88,58 @@ function dimensions(bytes, mimeType) {
       if ((type === 'IHDR' && offset !== 8) || bytes.readUInt32BE(offset + 8 + length) !== crc32(bytes.subarray(offset + 4, offset + 8 + length))) fail('INVALID_IMAGE_BYTES');
       if (type === 'IDAT' && length) hasData = true;
       offset += length + 12;
-      if (type === 'IEND') { if (length || offset !== bytes.length || !hasData) fail('INVALID_IMAGE_BYTES'); ended = true; break; }
+      if (type === 'IEND') { if (length || !hasData) fail('INVALID_IMAGE_BYTES'); ended = true; break; }
     }
     if (!ended) fail('INVALID_IMAGE_BYTES');
-    return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+    return [bytes.readUInt32BE(16), bytes.readUInt32BE(20), offset];
   }
   if (mimeType === 'image/jpeg') {
-    if (bytes.length < 12 || bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) fail('INVALID_IMAGE_BYTES');
-    let offset = 2, result;
-    while (offset + 4 <= bytes.length) {
+    if (bytes.length < 12 || bytes[0] !== 255 || bytes[1] !== 216) fail('INVALID_IMAGE_BYTES');
+    let offset = 2, result = null, hasScan = false, segments = 0;
+    while (offset + 2 <= bytes.length) {
+      if (++segments > 4096) fail('INVALID_IMAGE_BYTES');
       if (bytes[offset++] !== 255) fail('INVALID_IMAGE_BYTES');
       while (offset < bytes.length && bytes[offset] === 255) offset++;
+      if (offset >= bytes.length) fail('INVALID_IMAGE_BYTES');
       const marker = bytes[offset++];
-      if (marker === 217) break;
+      if (marker === 217) {
+        if (!result || !hasScan) fail('INVALID_IMAGE_BYTES');
+        return [result[0], result[1], offset];
+      }
+      if (marker === 0 || marker === 216) fail('INVALID_IMAGE_BYTES');
       if (marker === 1 || (marker >= 208 && marker <= 215)) continue;
       if (offset + 2 > bytes.length) fail('INVALID_IMAGE_BYTES');
       const length = bytes.readUInt16BE(offset);
       if (length < 2 || length > bytes.length - offset) fail('INVALID_IMAGE_BYTES');
       if (marker === 218) {
-        if (!result || length < 6 || offset + length >= bytes.length - 2) fail('INVALID_IMAGE_BYTES');
-        return result;
+        if (!result || length < 6) fail('INVALID_IMAGE_BYTES');
+        offset += length;
+        hasScan = true;
+        let scanBytes = 0, foundMarker = false;
+        while (offset < bytes.length) {
+          const idx = bytes.indexOf(255, offset);
+          if (idx < 0 || idx + 1 >= bytes.length) fail('INVALID_IMAGE_BYTES');
+          scanBytes += idx - offset;
+          if (bytes[idx + 1] === 0) {
+            scanBytes += 2;
+            offset = idx + 2;
+            continue;
+          }
+          let next = idx + 1;
+          while (next < bytes.length && bytes[next] === 255) next++;
+          if (next >= bytes.length) fail('INVALID_IMAGE_BYTES');
+          const b = bytes[next];
+          if (b === 0) fail('INVALID_IMAGE_BYTES');
+          if (b >= 208 && b <= 215) {
+            offset = next + 1;
+            continue;
+          }
+          offset = next - 1;
+          foundMarker = true;
+          break;
+        }
+        if (!foundMarker || !scanBytes) fail('INVALID_IMAGE_BYTES');
+        continue;
       }
       if ([192, 193, 194, 195, 197, 198, 199, 201, 202, 203, 205, 206, 207].includes(marker)) {
         if (result || length < 8 || !bytes[offset + 7] || length !== 8 + 3 * bytes[offset + 7]) fail('INVALID_IMAGE_BYTES');
@@ -116,12 +150,14 @@ function dimensions(bytes, mimeType) {
     fail('INVALID_IMAGE_BYTES');
   }
   if (mimeType === 'image/webp') {
-    if (bytes.length < 26 || bytes.toString('latin1', 0, 4) !== 'RIFF' || bytes.toString('latin1', 8, 12) !== 'WEBP' || bytes.readUInt32LE(4) + 8 !== bytes.length) fail('INVALID_IMAGE_BYTES');
+    if (bytes.length < 26 || bytes.toString('latin1', 0, 4) !== 'RIFF' || bytes.toString('latin1', 8, 12) !== 'WEBP') fail('INVALID_IMAGE_BYTES');
+    const riffEnd = bytes.readUInt32LE(4) + 8;
+    if (riffEnd < 26 || riffEnd > bytes.length) fail('INVALID_IMAGE_BYTES');
     let offset = 12, chunks = 0, canvas, pixels;
-    while (offset + 8 <= bytes.length) {
+    while (offset + 8 <= riffEnd) {
       if (++chunks > 2048) fail('INVALID_IMAGE_BYTES');
       const kind = bytes.toString('latin1', offset, offset + 4), size = bytes.readUInt32LE(offset + 4), start = offset + 8;
-      if (size > bytes.length - start || start + size + (size & 1) > bytes.length) fail('INVALID_IMAGE_BYTES');
+      if (size > riffEnd - start || start + size + (size & 1) > riffEnd) fail('INVALID_IMAGE_BYTES');
       if (kind === 'ANIM' || kind === 'ANMF') fail('UNSUPPORTED_ANIMATED_IMAGE');
       if (kind === 'VP8X') {
         if (offset !== 12 || size !== 10) fail('INVALID_IMAGE_BYTES');
@@ -135,8 +171,8 @@ function dimensions(bytes, mimeType) {
       }
       offset = start + size + (size & 1);
     }
-    if (offset !== bytes.length || !pixels || (canvas && (canvas[0] !== pixels[0] || canvas[1] !== pixels[1]))) fail('INVALID_IMAGE_BYTES');
-    return pixels;
+    if (offset !== riffEnd || !pixels || (canvas && (canvas[0] !== pixels[0] || canvas[1] !== pixels[1]))) fail('INVALID_IMAGE_BYTES');
+    return [pixels[0], pixels[1], riffEnd];
   }
   if (mimeType === 'image/gif') {
     if (bytes.length < 26) fail('INVALID_IMAGE_BYTES');
@@ -198,7 +234,7 @@ function dimensions(bytes, mimeType) {
       fail('INVALID_IMAGE_BYTES');
     }
     if (!ended) fail('INVALID_IMAGE_BYTES');
-    return [width, height];
+    return [width, height, bytes.length];
   }
   fail('UNSUPPORTED_IMAGE_FORMAT');
 }
@@ -338,7 +374,7 @@ function lookupValidatedCache(cacheHandle, url, expectedKind = 'image') {
   if (!rec) return null;
   const recKind = rec.kind ?? 'image';
   if (recKind !== expectedKind) return null;
-  if (rec.url === url) return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
+  if (rec.url === url || rec.rawUrl === url) return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
   const comma = rec.url.indexOf(',');
   if (
     comma > 0 &&
@@ -350,6 +386,20 @@ function lookupValidatedCache(cacheHandle, url, expectedKind = 'image') {
     return { kind: recKind, mimeType: rec.mimeType, data: rec.data, width: rec.width, height: rec.height, url: rec.url };
   }
   return null;
+}
+
+function storeValidatedImageRecord(store, rawUrl, decoded) {
+  const record = Object.freeze({
+    mimeType: decoded.mimeType,
+    data: decoded.data,
+    width: decoded.width,
+    height: decoded.height,
+    url: decoded.url,
+    ...(rawUrl !== decoded.url ? { rawUrl } : {}),
+  });
+  store.set(rawUrl, record);
+  store.set(record.url, record);
+  return record;
 }
 
 /**
@@ -366,16 +416,7 @@ export function createValidatedImageCache() {
       if (existing) {
         return { mimeType: existing.mimeType, width: existing.width, height: existing.height, url: existing.url };
       }
-      const decoded = decodeImageDataUrl(url);
-      const record = Object.freeze({
-        mimeType: decoded.mimeType,
-        data: decoded.data,
-        width: decoded.width,
-        height: decoded.height,
-        url: decoded.url,
-      });
-      store.set(url, record);
-      store.set(record.url, record);
+      const record = storeValidatedImageRecord(store, url, decodeImageDataUrl(url));
       return { mimeType: record.mimeType, width: record.width, height: record.height, url: record.url };
     },
     encodeBytes(data, mimeType) {
@@ -383,11 +424,12 @@ export function createValidatedImageCache() {
       // Copy caller Buffer before validating so later caller mutations cannot alter stored bytes.
       const ownBytes = Buffer.from(data);
       const decoded = decodeImageBytes(ownBytes, mimeType);
-      const url = `data:${decoded.mimeType};base64,${ownBytes.toString('base64')}`;
+      const canonicalBytes = decoded.data;
+      const url = `data:${decoded.mimeType};base64,${canonicalBytes.toString('base64')}`;
       if (Buffer.byteLength(url) > MAX_IMAGE_URL_BYTES) fail('IMAGE_TOO_LARGE', 413);
       const record = Object.freeze({
         mimeType: decoded.mimeType,
-        data: ownBytes,
+        data: canonicalBytes,
         width: decoded.width,
         height: decoded.height,
         url,
@@ -427,14 +469,17 @@ export function decodeImageDataUrl(url) {
   const pad = b64.charCodeAt(b64.length - 1) === 61 ? (b64.charCodeAt(b64.length - 2) === 61 ? 2 : 1) : 0;
   const mimeType = match[1].toLowerCase(), data = Buffer.from(b64, 'base64');
   if (!data.length || data.length !== (b64.length / 4) * 3 - pad) fail('INVALID_IMAGE_DATA_URL');
-  return { ...decodeImageBytes(data, mimeType), url: `data:${mimeType};base64,${b64}` };
+  const decoded = decodeImageBytes(data, mimeType);
+  const canonicalB64 = decoded.data.length === data.length ? b64 : decoded.data.toString('base64');
+  return { ...decoded, url: `data:${mimeType};base64,${canonicalB64}` };
 }
 export function decodeImageBytes(data, mimeType) {
   if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_IMAGE_BYTES');
   if (data.length > MAX_IMAGE_BYTES) fail('IMAGE_TOO_LARGE', 413);
-  const [width, height] = dimensions(data, mimeType);
+  const [width, height, canonicalEnd] = dimensions(data, mimeType);
   if (!width || !height || width > 32768 || height > 32768 || width * height > MAX_PIXELS) fail('IMAGE_DIMENSIONS_TOO_LARGE', 413);
-  return { kind: 'image', mimeType, data, width, height };
+  const canonicalData = canonicalEnd < data.length ? Buffer.from(data.subarray(0, canonicalEnd)) : data;
+  return { kind: 'image', mimeType, data: canonicalData, width, height };
 }
 export function decodeMediaBytes(data, mimeType) {
   if (!Buffer.isBuffer(data) || !data.length) fail('INVALID_MEDIA_BYTES');
@@ -558,17 +603,7 @@ export function normalizeImageUrl(url, detail, decodedCache) {
   if (cached) return cached.url;
   const store = decodedCache && typeof decodedCache === 'object' ? validatedImageCaches.get(decodedCache) : undefined;
   const decoded = decodeImageDataUrl(url);
-  if (store) {
-    const record = Object.freeze({
-      mimeType: decoded.mimeType,
-      data: decoded.data,
-      width: decoded.width,
-      height: decoded.height,
-      url: decoded.url,
-    });
-    store.set(url, record);
-    store.set(record.url, record);
-  }
+  if (store) storeValidatedImageRecord(store, url, decoded);
   return decoded.url;
 }
 export function resolveMaxImages(maxImages) {

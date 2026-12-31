@@ -100,11 +100,12 @@ test("product transport sends exactly three native frames and half-closes prompt
   assert.equal(number(field(template, 48)), 3);
   assert.equal(number(field(template, 55)), 0);
   assert.equal(number(field(template, 56)), 0);
+  assert.equal(field(template, 31), undefined, "explicit modes must omit temporaryChat (upstream forces Auto when field 31 is set)");
   assert.equal(field(initial, 1009), undefined);
   assert.equal(field(initial, 1013), undefined);
   const metadata = field(initial, 1);
   assert.deepEqual(field(template, 13), metadata, "outer and generate metadata must match");
-  assert.equal(NATIVE_COMPATIBILITY_VERSION, "1.135.1.1291");
+  assert.equal(NATIVE_COMPATIBILITY_VERSION, "1.159.4.1815");
   assert.equal(NATIVE_COMPATIBILITY_VERSION, NATIVE_VERSION);
   assert.equal(GATEWAY_USER_AGENT, "node");
   assert.equal(field(field(metadata, 3), 1).toString(), NATIVE_COMPATIBILITY_VERSION);
@@ -471,9 +472,9 @@ test("keepalive PING is idle-gated: active inbound DATA suppresses periodic PING
     let chunks = 0;
     const ticker = setInterval(() => {
       chunks++;
-      // One frame every 10ms keeps application traffic inside the 25ms PING window.
+      // One frame every 10ms keeps application traffic inside the 100ms PING window.
       stream.write(frameGrpcMessage(m(1003, Buffer.from("Alive " + chunks))));
-      if (chunks < 8) return;
+      if (chunks < 24) return;
       clearInterval(ticker);
       stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
       stream.end();
@@ -486,7 +487,7 @@ test("keepalive PING is idle-gated: active inbound DATA suppresses periodic PING
   const connect = () => http2.connect(`http://127.0.0.1:${server.address().port}`);
   const turn = openDirectTurn(
     "synthetic-token",
-    { messages: [{ role: "user", content: "hi" }], pingIntervalMs: 25, timeoutMs: 4000 },
+    { messages: [{ role: "user", content: "hi" }], pingIntervalMs: 100, timeoutMs: 4000 },
     { connect },
   );
   try {

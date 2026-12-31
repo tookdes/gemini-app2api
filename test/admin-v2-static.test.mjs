@@ -103,7 +103,7 @@ test('demo API actions are synthetic and never call fetch', async () => {
   const overview = await f.api('/overview');
   assert.equal(overview.mode, 'native-direct');
   assert.equal(overview.toolProtocol, 'prompt');
-  assert.deepEqual(overview.models, ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
+  assert.deepEqual(overview.models, ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite']);
   assert.ok(overview.accounts.every(a => a.quota.remainingPercent === null));
   assert.equal(calls, 0);
   await f.api('/accounts/acct_primary', { method: 'PATCH', data: { enabled: false } });
@@ -165,7 +165,8 @@ test('API errors preserve drafts and discard untrusted message payloads', async 
 test('playground has a single explicit call site, no startup or refresh generation', () => {
   assert.equal((source.match(/api\('\/playground'/g) || []).length, 1);
   assert.match(source, /confirmDialog\(L\('Send a model request\?/);
-  assert.match(source, /thinking_level: 2/);
+  assert.match(source, /function playgroundThinkingLevel\(model\) \{ return model === 'gemini-helium-low' \? 1 : 2; \}/);
+  assert.match(source, /thinking_level: playgroundThinkingLevel\(model\)/);
   assert.match(source, /if \(DEMO\) return demoApi\(path, method, data\)/);
   assert.match(source, /const demo = DEMO \? makeDemo\(\) : null/);
 });
@@ -594,7 +595,7 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
     status: 200,
     json: async () => ({
       version: '1.0.0',
-      models: ['gemini-argon', 'gemini-hydrogen', 'gemini-flash-lite'],
+      models: ['gemini-argon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite'],
       accounts,
       requests: [],
       sessions: [],
@@ -614,7 +615,7 @@ test('account deep-link lookup survives prior errors, failed older refreshes, an
     f.S.accounts = [{ id: 'acc_1' }];
     f.S.overview = {
       version: '1.0.0',
-      models: ['gemini-argon', 'gemini-hydrogen', 'gemini-flash-lite'],
+      models: ['gemini-argon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite'],
       accounts: f.S.accounts,
       requests: [],
       sessions: [],
@@ -818,9 +819,9 @@ test('demo.ready derives dynamically from eligible accounts across makeDemo, set
   assert.equal(overview.ready, true);
   assert.equal(diag.ready, true);
   assert.equal(overview.modelTelemetry.zeroPromptLogging, true);
-  assert.ok(overview.modelTelemetry.byModel['gemini-hydrogen'].requests > 0);
-  assert.ok(overview.accounts[0].modelTelemetry['gemini-hydrogen'].requests > 0);
-  assert.equal(diag.modelTelemetry.byModel['gemini-hydrogen'].requests, overview.modelTelemetry.byModel['gemini-hydrogen'].requests);
+  assert.ok(overview.modelTelemetry.byModel['gemini-helium'].requests > 0);
+  assert.ok(overview.accounts[0].modelTelemetry['gemini-helium'].requests > 0);
+  assert.equal(diag.modelTelemetry.byModel['gemini-helium'].requests, overview.modelTelemetry.byModel['gemini-helium'].requests);
 
   // Disabling the two routing-eligible accounts flips ready to false on both overview & diagnostics.
   await f.demoApi('/accounts/acct_secondary', 'PATCH', { enabled: false });
@@ -844,7 +845,7 @@ test('demo.ready derives dynamically from eligible accounts across makeDemo, set
   const emptyDiag = await f.demoApi('/diagnostics', 'GET');
   assert.equal(emptyOverview.ready, false);
   assert.equal(emptyDiag.ready, false);
-  assert.equal(emptyOverview.modelTelemetry.byModel['gemini-hydrogen'].requests, 0);
+  assert.equal(emptyOverview.modelTelemetry.byModel['gemini-helium'].requests, 0);
 
   // Auth scenario derives ready from remaining eligible reserve account, then flips to false when disabled.
   f.setDemoScenario('auth');
@@ -878,7 +879,7 @@ test('overviewModelTelemetry and accountModelTelemetryView render bilingual meta
   assert.match(enJoined, /Model Traffic & Reliability/);
   assert.match(enJoined, /Metadata only · Zero prompt logging/);
   assert.match(enJoined, /Per-Model Traffic & Errors/);
-  assert.match(enJoined, /gemini-hydrogen/);
+  assert.match(enJoined, /gemini-helium/);
   assert.match(enJoined, /Soft error/);
 
   f.S.lang = 'zh-HK';
@@ -979,7 +980,7 @@ test('admin-v2 supports /mcp path metadata, mcpEnabled editable setting, and MCP
   assert.equal(f.makeDemo().settings.queueWaitMs, 0);
   assert.equal(f.makeDemo().settings.queueMaxPending, 16);
   assert.equal(f.makeDemo().settings.downgradeBackoffRetries, 0);
-  assert.equal(f.makeDemo().settings.prefixCacheEnabled, false);
+  assert.equal(f.makeDemo().settings.prefixCacheEnabled, true);
   assert.match(source, /Object\.keys\(S\.draft\)\.filter\(key => editableSettings\.includes\(key\)/);
   assert.match(source, /const updated = await api\('\/settings'/);
   assert.match(source, /id: 'native-youtube-risk'/);
@@ -1043,8 +1044,9 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   const f = fixture(true);
   f.S.overview = f.makeDemo();
   f.S.accounts = f.S.overview.accounts;
-  assert.deepEqual(plain(f.S.overview.models), ['gemini-neon', 'gemini-carbon', 'gemini-hydrogen', 'gemini-flash-lite']);
+  assert.deepEqual(plain(f.S.overview.models), ['gemini-neon', 'gemini-carbon', 'gemini-helium', 'gemini-helium-low', 'gemini-flash-lite']);
   assert.deepEqual(Object.keys(f.S.overview.modelTelemetry.byModel), plain(f.S.overview.models));
+  assert.ok(f.S.overview.accounts[0].modelTelemetry['gemini-helium-low'].requests > 0, 'demo shows Helium Low telemetry');
   const [primary, secondary, reserve] = f.S.accounts;
   // Demo Pro and unknown accounts are not plan-excluded; Plus demo account is excluded from both Neon and Carbon.
   assert.equal(f.modelExcludedByPlan(primary, 'gemini-carbon'), false);
@@ -1067,7 +1069,7 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   f.S.lang = 'en';
   f.createdTexts.length = 0;
   f.accountModelChips(reserve);
-  for (const label of ['neon', 'carbon', 'hydrogen', 'lite']) assert.ok(f.createdTexts.includes(label), `chip ${label}`);
+  for (const label of ['neon', 'carbon', 'helium', 'helium-low', 'lite']) assert.ok(f.createdTexts.includes(label), `chip ${label}`);
   const hostile = ['__proto__', 'constructor', 'prototype'];
   f.S.overview.models = [...hostile, 'gemini-carbon'];
   f.createdTexts.length = 0;
@@ -1081,9 +1083,63 @@ test('Carbon is the fourth model: demo lists it, plan-gated on Free/Plus with it
   assert.equal((cline.match(/gemini-carbon/g) || []).length, 1);
   assert.match(f.presetSnippetText('codex'), /^model = "gemini-neon"/);
   assert.doesNotMatch(f.presetSnippetText('curl'), /carbon/);
-  // Four telemetry cards never leave a 3+1 orphan: 2 columns by default, 4 columns on very wide windows.
+  // Five telemetry cards never leave an orphan: 2 columns by default with an spanning last card,
+  // one row of five on very wide windows.
   assert.match(css, /\.telemetry-grid \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
-  assert.match(css, /@media \(min-width: 1700px\) \{\s*\.telemetry-grid \{ grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); \}/);
+  assert.match(css, /\.telemetry-grid > :last-child:nth-child\(odd\) \{ grid-column: 1 \/ -1; \}/);
+  assert.match(css, /@media \(min-width: 1700px\) \{\s*\.telemetry-grid \{ grid-template-columns: repeat\(5, minmax\(0, 1fr\)\); \}/);
+});
+
+test("commitRejections counters survive diagnostics sanitization and render in all three languages", () => {
+  const f = fixture();
+  // Reason keys such as no_handle / handle_too_large contain "handle"; the numeric
+  // counter map must still pass through sanitizeDiagnostics.
+  const sanitized = f.sanitizeDiagnostics({ prefixCache: { commitRejections: { no_handle: 3, handle_too_large: 1 } }, secretValue: "x", handle: "abc" });
+  assert.deepEqual(sanitized.prefixCache.commitRejections, { no_handle: 3, handle_too_large: 1 });
+  assert.equal(Object.hasOwn(sanitized, "secretValue"), false);
+  assert.equal(Object.hasOwn(sanitized, "handle"), false);
+  // The counter map is filtered entry-by-entry: valid counters survive, while
+  // non-numeric values and non-token keys are dropped even when their names do not
+  // contain "handle".
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: { aborted: "free text", "no/cursor": 1, no_handle: 2 } }).commitRejections, { no_handle: 2 });
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: { no_handle: "text" } }).commitRejections, {});
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: "free text" }).commitRejections, undefined);
+  assert.deepEqual(f.sanitizeDiagnostics({ commitRejections: ["free text"] }).commitRejections, undefined);
+  // Prototype keys, non-positive/fractional/non-finite counts, and >32 entries are dropped.
+  const hostileRejections = Object.fromEntries([
+    ["__proto__", 5],
+    ["prototype", 4],
+    ["constructor", 3],
+    ["no_handle", 0],
+    ["aborted", -1],
+    ["incomplete", 1.5],
+    ["disabled", Number.NaN],
+    ["expired", Number.POSITIVE_INFINITY],
+    ["handle_too_large", 2],
+  ]);
+  const cleanedHostile = f.sanitizeDiagnostics({ commitRejections: hostileRejections }).commitRejections;
+  assert.deepEqual(cleanedHostile, { handle_too_large: 2 });
+  assert.equal(Object.hasOwn(cleanedHostile, "__proto__"), false);
+  const manyEntries = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`reason_${String.fromCharCode(97 + (i % 26))}_${String.fromCharCode(97 + Math.floor(i / 26))}`, i + 1]));
+  assert.equal(Object.keys(f.sanitizeDiagnostics({ commitRejections: manyEntries }).commitRejections).length, 32);
+
+  // Request records expose the bounded reason token and nothing else.
+  assert.equal(f.requestMetadata({ id: "r1", prefixCacheCommitRejection: "handle_too_large" }).prefixCacheCommitRejection, "handle_too_large");
+  assert.equal(f.requestMetadata({ id: "r1", prefixCacheCommitRejection: "Bearer sk-abc" }).prefixCacheCommitRejection, "[redacted]");
+  assert.equal(f.requestMetadata({ id: "r1", prefixCacheCommitRejection: "__proto__" }).prefixCacheCommitRejection, "[redacted]");
+
+  const sample = { hits: 1, misses: 4, seeds: 1, entries: 2, maxEntries: 128, commitRejections: { no_handle: 2, handle_too_large: 1 } };
+  f.S.lang = "en";
+  assert.match(f.prefixCacheStatsText(sample), / · commit rejected: no_handle × 2, handle_too_large × 1$/);
+  f.S.lang = "zh-HK";
+  assert.match(f.prefixCacheStatsText(sample), / · 寫入被拒：no_handle × 2, handle_too_large × 1$/);
+  f.S.lang = "zh-CN";
+  assert.match(f.prefixCacheStatsText(sample), / · 写入被拒：no_handle × 2, handle_too_large × 1$/);
+  // No rejections / non-positive / prototype / array values -> no suffix.
+  f.S.lang = "en";
+  assert.doesNotMatch(f.prefixCacheStatsText({ entries: 2, maxEntries: 128, commitRejections: {} }), /commit rejected/);
+  assert.doesNotMatch(f.prefixCacheStatsText({ entries: 2, maxEntries: 128, commitRejections: Object.fromEntries([["__proto__", 1], ["no_handle", 0], ["aborted", -2], ["incomplete", 1.5]]) }), /commit rejected/);
+  assert.doesNotMatch(f.prefixCacheStatsText({ entries: 2, maxEntries: 128, commitRejections: [1, 2] }), /commit rejected/);
 });
 
 test('request exports distinguish Task resumption, failed handoffs and prefix hits without accepting arbitrary metadata', () => {

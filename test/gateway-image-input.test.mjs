@@ -5,7 +5,7 @@ import http2 from 'node:http2';
 import { deflateSync } from 'node:zlib';
 import { normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, PROMPT_MAX_BYTES, CANONICAL_IMAGE_COUNT } from '../src/openai-contract.mjs';
 import { measurePromptImagePayload } from '../src/openai-usage.mjs';
-import { decodeImageDataUrl, decodeImageBytes, decodeMediaBytes, createValidatedImageCache, collectImageInputs, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, MAX_GIF_BLOCKS, MAX_GIF_SUBBLOCKS } from '../src/image-input.mjs';
+import { decodeImageDataUrl, decodeImageBytes, decodeMediaBytes, createValidatedImageCache, collectImageInputs, normalizeImageUrl, createCrc32, jsCrc32, hasCanonicalBase64Tail, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES, MAX_GIF_BLOCKS, MAX_GIF_SUBBLOCKS } from '../src/image-input.mjs';
 import { buildConsumerToolInitial } from '../native-wire/consumer-tool-codec.mjs';
 import { buildClientGenerate, GrpcMessageReader, frameGrpcMessage, NATIVE_ATTACHMENT_EXTENSIONS } from '../native-wire/robin-current.mjs';
 import { parse } from '../native-wire/protobuf.mjs';
@@ -89,7 +89,7 @@ test('remote/file URLs, noncanonical base64, MIME mismatch, truncation and anima
   rejected(() => decodeImageDataUrl('data:image/gif;base64,R0lGODlh'), 'INVALID_IMAGE_BYTES');
   rejected(() => decodeImageDataUrl(url(PNG, 'image/jpeg')), 'INVALID_IMAGE_BYTES');
   const corrupt = Buffer.from(PNG); corrupt[29] ^= 1;
-  for (const bytes of [corrupt, PNG.subarray(0, -1), Buffer.concat([PNG, Buffer.from([0])])]) rejected(() => decodeImageDataUrl(url(bytes)), 'INVALID_IMAGE_BYTES');
+  for (const bytes of [corrupt, PNG.subarray(0, -1)]) rejected(() => decodeImageDataUrl(url(bytes)), 'INVALID_IMAGE_BYTES');
   rejected(() => decodeImageDataUrl(url(png({ animated: true }))), 'UNSUPPORTED_ANIMATED_IMAGE');
   const animation = Buffer.alloc(30); animation.write('RIFF'); animation.writeUInt32LE(22, 4); animation.write('WEBPVP8X', 8); animation.writeUInt32LE(10, 16); animation[20] = 2;
   rejected(() => decodeImageDataUrl(url(animation, 'image/webp')), 'UNSUPPORTED_ANIMATED_IMAGE');
@@ -117,7 +117,7 @@ test('image count, decoded byte/dimension and independent text budgets remain bo
 
 test('canonical images are idempotent and retain ordered user/history association, never base64 prompt text', () => {
   const messages = [{ role: 'system', content: 'system fixture' }, user([{ type: 'text', text: 'first' }, image()]), { role: 'assistant', content: 'prior answer' }, user([image(url(JPEG, 'image/jpeg')), { type: 'text', text: 'second' }])];
-  const body = normalizeChatRequest({ model: 'gemini-hydrogen', messages });
+  const body = normalizeChatRequest({ model: 'gemini-helium', messages });
   assert.deepEqual(normalizeChatRequest(body), body);
   const prompt = buildCanonicalPrompt(body);
   assert.equal(prompt.images.length, 2); assert.deepEqual(prompt.images.map(x => x.data), [PNG, JPEG]);
@@ -173,7 +173,7 @@ function inspectWire(frames, expected, mode = 3) {
   assert.equal(frames.length, 3);
   const initial = field(frames[0], 1000), template = field(field(initial, 1001), 1), query = field(template, 1);
   assert.equal(scalar(field(template, 47)), mode); assert.equal(scalar(field(template, 48)), 2);
-  assert.equal(scalar(field(template, 15)), 1); assert.equal(scalar(field(template, 31)), 1);
+  assert.equal(scalar(field(template, 15)), 1); assert.equal(field(template, 31), undefined, 'explicit modes must omit temporaryChat (upstream forces Auto when field 31 is set)');
   assert.equal(scalar(field(template, 55)), 0); assert.equal(scalar(field(template, 56)), 0);
   const attachments = parse(query).filter(x => x.number === 3);
   assert.equal(attachments.length, expected.length);
@@ -217,6 +217,7 @@ test('native codec rejects invalid internal attachments instead of dropping them
 
 test('Chat/Responses JSON/SSE and caller replay run complete resumable upload -> Blob ID -> generation pipeline', async t => {
   const f = await fixture({ accountCount: 1, allowFailover: false }); t.after(() => f.close());
+  assert.equal((await f.admin('accounts/acc-0', { method: 'PATCH', body: { manualModelTemporaryChat: false } })).status, 200);
   const server = http2.createServer(), uploads = new Map(), allIds = [], prompts = [];
   let expectedBytes = PNG, number = 0, startCount = 0, putCount = 0, lastUploaded = null;
   server.on('stream', (stream, headers) => {
@@ -354,7 +355,7 @@ test('image turns retain downgrade/reset verification and never release failed o
   const reset = Object.assign(Error('synthetic'), { code: 'NATIVE_STREAM_RESET', status: 502 });
   const f = await fixture({ accountCount: 1, allowFailover: false, turns: [{ text: 'must not leak', mode: 6 }, reset] }); t.after(() => f.close());
   for (const code of ['MODEL_DOWNGRADE_REJECTED', 'NATIVE_STREAM_RESET']) {
-    const res = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-hydrogen', stream: true, messages: [user()] } });
+    const res = await f.api('/v1/chat/completions', { method: 'POST', body: { model: 'gemini-helium', stream: true, messages: [user()] } });
     // Zero-output reset is an allowlisted terminal GENERATION_FAILED (Chat422) keeping the upstream cause;
     // a proven downgrade keeps its own 502 classification.
     assert.equal(res.status, code === 'NATIVE_STREAM_RESET' ? 422 : 502); assert.match(res.headers.get('content-type'), /application\/json/);
@@ -1214,7 +1215,7 @@ test('image/gif native pass-through validates GIF87a/GIF89a structure, rejects m
   // Chat, Responses, native_search canonicalization + wire attachment name, and native_youtube rejection
   assert.equal(NATIVE_ATTACHMENT_EXTENSIONS['image/gif'], 'gif');
   const chatBody = normalizeChatRequest({
-    model: 'gemini-hydrogen',
+    model: 'gemini-helium',
     native_search: true,
     messages: [user([{ type: 'text', text: 'Identify this GIF' }, image(url(GIF_ANIM, 'image/gif'))])],
   });
@@ -1332,11 +1333,11 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
   );
   // Disallow PDFs in native_search, native_youtube, and native tool modes
   rejected(
-    () => normalizeChatRequest({ model: 'gemini-hydrogen', native_search: true, messages: [user([{ type: 'text', text: 'q' }, { type: 'file', file: { file_data: pdfUrl } }])] }),
+    () => normalizeChatRequest({ model: 'gemini-helium', native_search: true, messages: [user([{ type: 'text', text: 'q' }, { type: 'file', file: { file_data: pdfUrl } }])] }),
     'NATIVE_SEARCH_MEDIA_UNSUPPORTED',
   );
   rejected(
-    () => normalizeChatRequest({ model: 'gemini-hydrogen', native_youtube: true, messages: [user([{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, { type: 'file', file: { file_data: pdfUrl } }])] }),
+    () => normalizeChatRequest({ model: 'gemini-helium', native_youtube: true, messages: [user([{ type: 'text', text: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }, { type: 'file', file: { file_data: pdfUrl } }])] }),
     'NATIVE_YOUTUBE_IMAGES_UNSUPPORTED',
   );
   for (const mode of ['google', 'image_generation', 'video_generation', 'music_generation', 'youtube_tool']) {
@@ -1441,4 +1442,96 @@ test('Native PDF input (application/pdf): structural validation, wire FileType=1
   });
   const jMcpBadPdf = await rMcpBadPdf.json();
   assert.equal(jMcpBadPdf.result?.isError, true);
+});
+
+test('PNG, JPEG (baseline, progressive multi-scan, EXIF thumbnail), and WebP strip harmless trailing metadata while failing closed on malformed containers (#50)', () => {
+  const trailer = Buffer.from('ANDROID_CAMERA_TRAILER_META\x00\xff\xd9<script>alert(1)</script>');
+
+  // 1) PNG with trailing bytes after IEND -> accepted and trimmed to exact canonical PNG bytes & URL.
+  const pngWithTrailer = Buffer.concat([PNG, trailer]);
+  const decPng = decodeImageDataUrl(url(pngWithTrailer, 'image/png'));
+  assert.equal(decPng.width, 1);
+  assert.equal(decPng.height, 1);
+  assert.deepEqual(decPng.data, PNG);
+  assert.equal(decPng.url, url(PNG, 'image/png'));
+  assert.deepEqual(decodeImageBytes(pngWithTrailer, 'image/png').data, PNG);
+
+  // 2) Baseline JPEG with trailing metadata after EOI -> accepted and trimmed to exact canonical JPEG.
+  const jpegWithTrailer = Buffer.concat([JPEG, trailer]);
+  const decJpeg = decodeImageDataUrl(url(jpegWithTrailer, 'image/jpeg'));
+  assert.equal(decJpeg.width, 1);
+  assert.equal(decJpeg.height, 1);
+  assert.deepEqual(decJpeg.data, JPEG);
+  assert.equal(decJpeg.url, url(JPEG, 'image/jpeg'));
+
+  // 3) Synthetic multi-scan progressive JPEG (SOF2) with APP1 EXIF thumbnail (containing inner FFD9),
+  //    byte-stuffed 0xFF 0x00, RST0 (0xFFD0), second SOS scan, and trailing vendor metadata.
+  const app1WithThumbEoi = Buffer.from([0xff, 0xe1, 0x00, 0x08, 0x45, 0x78, 0xff, 0xd8, 0xff, 0xd9]);
+  const sof2 = Buffer.from([0xff, 0xc2, 0x00, 0x0b, 0x08, 0x00, 0x04, 0x00, 0x03, 0x01, 0x01, 0x11, 0x00]); // 3x4, 1 component
+  const sos1 = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]);
+  const scan1 = Buffer.from([0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56]); // includes stuffed 0xFF 0x00 and RST0
+  const dht = Buffer.from([0xff, 0xc4, 0x00, 0x04, 0x00, 0x00]);
+  const sos2 = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x00]);
+  const scan2 = Buffer.from([0x78, 0xff, 0xd7, 0x9a]); // includes RST7
+  const progCanonical = Buffer.concat([Buffer.from([0xff, 0xd8]), app1WithThumbEoi, sof2, sos1, scan1, dht, sos2, scan2, Buffer.from([0xff, 0xff, 0xd9])]); // fill 0xFF before EOI
+  const progWithTrailer = Buffer.concat([progCanonical, trailer]);
+  const decProg = decodeImageDataUrl(url(progWithTrailer, 'image/jpeg'));
+  assert.equal(decProg.width, 3);
+  assert.equal(decProg.height, 4);
+  assert.deepEqual(decProg.data, progCanonical);
+  assert.equal(decProg.url, url(progCanonical, 'image/jpeg'));
+
+  // 4) WebP with trailing bytes past RIFF size -> accepted and trimmed to exact RIFF end.
+  const webpWithTrailer = Buffer.concat([WEBP, trailer]);
+  const decWebp = decodeImageDataUrl(url(webpWithTrailer, 'image/webp'));
+  assert.equal(decWebp.width, 1);
+  assert.equal(decWebp.height, 1);
+  assert.deepEqual(decWebp.data, WEBP);
+  assert.equal(decWebp.url, url(WEBP, 'image/webp'));
+
+  // 5) Validated image cache strips trailers in decodeDataUrl(), encodeBytes(), and normalizeImageUrl() (preserving rawUrl cache hit),
+  //    and both Chat and Responses forward canonical stripped bytes.
+  const cache = createValidatedImageCache();
+  const pngTrailerUrl = url(pngWithTrailer, 'image/png');
+  const cachedFromUrl = cache.decodeDataUrl(pngTrailerUrl);
+  assert.equal(cachedFromUrl.url, url(PNG, 'image/png'));
+  const cachedFromBytes = cache.encodeBytes(jpegWithTrailer, 'image/jpeg');
+  assert.equal(cachedFromBytes.url, url(JPEG, 'image/jpeg'));
+  // pi-astra P2 regression: normalizeImageUrl() must record rawUrl so repeat calls hit the cache without re-decoding.
+  const normCache = createValidatedImageCache();
+  const jpegTrailerUrl = url(jpegWithTrailer, 'image/jpeg');
+  assert.equal(normalizeImageUrl(jpegTrailerUrl, 'auto', normCache), url(JPEG, 'image/jpeg'));
+  assert.equal(normCache.size, 2);
+  const origFrom = Buffer.from;
+  let decodeCalls = 0;
+  Buffer.from = (...args) => { if (args[1] === 'base64') decodeCalls++; return origFrom(...args); };
+  try {
+    assert.equal(normalizeImageUrl(jpegTrailerUrl, 'auto', normCache), url(JPEG, 'image/jpeg'));
+    assert.equal(normalizeImageUrl(url(JPEG, 'image/jpeg'), 'auto', normCache), url(JPEG, 'image/jpeg'));
+  } finally {
+    Buffer.from = origFrom;
+  }
+  assert.equal(decodeCalls, 0, 'Repeated normalizeImageUrl() on raw or canonical trailer URL must hit cache with 0 base64 decodes');
+  const chatBody = normalizeChatRequest({
+    model: 'gemini-neon',
+    messages: [user([image(pngTrailerUrl), image(jpegTrailerUrl), image(url(webpWithTrailer, 'image/webp'))])],
+  });
+  const prompt = buildCanonicalPrompt(chatBody);
+  assert.deepEqual(prompt.images.map(x => x.data), [PNG, JPEG, WEBP]);
+  const respResult = normalizeResponsesRequest({
+    model: 'gemini-neon',
+    input: [{ role: 'user', content: [{ type: 'input_image', image_url: jpegTrailerUrl }, { type: 'input_image', image_url: url(webpWithTrailer, 'image/webp') }] }],
+  });
+  assert.deepEqual(buildCanonicalPrompt(respResult.body).images.map(x => x.data), [JPEG, WEBP]);
+
+  // 6) Fail-closed invariants preserved: truncated JPEG (missing EOI), JPEG with EOI before SOS, empty SOS scan,
+  //    corrupt PNG CRC with trailer, WebP truncated below RIFF size, and GIF with trailing bytes all still fail with 400.
+  rejected(() => decodeImageBytes(JPEG.subarray(0, -2), 'image/jpeg'), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageBytes(Buffer.concat([Buffer.from([0xff, 0xd8]), sof2, Buffer.from([0xff, 0xd9])]), 'image/jpeg'), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageBytes(Buffer.concat([Buffer.from([0xff, 0xd8]), sof2, sos1, Buffer.from([0xff, 0xd9])]), 'image/jpeg'), 'INVALID_IMAGE_BYTES');
+  const badCrcPng = Buffer.from(PNG);
+  badCrcPng[29] ^= 1;
+  rejected(() => decodeImageBytes(Buffer.concat([badCrcPng, trailer]), 'image/png'), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageBytes(WEBP.subarray(0, -1), 'image/webp'), 'INVALID_IMAGE_BYTES');
+  rejected(() => decodeImageBytes(Buffer.concat([GIF, Buffer.from([0x00])]), 'image/gif'), 'INVALID_IMAGE_BYTES');
 });

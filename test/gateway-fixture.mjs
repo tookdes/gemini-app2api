@@ -49,6 +49,7 @@ export const textFrame = (
       1,
       Buffer.concat([
         m(1, m(2, m(1, Buffer.from(text)))),
+        m(2, m(1, Buffer.from("synthetic-conversation"))),
         v(9, 1),
         v(11, 0),
         ...(typeof attribution === "string"
@@ -73,6 +74,11 @@ export async function fixture({
   adminPassword = PASSWORD,
   quotaFetch,
   subscriptionFetch,
+  checkUpdates = async () => ({ current: '1.0.0', latest: null, available: null, checkedAt: Date.now() }),
+  historyFetch = async () => null,
+  historyUpdate = async () => {},
+  memoryFetch = async () => null,
+  memoryUpdate = async () => {},
   downloadImages,
   termsAccept = async () => ({ status: "accepted", version: 1, legacyVersion: null, acceptedAt: new Date().toISOString() }),
   routingAccountIds = null,
@@ -88,6 +94,7 @@ export async function fixture({
   downgradeBackoffJitter = undefined,
   chatStreamThoughts = false,
   prefixCacheLimits = undefined,
+  toolLimits = undefined,
 } = {}) {
   const directory = fs.mkdtempSync(
     path.join(
@@ -126,13 +133,17 @@ export async function fixture({
     // Automatic UI quota refresh must remain offline even when a test does not
     // explicitly supply a quota fixture. An empty snapshot means unknown, not0%.
     quotaFetch: quotaFetch ?? (async () => ({ payload: Buffer.alloc(0), observedAt: new Date().toISOString() })),
-    ...(subscriptionFetch ? { subscriptionFetch } : {}),
+    subscriptionFetch: subscriptionFetch ?? (async () => ({ payload: Buffer.alloc(0), observedAt: new Date().toISOString() })),
+    historyFetch,
+    historyUpdate,
+    memoryFetch,
+    memoryUpdate,
     termsAccept,
   });
   const seen = [];
   let cancelled = 0;
   const app = createGateway({
-    store,
+    store, checkUpdates,
     accounts,
     // A fake openTurn alone cannot intercept RegisterDevice / ExecuteRemoteTools.
     nativeTaskBridge,
@@ -153,6 +164,7 @@ export async function fixture({
     ...(downgradeBackoffJitter !== undefined ? { downgradeBackoffJitter } : {}),
     chatStreamThoughts,
     ...(prefixCacheLimits !== undefined ? { prefixCacheLimits } : {}),
+    ...(toolLimits !== undefined ? { toolLimits } : {}),
     downloadImages,
     // Explicitly synthetic uploads; fixture requests never contact Google.
     uploadImages: async (_token, images) => images.map((image, index) => ({ mimeType: image.mimeType, blobId: `synthetic_blob_${index}` })),
